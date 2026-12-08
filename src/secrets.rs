@@ -4,7 +4,7 @@ use crate::profile::{
     resolved_sops_bundle_path, user_home_dir, ProfileConfig,
 };
 use anyhow::{anyhow, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
@@ -55,6 +55,8 @@ struct SecretStoreInner {
     env_file_map: RwLock<HashMap<String, String>>,
     sops_loaded: RwLock<bool>,
     sops_map: RwLock<HashMap<String, String>>,
+    sops_key_names_loaded: RwLock<bool>,
+    sops_key_names: RwLock<HashSet<String>>,
 }
 
 impl SecretStore {
@@ -93,6 +95,7 @@ impl SecretStore {
                 cache: RwLock::new(secrets),
                 env_file_loaded: RwLock::new(true),
                 sops_loaded: RwLock::new(true),
+                sops_key_names_loaded: RwLock::new(true),
                 ..Default::default()
             }),
         }
@@ -491,6 +494,22 @@ impl SecretStore {
         self.get_env_or_sops(&["WRR_SAG_TOKEN", "SAG_API_KEY"]).await
     }
 
+    pub async fn get_exa_api_key(&self) -> Option<String> {
+        let names = ["EXA_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_composio_api_key(&self) -> Option<String> {
+        let names = ["COMPOSIO_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
     pub async fn get_tavily_api_key(&self) -> Option<String> {
         let names = ["TAVILY_API_KEY"];
         if let Some(k) = self.get_env_or_sops(&names).await {
@@ -531,8 +550,34 @@ impl SecretStore {
         self.get_op_ref_for_names(&names).await.ok()
     }
 
-    /// Synchronous best-effort presence check across in-memory cache, process env, and `.env` file.
-    /// Does not spawn `sops` or `op`; use async getters when full SOPS/1P resolution is needed.
+    fn read_sops_top_level_keys(path: &Path) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return keys;
+        };
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&raw)
+        else {
+            return keys;
+        };
+        for (k, v) in obj {
+            if k == "sops" {
+                continue;
+            }
+            let non_empty = match v {
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Null => false,
+                _ => true,
+            };
+            if non_empty {
+                keys.insert(k);
+            }
+        }
+        keys
+    }
+
+    /// Synchronous best-effort presence check across in-memory cache, process env, `.env` file,
+    /// and unencrypted top-level keys of any configured SOPS JSON bundle.
+    /// Does not spawn `sops` or `op`; use async getters when full SOPS/1P decryption is needed.
     pub fn has_fast(&self, names: &[&str]) -> bool {
         if let Ok(cache) = self.inner.cache.try_read() {
             for name in names {
@@ -556,7 +601,35 @@ impl SecretStore {
                 }
             }
         }
-        if let Ok(emap) = self.inner.env_file_map.try_read() {
+        let env_loaded = self
+            .inner
+            .env_file_loaded
+            .try_read()
+            .map(|g| *g)
+            .unwrap_or(false);
+        if !env_loaded {
+            if let Some(path) = self.effective_env_file_path() {
+                if path.is_file() {
+                    let parsed = Self::parse_env_file(&path);
+                    let found = names.iter().any(|name| {
+                        parsed
+                            .get(*name)
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                    });
+                    if let (Ok(mut emap), Ok(mut loaded)) = (
+                        self.inner.env_file_map.try_write(),
+                        self.inner.env_file_loaded.try_write(),
+                    ) {
+                        *emap = parsed;
+                        *loaded = true;
+                    }
+                    if found {
+                        return true;
+                    }
+                }
+            }
+        } else if let Ok(emap) = self.inner.env_file_map.try_read() {
             for name in names {
                 if emap
                     .get(*name)
@@ -574,6 +647,36 @@ impl SecretStore {
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false)
                 {
+                    return true;
+                }
+            }
+        }
+        let sops_keys_loaded = self
+            .inner
+            .sops_key_names_loaded
+            .try_read()
+            .map(|g| *g)
+            .unwrap_or(false);
+        if !sops_keys_loaded {
+            if let Some(bundle) = self.effective_sops_bundle_path() {
+                if bundle.is_file() {
+                    let keys = Self::read_sops_top_level_keys(&bundle);
+                    let found = names.iter().any(|name| keys.contains(*name));
+                    if let (Ok(mut kset), Ok(mut loaded)) = (
+                        self.inner.sops_key_names.try_write(),
+                        self.inner.sops_key_names_loaded.try_write(),
+                    ) {
+                        *kset = keys;
+                        *loaded = true;
+                    }
+                    if found {
+                        return true;
+                    }
+                }
+            }
+        } else if let Ok(kset) = self.inner.sops_key_names.try_read() {
+            for name in names {
+                if kset.contains(*name) {
                     return true;
                 }
             }

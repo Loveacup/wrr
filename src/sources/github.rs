@@ -766,15 +766,15 @@ fn github_locator_regexes() -> (&'static Regex, &'static Regex, &'static Regex) 
 
 #[async_trait]
 impl SourceAdapter for GitHubAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "github"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "GitHub REST API / CLI (repos, code, issues, commit SHA)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "GitHub repositories, source code, issues, PRs, and commit SHA file inspection; concise English keywords or owner/repo names work best."
     }
 

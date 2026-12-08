@@ -21,6 +21,7 @@ pub const GPT_WEB_SEARCH_MODEL: &str = "gpt-5.4-mini";
 pub const DEEPSEEK_SEARCH_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
 pub const XAI_GROK_MODEL: &str = "grok-3-mini";
+pub const GROK_RELAY_TIMEOUT_SECS: u64 = 12;
 
 /// HARDCODED ECHO-CHAMBER DEFENSE:
 /// Every item returned by a model-search scout MUST pass through this constructor (or
@@ -164,15 +165,15 @@ impl GeminiSearchScout {
 
 #[async_trait]
 impl SourceAdapter for GeminiSearchScout {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "model_search:gemini"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Gemini Google Search Grounding (ScoutLead)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Live Google Search grounding scout via gemini-3.5-flash-lite; returns synthesis (0 evidence votes) plus raw groundingChunks URLs to fetch as primary originals."
     }
 
@@ -260,15 +261,15 @@ impl GptSearchScout {
 
 #[async_trait]
 impl SourceAdapter for GptSearchScout {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "model_search:gpt"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "GPT Responses Web Search (oaipro, ScoutLead)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Live OpenAI Responses web_search scout via oaipro gpt-5.4-mini; returns synthesis (0 evidence votes) plus raw url_citation links to fetch as primary originals."
     }
 
@@ -516,15 +517,15 @@ fn derive_custom_deepseek_fallback(anthropic_url: &str) -> Option<String> {
 
 #[async_trait]
 impl SourceAdapter for DeepSeekScout {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "model_search:deepseek"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "DeepSeek Native Web Search (deepseek_web_search, ScoutLead)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Official DeepSeek Anthropic Messages endpoint with deepseek_web_search native server tool; returns synthesis (0 evidence votes) plus grounded web_search_result URLs to fetch as primary originals."
     }
 
@@ -758,9 +759,13 @@ pub struct GrokScout {
 }
 
 impl GrokScout {
+    pub fn relay_timeout_secs() -> u64 {
+        GROK_RELAY_TIMEOUT_SECS
+    }
+
     pub fn new(secrets: SecretStore) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(GROK_RELAY_TIMEOUT_SECS))
             .build()
             .unwrap_or_default();
         Self {
@@ -772,7 +777,7 @@ impl GrokScout {
 
     pub fn with_config(secrets: SecretStore, config: GrokConfig) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(GROK_RELAY_TIMEOUT_SECS))
             .build()
             .unwrap_or_default();
         Self {
@@ -1076,15 +1081,15 @@ impl GrokScout {
 
 #[async_trait]
 impl SourceAdapter for GrokScout {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "model_search:grok"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Grok 3-Tier Adaptive Search (xAI / Relay / opencli, ScoutLead)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Adaptive 3-tier Grok web & X/Twitter search scout (XAI_API_KEY Responses web_search+x_search, GROK_RELAY_API_KEY + grok_relay_urls failover, or local opencli grok); 0 evidence votes."
     }
 

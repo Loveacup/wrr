@@ -1,4 +1,7 @@
-use crate::decision::{DecisionRouter, HopDecisionState, JudgeMode, SourceDescriptor};
+use crate::decision::{
+    enforce_exa_primary_priority, is_source_healthy, DecisionRouter, HopDecisionState, JudgeMode,
+    SourceDescriptor,
+};
 use crate::doctor::load_cached_health_map;
 use crate::secrets::SecretStore;
 use crate::session::{
@@ -384,10 +387,12 @@ impl ResearchEngine {
         }
     }
 
-    /// Bind an explicit isolated cache directory (for sessions and `operations.jsonl`),
-    /// preventing tests or isolated runs from writing into default workspace/user `.cache/`.
+    /// Bind an explicit isolated cache directory (for sessions, `composio_discovery.json`,
+    /// and `operations.jsonl`), preventing tests or isolated runs from writing into default workspace/user `.cache/`.
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(dir.into());
+        let dir_buf = dir.into();
+        self.sources.set_cache_dir(dir_buf.clone());
+        self.cache_dir = Some(dir_buf);
         self
     }
 
@@ -588,15 +593,27 @@ impl ResearchEngine {
                 }
             } else {
                 let mut srcs = pending_next_sources.clone();
-                for fallback in ["tavily", "brave", "exa", "github", "academic", "packages"] {
-                    let healthy = all_descriptors.iter().any(|d| {
-                        d.id == fallback && d.health == crate::types::HealthStatus::Ok
-                    });
-                    if healthy && !srcs.iter().any(|s| s == fallback) && self.sources.get(fallback).is_some() {
+                for fallback in [
+                    "exa",
+                    "tavily",
+                    "brave",
+                    "composio:yousearch",
+                    "github",
+                    "academic",
+                    "packages",
+                ] {
+                    let healthy = all_descriptors
+                        .iter()
+                        .any(|d| d.id == fallback && is_source_healthy(d));
+                    if healthy
+                        && !srcs.iter().any(|s| s == fallback)
+                        && self.sources.get(fallback).is_some()
+                    {
                         srcs.push(fallback.to_string());
                     }
                 }
-                srcs.truncate(3);
+                enforce_exa_primary_priority(&mut srcs, &all_descriptors);
+                srcs.truncate(4);
                 srcs
             };
 
@@ -607,8 +624,16 @@ impl ResearchEngine {
                         // Latency-first: drop model_search:* scouts unless explicitly requested
                         selected_source_ids.retain(|id| !id.starts_with("model_search:"));
                         if selected_source_ids.is_empty() {
-                            selected_source_ids.push("obsidian_qmd".to_string());
+                            if all_descriptors
+                                .iter()
+                                .any(|d| d.id == "exa" && is_source_healthy(d))
+                            {
+                                selected_source_ids.push("exa".to_string());
+                            } else {
+                                selected_source_ids.push("obsidian_qmd".to_string());
+                            }
                         }
+                        enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
                     }
                     DeliveryMode::Batch | DeliveryMode::Staged => {
                         // Ensure at least one healthy live model-search scout participates in full/staged runs

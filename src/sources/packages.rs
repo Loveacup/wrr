@@ -391,15 +391,15 @@ fn normalize_git_repo_url(raw: &str) -> String {
 
 #[async_trait]
 impl SourceAdapter for PackagesAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "packages"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Official Package Registries (crates.io + PyPI + npm)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Official Rust crates.io, Python PyPI, and Node npm package metadata, latest versions, licenses, downloads, and upstream GitHub repository URLs."
     }
 

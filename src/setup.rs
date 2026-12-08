@@ -118,6 +118,20 @@ pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
 
 fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
     match id {
+        "exa" => (
+            vec![
+                "Add `EXA_API_KEY` to your environment, `.env`, or configured SOPS+age bundle for native direct REST paid primary web search.".into(),
+                "Verify with `wrr doctor --live --json` (falls back to mcporter `exa` only when `EXA_API_KEY` is absent).".into(),
+            ],
+            vec!["EXA_API_KEY".into()],
+        ),
+        _ if id.starts_with("composio:") => (
+            vec![
+                "Set `COMPOSIO_API_KEY` via env, `.env`, or configured SOPS+age bundle and connect/refresh the corresponding app in Composio.".into(),
+                "Run `wrr doctor --live --json` to refresh dynamic Composio discovery cache (auto-activates as soon as an ACTIVE connection appears).".into(),
+            ],
+            vec!["COMPOSIO_API_KEY".into()],
+        ),
         "tavily" => (
             vec![
                 "Add `TAVILY_API_KEY` to your environment, `.env`, or configured SOPS+age bundle.".into(),
@@ -222,7 +236,7 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
             ],
             vec!["WRR_OBSIDIAN_VAULT".into(), "WRR_REMOTE_URL".into(), "WRR_SERVE_TOKEN".into()],
         ),
-        _ if id.starts_with("tikhub-") || id == "exa" || id == "context7" => (
+        _ if id.starts_with("tikhub-") || id == "context7" => (
             vec![
                 format!("Run `mcporter --config ~/.mcporter/catalog.json list {}` to verify SOPS+age offline secret injection.", id),
             ],

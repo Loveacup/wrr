@@ -71,15 +71,15 @@ impl SagAdapter {
 
 #[async_trait]
 impl SourceAdapter for SagAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "sag"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Zleap-AI SAG Graph Memory (Optional Read-Only Slot)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Optional read-only Zleap-AI/SAG retrieval endpoint (enabled when WRR_SAG_URL is set); deduplicates Obsidian hits via shared canonical source_family."
     }
 
@@ -191,15 +191,15 @@ impl HindsightAdapter {
 
 #[async_trait]
 impl SourceAdapter for HindsightAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "hindsight"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Hindsight Coding-Agent Memory (Optional Opt-In Read-Only Slot)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Optional opt-in read-only Hindsight memory recall (enabled only when WRR_ENABLE_HINDSIGHT=1 per ADR-R06)."
     }
 

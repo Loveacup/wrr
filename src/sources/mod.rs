@@ -1,4 +1,6 @@
 pub mod academic;
+pub mod composio;
+pub mod exa;
 pub mod github;
 pub mod linear;
 pub mod mcporter;
@@ -10,6 +12,7 @@ pub mod packages;
 pub mod web_apis;
 
 use crate::decision::SourceDescriptor;
+use crate::profile::{resolve_binary, resolved_mcporter_catalog_path};
 use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
@@ -20,13 +23,14 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use regex::Regex;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[async_trait]
 pub trait SourceAdapter: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn display_name(&self) -> &'static str;
-    fn dialect_hint(&self) -> &'static str;
+    fn id(&self) -> &str;
+    fn display_name(&self) -> &str;
+    fn dialect_hint(&self) -> &str;
     fn is_scout(&self) -> bool {
         false
     }
@@ -45,8 +49,10 @@ pub trait SourceAdapter: Send + Sync {
 pub struct SourceRegistry {
     adapters: Vec<Arc<dyn SourceAdapter>>,
     by_id: HashMap<String, Arc<dyn SourceAdapter>>,
+    dynamic_adapters: RwLock<Vec<Arc<dyn SourceAdapter>>>,
     health_map: HashMap<String, HealthStatus>,
     secrets: SecretStore,
+    composio: Arc<composio::ComposioClient>,
     http: reqwest::Client,
 }
 
@@ -69,7 +75,9 @@ impl SourceRegistry {
         remote_hub: RemoteHubClient,
     ) -> Self {
         let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
-        Self::build_with_obsidian(secrets, health_map, remote_hub, obs)
+        let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
+        let exa_adapter = Arc::new(exa::ExaDirectAdapter::new(secrets.clone()));
+        Self::build_with_components(secrets, health_map, remote_hub, obs, composio, exa_adapter)
     }
 
     pub fn with_custom_obsidian(
@@ -78,29 +86,54 @@ impl SourceRegistry {
         remote_hub: RemoteHubClient,
         obsidian_adapter: obsidian_qmd::ObsidianQmdAdapter,
     ) -> Self {
-        Self::build_with_obsidian(secrets, health_map, remote_hub, Arc::new(obsidian_adapter))
+        let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
+        let exa_adapter = Arc::new(exa::ExaDirectAdapter::new(secrets.clone()));
+        Self::build_with_components(
+            secrets,
+            health_map,
+            remote_hub,
+            Arc::new(obsidian_adapter),
+            composio,
+            exa_adapter,
+        )
     }
 
-    fn build_with_obsidian(
+    pub fn with_composio_and_exa(
+        secrets: SecretStore,
+        health_map: HashMap<String, HealthStatus>,
+        remote_hub: RemoteHubClient,
+        composio: Arc<composio::ComposioClient>,
+        exa_adapter: Arc<exa::ExaDirectAdapter>,
+    ) -> Self {
+        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
+        Self::build_with_components(secrets, health_map, remote_hub, obs, composio, exa_adapter)
+    }
+
+    fn build_with_components(
         secrets: SecretStore,
         health_map: HashMap<String, HealthStatus>,
         remote_hub: RemoteHubClient,
         obsidian_adapter: Arc<dyn SourceAdapter>,
+        composio: Arc<composio::ComposioClient>,
+        exa_adapter: Arc<dyn SourceAdapter>,
     ) -> Self {
+        // Place paid primary Exa Direct REST early so bounded scorer slices never drop it.
+        // Note: composio:firecrawl is STRICTLY excluded from search adapters (open() Stage 3 only).
         let mut adapters: Vec<Arc<dyn SourceAdapter>> = vec![
+            exa_adapter,
             obsidian_adapter,
+            Arc::new(web_apis::TavilyAdapter::new(secrets.clone())),
+            Arc::new(web_apis::BraveAdapter::new(secrets.clone())),
+            Arc::new(composio::ComposioYouSearchAdapter::new(composio.clone())),
             Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub)),
             Arc::new(github::GitHubAdapter::new(secrets.clone())),
             Arc::new(academic::AcademicAdapter::new()),
             Arc::new(packages::PackagesAdapter::new()),
-            Arc::new(web_apis::TavilyAdapter::new(secrets.clone())),
-            Arc::new(web_apis::BraveAdapter::new(secrets.clone())),
             Arc::new(web_apis::BochaAdapter::new(secrets.clone())),
-            Arc::new(opencli::OpenCliAdapter::new()),
-            Arc::new(opencli::AgentReachAdapter::new()),
-            Arc::new(optional_local::SagAdapter::new(secrets.clone())),
-            Arc::new(optional_local::HindsightAdapter::new()),
-            Arc::new(mcporter::ExaAdapter::new()),
+            Arc::new(composio::ComposioRedditAdapter::new(composio.clone())),
+            Arc::new(composio::ComposioYouTubeAdapter::new(composio.clone())),
+            Arc::new(composio::ComposioKaggleAdapter::new(composio.clone())),
+            Arc::new(composio::ComposioTwitterAdapter::new(composio.clone())),
             Arc::new(mcporter::Context7Adapter::new()),
             Arc::new(mcporter::TikHubAdapter::xiaohongshu()),
             Arc::new(mcporter::TikHubAdapter::bilibili()),
@@ -108,6 +141,10 @@ impl SourceRegistry {
             Arc::new(mcporter::TikHubAdapter::reddit()),
             Arc::new(mcporter::TikHubAdapter::twitter()),
             Arc::new(mcporter::TikHubAdapter::youtube()),
+            Arc::new(opencli::OpenCliAdapter::new()),
+            Arc::new(opencli::AgentReachAdapter::new()),
+            Arc::new(optional_local::SagAdapter::new(secrets.clone())),
+            Arc::new(optional_local::HindsightAdapter::new()),
             Arc::new(model_search::GeminiSearchScout::new(secrets.clone())),
             Arc::new(model_search::GptSearchScout::new(secrets.clone())),
             Arc::new(model_search::DeepSeekScout::new(secrets.clone())),
@@ -119,6 +156,11 @@ impl SourceRegistry {
         for a in &adapters {
             by_id.insert(a.id().to_string(), a.clone());
         }
+        let initial_dynamic = composio
+            .load_cached_snapshot_sync()
+            .map(|snap| composio.build_dynamic_adapters_from_snapshot(&snap))
+            .unwrap_or_default();
+
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
@@ -130,17 +172,86 @@ impl SourceRegistry {
         Self {
             adapters,
             by_id,
+            dynamic_adapters: RwLock::new(initial_dynamic),
             health_map,
             secrets,
+            composio,
             http,
         }
     }
 
+    pub fn set_cache_dir(&self, dir: PathBuf) {
+        self.composio.set_cache_dir(dir);
+        let refreshed = self
+            .composio
+            .load_cached_snapshot_sync()
+            .map(|snap| self.composio.build_dynamic_adapters_from_snapshot(&snap))
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.dynamic_adapters.write() {
+            *guard = refreshed;
+        }
+    }
+
+    pub fn composio(&self) -> &Arc<composio::ComposioClient> {
+        &self.composio
+    }
+
+    fn has_exa_mcporter_fallback() -> bool {
+        resolve_binary("mcporter").is_some() && resolved_mcporter_catalog_path().is_file()
+    }
+
+    fn composio_builtin_health(
+        &self,
+        id: &str,
+        snap: Option<&composio::ComposioDiscoverySnapshot>,
+    ) -> HealthStatus {
+        let Some((tk, slug)) = (match id {
+            "composio:yousearch" => Some(("yousearch", "YOUSEARCH_YOU_SEARCH")),
+            "composio:reddit" => Some(("reddit", "REDDIT_SEARCH_ACROSS_SUBREDDITS")),
+            "composio:youtube" => Some(("youtube", "YOUTUBE_SEARCH_YOU_TUBE")),
+            "composio:kaggle" => Some(("kaggle", "KAGGLE_LIST_DATASETS")),
+            "composio:twitter" => Some(("twitter", "TWITTER_RECENT_SEARCH")),
+            _ => None,
+        }) else {
+            return HealthStatus::OptionalUnconfigured;
+        };
+        if let Some(s) = snap {
+            return self.composio.toolkit_health_from_snapshot(tk, slug, s).0;
+        }
+        if self.composio.has_api_key_fast() {
+            if tk == "twitter" {
+                HealthStatus::OptionalUnconfigured
+            } else {
+                HealthStatus::Ok
+            }
+        } else {
+            HealthStatus::OptionalUnconfigured
+        }
+    }
+
     pub fn descriptors(&self) -> Vec<SourceDescriptor> {
-        self.adapters
+        let cached_snap = self.composio.load_cached_snapshot_sync();
+        let mut all_adapters = self.adapters.clone();
+        if let Ok(dyn_list) = self.dynamic_adapters.read() {
+            for a in dyn_list.iter() {
+                if !all_adapters.iter().any(|existing| existing.id() == a.id()) {
+                    all_adapters.push(a.clone());
+                }
+            }
+        }
+        all_adapters
             .iter()
             .map(|a| {
                 let default_health = match a.id() {
+                    "exa" => {
+                        if self.secrets.has_fast(&["EXA_API_KEY"])
+                            || Self::has_exa_mcporter_fallback()
+                        {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
                     "tavily" => {
                         if self.secrets.has_fast(&["TAVILY_API_KEY"]) {
                             HealthStatus::Ok
@@ -160,6 +271,20 @@ impl SourceRegistry {
                     }
                     "bocha" => {
                         if self.secrets.has_fast(&["BOCHA_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::OptionalUnconfigured
+                        }
+                    }
+                    "composio:yousearch"
+                    | "composio:reddit"
+                    | "composio:youtube"
+                    | "composio:kaggle"
+                    | "composio:twitter" => {
+                        self.composio_builtin_health(a.id(), cached_snap.as_ref())
+                    }
+                    id if id.starts_with("composio:") => {
+                        if self.composio.has_api_key_fast() {
                             HealthStatus::Ok
                         } else {
                             HealthStatus::OptionalUnconfigured
@@ -220,16 +345,57 @@ impl SourceRegistry {
             .collect()
     }
 
-    /// Resolves descriptors using cached `health.json` on the `0ms` hot path, and falls back to
-    /// async `SecretStore` lookup (env -> `.env` -> SOPS) for newly-added keyed adapters when
-    /// no cached `health.json` entry exists yet.
+    /// Resolves descriptors using cached `health.json` on the `0ms` hot path, lazily refreshes
+    /// Composio dynamic discovery when `COMPOSIO_API_KEY` is configured and cache is missing/stale,
+    /// and falls back to async `SecretStore` lookup (env -> `.env` -> SOPS) for keyed adapters.
     pub async fn descriptors_resolved(&self) -> Vec<SourceDescriptor> {
+        let composio_snap = if self.secrets.get_composio_api_key().await.is_some() {
+            match self.composio.discover(false).await {
+                Ok(snap) => {
+                    let dyn_adapters = self.composio.build_dynamic_adapters_from_snapshot(&snap);
+                    if let Ok(mut guard) = self.dynamic_adapters.write() {
+                        *guard = dyn_adapters;
+                    }
+                    Some(snap)
+                }
+                Err(_) => self.composio.load_cached_snapshot_sync(),
+            }
+        } else {
+            None
+        };
+
         let mut descs = self.descriptors();
         for d in &mut descs {
+            if d.id.starts_with("composio:") {
+                if let Some(ref snap) = composio_snap {
+                    match d.id.as_str() {
+                        "composio:yousearch"
+                        | "composio:reddit"
+                        | "composio:youtube"
+                        | "composio:kaggle"
+                        | "composio:twitter" => {
+                            d.health = self.composio_builtin_health(&d.id, Some(snap));
+                        }
+                        _ => {
+                            d.health = HealthStatus::Ok;
+                        }
+                    }
+                    continue;
+                }
+            }
             if self.health_map.contains_key(&d.id) {
                 continue;
             }
             match d.id.as_str() {
+                "exa" => {
+                    d.health = if self.secrets.get_exa_api_key().await.is_some()
+                        || Self::has_exa_mcporter_fallback()
+                    {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
                 "tavily" => {
                     d.health = if self.secrets.get_tavily_api_key().await.is_some() {
                         HealthStatus::Ok
@@ -275,11 +441,20 @@ impl SourceRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn SourceAdapter>> {
-        self.by_id.get(id).cloned()
+        if let Some(a) = self.by_id.get(id) {
+            return Some(a.clone());
+        }
+        if let Ok(dyn_list) = self.dynamic_adapters.read() {
+            if let Some(a) = dyn_list.iter().find(|a| a.id() == id) {
+                return Some(a.clone());
+            }
+        }
+        None
     }
 
     /// Universal locator opener: dispatches structured vertical adapters FIRST
-    /// (Obsidian, Linear, Packages, Academic 4D, GitHub) before falling back to generic HTTP/Exa.
+    /// (Obsidian, Linear, Packages, Academic 4D, GitHub, Composio Reddit) before falling back
+    /// to the 3-stage HTTP -> Exa `/contents` -> Composio Firecrawl waterfall.
     pub async fn open_locator(
         &self,
         locator: &str,
@@ -318,6 +493,13 @@ impl SourceRegistry {
                 }
             }
         }
+        if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
+            if let Some(reddit) = self.get("composio:reddit") {
+                if let Ok(res) = reddit.open(loc, line_range).await {
+                    return Ok(res);
+                }
+            }
+        }
         if loc.starts_with("http://") || loc.starts_with("https://") {
             return self.open_http_or_exa(loc, line_range).await;
         }
@@ -328,12 +510,19 @@ impl SourceRegistry {
         Err(anyhow!("unsupported locator '{}'", locator))
     }
 
+    /// 3-stage web page reader waterfall:
+    ///   - Stage 1: direct HTTP fetch (immediate success if cleaned text >= 240 chars; keep fallback if >= 180 chars)
+    ///   - Stage 2: paid `exa` `/contents` (`ExaDirectAdapter::open()`)
+    ///   - Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
+    ///     Stages 1 & 2 failed or yielded insufficient content (< 180 chars)
     async fn open_http_or_exa(
         &self,
         url: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
-        // Attempt direct HTTP fetch first (fast & zero extra quota)
+        let mut http_fallback: Option<OpenResponse> = None;
+
+        // Stage 1: Direct HTTP fetch (fast & zero extra quota)
         if let Ok(resp) = self.http.get(url).send().await {
             if resp.status().is_success() {
                 let final_url = resp.url().to_string();
@@ -341,8 +530,9 @@ impl SourceRegistry {
                 let title = extract_html_title(&raw).unwrap_or_else(|| final_url.clone());
                 let text = html_to_clean_text(&raw);
                 if text.len() >= 180 {
-                    let (sliced, actual_range, total_lines, depth) = slice_lines(&text, line_range, 160);
-                    return Ok(OpenResponse {
+                    let (sliced, actual_range, total_lines, depth) =
+                        slice_lines(&text, line_range, 160);
+                    let opened = OpenResponse {
                         locator: url.to_string(),
                         canonical_key: canonicalize_locator(url),
                         source: "http_fetch".to_string(),
@@ -361,14 +551,43 @@ impl SourceRegistry {
                         published_at: None,
                         updated_at: None,
                         observed_at: now_rfc3339(),
-                    });
+                    };
+                    if text.len() >= 240 {
+                        return Ok(opened);
+                    }
+                    http_fallback = Some(opened);
                 }
             }
         }
 
-        // Fallback to Exa web_fetch_exa via mcporter
+        // Stage 2: Paid Exa `/contents` (`ExaDirectAdapter::open()`)
+        let mut exa_fallback: Option<OpenResponse> = None;
         if let Some(exa) = self.get("exa") {
-            return exa.open(url, line_range).await;
+            if let Ok(exa_resp) = exa.open(url, line_range).await {
+                if exa_resp.content.trim().len() >= 180 {
+                    return Ok(exa_resp);
+                }
+                if !exa_resp.content.trim().is_empty() {
+                    exa_fallback = Some(exa_resp);
+                }
+            }
+        }
+
+        // If Stage 1 already met the >= 180 char threshold, return it without burning Firecrawl credits.
+        if let Some(fb) = http_fallback {
+            return Ok(fb);
+        }
+
+        // Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
+        // Stages 1 & 2 failed or yielded insufficient content (< 180 chars).
+        if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
+            if !fc_resp.content.trim().is_empty() {
+                return Ok(fc_resp);
+            }
+        }
+
+        if let Some(fb) = exa_fallback {
+            return Ok(fb);
         }
         Err(anyhow!("failed to fetch primary document at {}", url))
     }

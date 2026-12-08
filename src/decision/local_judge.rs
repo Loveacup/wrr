@@ -1,7 +1,8 @@
 use super::heuristic_judge::HeuristicJudge;
 use super::{
-    ClaimVerification, ClaimsAndLeads, DecisionJudge, HopDecisionState, NextHopDecision,
-    QueryPlanner, RerankOutcome, SourceDescriptor, SourceSelection,
+    enforce_exa_primary_priority, is_source_healthy, ClaimVerification, ClaimsAndLeads,
+    DecisionJudge, HopDecisionState, NextHopDecision, QueryPlanner, RerankOutcome,
+    SourceDescriptor, SourceSelection,
 };
 use crate::profile::{
     resolved_local_judge_model, resolved_local_judge_url, resolved_planner_model,
@@ -188,15 +189,7 @@ impl DecisionJudge for LocalOpenAiJudge {
     ) -> Result<SourceSelection> {
         let healthy: Vec<&SourceDescriptor> = available
             .iter()
-            .filter(|s| {
-                !matches!(
-                    s.health,
-                    crate::types::HealthStatus::MissingConfig
-                        | crate::types::HealthStatus::UpstreamError
-                        | crate::types::HealthStatus::LocalOrAuthFault
-                        | crate::types::HealthStatus::OptionalUnconfigured
-                )
-            })
+            .filter(|s| is_source_healthy(s))
             .collect();
         let src_list: Vec<Value> = healthy
             .iter()
@@ -209,7 +202,7 @@ impl DecisionJudge for LocalOpenAiJudge {
             })
             .collect();
 
-        let sys = "You are a strict JSON research router. Select 2 to 5 best sources from the provided list. Both internal sources (obsidian_qmd, linear) and external sources have equal rights. If the question mentions a Linear issue key (e.g. ENG-123), project status, acceptance, or ADR verification, include linear + obsidian_qmd (+ github if code-related). For package versions/deps include packages. For external/web/general questions, prefer configured primary web search APIs (tavily, brave, bocha, exa) alongside vertical primary sources (github/academic/packages). For complex, comparative, architectural, benchmark, or latest/2026 questions, include vertical/web primary sources PLUS 1-2 healthy live model scouts (model_search:gemini, model_search:gpt, model_search:deepseek, or model_search:grok) to harvest primary citation URLs. Return ONLY JSON: {\"selected_sources\": [\"id1\", ...], \"rationale\": \"short reason\"}.";
+        let sys = "You are a strict JSON research router. Select 2 to 6 best sources from the provided list. Both internal sources (obsidian_qmd, linear) and external sources have equal rights. If the question mentions a Linear issue key (e.g. ENG-123), project status, acceptance, or ADR verification, include linear + obsidian_qmd (+ github if code-related). For package versions/deps include packages. For external/web/technical/research/docs/news questions, ALWAYS select paid primary 'exa' FIRST when healthy, paired with 'tavily', 'brave', and/or 'composio:yousearch' alongside vertical primary sources (github/academic/packages/composio:kaggle for datasets). For social/creator/community queries, prioritize paid primary 'tikhub-*' alongside 'composio:reddit'/'composio:youtube'/'composio:twitter'. For complex, comparative, architectural, benchmark, or latest/2026 questions, include vertical/web primary sources PLUS 1-2 healthy live model scouts (model_search:gemini, model_search:gpt, model_search:deepseek, or model_search:grok) to harvest primary citation URLs. Return ONLY JSON: {\"selected_sources\": [\"id1\", ...], \"rationale\": \"short reason\"}.";
         let user = json!({
             "question": question,
             "context": context,
@@ -219,7 +212,7 @@ impl DecisionJudge for LocalOpenAiJudge {
 
         let val = self.chat_json(sys, &user, 300).await?;
         let valid_ids: Vec<&str> = healthy.iter().map(|s| s.id.as_str()).collect();
-        let selected: Vec<String> = val
+        let mut selected: Vec<String> = val
             .get("selected_sources")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -233,6 +226,7 @@ impl DecisionJudge for LocalOpenAiJudge {
         if selected.is_empty() {
             return Err(anyhow!("local judge returned empty selected_sources"));
         }
+        enforce_exa_primary_priority(&mut selected, available);
         let rationale = val
             .get("rationale")
             .and_then(|v| v.as_str())

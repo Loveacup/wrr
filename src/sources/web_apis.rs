@@ -101,15 +101,15 @@ impl TavilyAdapter {
 
 #[async_trait]
 impl SourceAdapter for TavilyAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "tavily"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Tavily Web Search API (Primary)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Direct Tavily primary web search REST API (requires TAVILY_API_KEY); returns clean ranked snippets, URLs, and publication dates."
     }
 
@@ -237,15 +237,15 @@ impl BraveAdapter {
 
 #[async_trait]
 impl SourceAdapter for BraveAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "brave"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Brave Search REST API (Primary)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Direct Brave Search independent web index REST API (requires BRAVE_API_KEY); fast keyword and technical web search."
     }
 
@@ -362,15 +362,15 @@ impl BochaAdapter {
 
 #[async_trait]
 impl SourceAdapter for BochaAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "bocha"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Bocha Web Search API (Optional Primary)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Optional Bocha web search API (enabled when BOCHA_API_KEY is configured); strong Chinese and general web coverage with summaries."
     }
 

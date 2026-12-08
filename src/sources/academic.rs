@@ -700,15 +700,15 @@ pub fn reconstruct_inverted_index(val: Option<&Value>) -> String {
 
 #[async_trait]
 impl SourceAdapter for AcademicAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "academic"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Academic 4D (OpenAlex + arXiv + Crossref/S2 + Bidirectional Citations)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Scholarly papers, DOI/arXiv/OpenAlex W-ID resolution, bidirectional citation graph (referenced_works + cites:), venue/year, and retraction checks."
     }
 

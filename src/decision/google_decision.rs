@@ -1,7 +1,7 @@
 use super::heuristic_judge::HeuristicJudge;
 use super::{
-    ClaimVerification, DecisionJudge, HopDecisionState, NextHopDecision, RerankOutcome,
-    SourceDescriptor, SourceSelection,
+    enforce_exa_primary_priority, is_source_healthy, ClaimVerification, DecisionJudge,
+    HopDecisionState, NextHopDecision, RerankOutcome, SourceDescriptor, SourceSelection,
 };
 use crate::secrets::SecretStore;
 use crate::types::EvidenceItem;
@@ -143,19 +143,22 @@ impl DecisionJudge for GoogleDecision1Judge {
         context: Option<&str>,
         available: &[SourceDescriptor],
     ) -> Result<SourceSelection> {
-        let healthy: Vec<&SourceDescriptor> = available
+        let mut healthy: Vec<&SourceDescriptor> = available
             .iter()
-            .filter(|s| {
-                !matches!(
-                    s.health,
-                    crate::types::HealthStatus::MissingConfig
-                        | crate::types::HealthStatus::UpstreamError
-                        | crate::types::HealthStatus::LocalOrAuthFault
-                        | crate::types::HealthStatus::OptionalUnconfigured
-                )
-            })
-            .take(8)
+            .filter(|s| is_source_healthy(s))
             .collect();
+        // Ensure paid primary "exa" and companion web engines are never truncated out of the scored slice
+        healthy.sort_by_key(|s| match s.id.as_str() {
+            "exa" => 0,
+            "tavily" => 1,
+            "brave" => 2,
+            "composio:yousearch" => 3,
+            "obsidian_qmd" => 4,
+            "github" => 5,
+            "academic" => 6,
+            _ => 10,
+        });
+        healthy.truncate(10);
         if healthy.is_empty() {
             return Err(anyhow!("no healthy sources available"));
         }
@@ -205,6 +208,7 @@ impl DecisionJudge for GoogleDecision1Judge {
         if selected.is_empty() {
             selected = ranked.into_iter().take(3).map(|(id, _)| id).collect();
         }
+        enforce_exa_primary_priority(&mut selected, available);
         Ok(SourceSelection {
             backend: "google-decision-1".to_string(),
             selected_sources: selected,
@@ -409,6 +413,9 @@ impl DecisionJudge for GoogleDecision1Judge {
                 next_queries.push(format!("{} limitations benchmark comparison", state.question));
             }
             next_sources.push("exa".to_string());
+            next_sources.push("tavily".to_string());
+            next_sources.push("brave".to_string());
+            next_sources.push("composio:yousearch".to_string());
             next_sources.push("github".to_string());
             next_sources.push("academic".to_string());
         }

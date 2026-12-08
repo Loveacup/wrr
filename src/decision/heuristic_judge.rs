@@ -1,6 +1,7 @@
 use super::{
-    ClaimVerification, ClaimsAndLeads, DecisionJudge, HopDecisionState, NextHopDecision,
-    QueryPlanner, RerankOutcome, SourceDescriptor, SourceSelection,
+    enforce_exa_primary_priority, is_source_healthy, ClaimVerification, ClaimsAndLeads,
+    DecisionJudge, HopDecisionState, NextHopDecision, QueryPlanner, RerankOutcome,
+    SourceDescriptor, SourceSelection,
 };
 use crate::types::{
     extract_linear_issue_key, EvidenceGap, EvidenceItem, EvidenceTier, HealthStatus, HostCheckpoint,
@@ -206,23 +207,35 @@ impl DecisionJudge for HeuristicJudge {
             return Ok(exact);
         }
         let combined = format!("{} {}", question, context.unwrap_or("")).to_lowercase();
-        let has = |id: &str| {
-            available.iter().any(|s| {
-                s.id == id
-                    && !matches!(
-                        s.health,
-                        HealthStatus::MissingConfig
-                            | HealthStatus::UpstreamError
-                            | HealthStatus::LocalOrAuthFault
-                            | HealthStatus::OptionalUnconfigured
-                    )
-            })
-        };
+        let has = |id: &str| available.iter().any(|s| s.id == id && is_source_healthy(s));
         let mut selected = Vec::new();
+        let push_unique = |list: &mut Vec<String>, id: &str| {
+            if !list.iter().any(|existing| existing == id) {
+                list.push(id.to_string());
+            }
+        };
+
+        // Paid primary Exa Direct REST is ALWAYS #1 for external web/research queries when healthy,
+        // paired with independent multi-family web search companions.
+        if has("exa") {
+            push_unique(&mut selected, "exa");
+        }
+        if has("tavily") {
+            push_unique(&mut selected, "tavily");
+        }
+        if has("brave") {
+            push_unique(&mut selected, "brave");
+        }
+        if has("composio:yousearch") {
+            push_unique(&mut selected, "composio:yousearch");
+        }
+        if has("bocha") {
+            push_unique(&mut selected, "bocha");
+        }
 
         // Always consider internal vault alongside external sources (equal-rights routing)
         if has("obsidian_qmd") {
-            selected.push("obsidian_qmd".to_string());
+            push_unique(&mut selected, "obsidian_qmd");
         }
         // Route Linear live work state for Linear keywords, project/ticket status, acceptance, or ADR verification
         if (extract_linear_issue_key(question).is_some()
@@ -237,7 +250,7 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("ticket"))
             && has("linear")
         {
-            selected.push("linear".to_string());
+            push_unique(&mut selected, "linear");
         }
         if (combined.contains("crate")
             || combined.contains("crates.io")
@@ -248,18 +261,18 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("版本"))
             && has("packages")
         {
-            selected.push("packages".to_string());
+            push_unique(&mut selected, "packages");
         }
         if (combined.contains("hackernews") || combined.contains("hacker news") || combined.contains("v2ex"))
             && has("opencli")
         {
-            selected.push("opencli".to_string());
+            push_unique(&mut selected, "opencli");
         }
         if has("sag") {
-            selected.push("sag".to_string());
+            push_unique(&mut selected, "sag");
         }
         if has("hindsight") {
-            selected.push("hindsight".to_string());
+            push_unique(&mut selected, "hindsight");
         }
         if (combined.contains("github")
             || combined.contains("repo")
@@ -272,7 +285,7 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("源码"))
             && has("github")
         {
-            selected.push("github".to_string());
+            push_unique(&mut selected, "github");
         }
         if (combined.contains("paper")
             || combined.contains("arxiv")
@@ -285,19 +298,20 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("llm"))
             && has("academic")
         {
-            selected.push("academic".to_string());
+            push_unique(&mut selected, "academic");
         }
-        if has("exa") {
-            selected.push("exa".to_string());
-        }
-        if has("tavily") {
-            selected.push("tavily".to_string());
-        }
-        if has("brave") {
-            selected.push("brave".to_string());
-        }
-        if has("bocha") {
-            selected.push("bocha".to_string());
+        if (combined.contains("kaggle")
+            || combined.contains("dataset")
+            || combined.contains("datasets")
+            || combined.contains("benchmark")
+            || combined.contains("corpus")
+            || combined.contains("corpora")
+            || combined.contains("tabular")
+            || combined.contains("数据集")
+            || combined.contains("评测集"))
+            && has("composio:kaggle")
+        {
+            push_unique(&mut selected, "composio:kaggle");
         }
         if (combined.contains("docs")
             || combined.contains("api")
@@ -307,27 +321,99 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("文档"))
             && has("context7")
         {
-            selected.push("context7".to_string());
+            push_unique(&mut selected, "context7");
         }
-        if (combined.contains("小红书") || combined.contains("xhs")) && has("tikhub-xiaohongshu") {
-            selected.push("tikhub-xiaohongshu".to_string());
-        }
-        if (combined.contains("知乎") || combined.contains("zhihu")) && has("tikhub-zhihu") {
-            selected.push("tikhub-zhihu".to_string());
-        }
-        if (combined.contains("bilibili") || combined.contains("b站")) && has("tikhub-bilibili") {
-            selected.push("tikhub-bilibili".to_string());
-        }
-        if combined.contains("reddit") && has("tikhub-reddit") {
-            selected.push("tikhub-reddit".to_string());
-        }
-        if (combined.contains("twitter") || combined.contains("x.com") || combined.contains("推特"))
-            && has("tikhub-twitter")
+
+        // Paid primary TikHub social search workhorses prioritized whenever social/creator/community
+        // platforms are relevant, alongside dynamic Composio social adapters.
+        let mut matched_social_platform = false;
+        if combined.contains("小红书")
+            || combined.contains("xhs")
+            || combined.contains("xiaohongshu")
+            || combined.contains("种草")
         {
-            selected.push("tikhub-twitter".to_string());
+            matched_social_platform = true;
+            if has("tikhub-xiaohongshu") {
+                push_unique(&mut selected, "tikhub-xiaohongshu");
+            }
         }
-        if combined.contains("youtube") && has("tikhub-youtube") {
-            selected.push("tikhub-youtube".to_string());
+        if combined.contains("知乎") || combined.contains("zhihu") {
+            matched_social_platform = true;
+            if has("tikhub-zhihu") {
+                push_unique(&mut selected, "tikhub-zhihu");
+            }
+        }
+        if combined.contains("bilibili") || combined.contains("b站") || combined.contains("up主") {
+            matched_social_platform = true;
+            if has("tikhub-bilibili") {
+                push_unique(&mut selected, "tikhub-bilibili");
+            }
+        }
+        if combined.contains("reddit")
+            || combined.contains("subreddit")
+            || combined.contains("r/")
+            || combined.contains("discussion")
+            || combined.contains("社区讨论")
+        {
+            matched_social_platform = true;
+            if has("tikhub-reddit") {
+                push_unique(&mut selected, "tikhub-reddit");
+            }
+            if has("composio:reddit") {
+                push_unique(&mut selected, "composio:reddit");
+            }
+        }
+        if combined.contains("twitter")
+            || combined.contains("x.com")
+            || combined.contains("推特")
+            || combined.contains("tweet")
+        {
+            matched_social_platform = true;
+            if has("tikhub-twitter") {
+                push_unique(&mut selected, "tikhub-twitter");
+            }
+            if has("composio:twitter") {
+                push_unique(&mut selected, "composio:twitter");
+            }
+        }
+        if combined.contains("youtube")
+            || combined.contains("youtuber")
+            || combined.contains("conference talk")
+            || combined.contains("video demo")
+        {
+            matched_social_platform = true;
+            if has("tikhub-youtube") {
+                push_unique(&mut selected, "tikhub-youtube");
+            }
+            if has("composio:youtube") {
+                push_unique(&mut selected, "composio:youtube");
+            }
+        }
+        let broad_social_cue = combined.contains("social media")
+            || combined.contains("creator")
+            || combined.contains("community")
+            || combined.contains("社交媒体")
+            || combined.contains("博主")
+            || combined.contains("网友")
+            || combined.contains("社区");
+        if broad_social_cue && !matched_social_platform {
+            for paid_social in [
+                "tikhub-twitter",
+                "tikhub-reddit",
+                "tikhub-xiaohongshu",
+                "tikhub-zhihu",
+                "tikhub-youtube",
+                "tikhub-bilibili",
+            ] {
+                if has(paid_social) {
+                    push_unique(&mut selected, paid_social);
+                }
+            }
+            for comp_social in ["composio:reddit", "composio:youtube", "composio:twitter"] {
+                if has(comp_social) {
+                    push_unique(&mut selected, comp_social);
+                }
+            }
         }
 
         // Add verified live model search scouts for broad / complex / latest questions
@@ -343,29 +429,30 @@ impl DecisionJudge for HeuristicJudge {
             || combined.len() > 48;
         if needs_scout {
             if has("model_search:gemini") {
-                selected.push("model_search:gemini".to_string());
+                push_unique(&mut selected, "model_search:gemini");
             }
             if has("model_search:gpt") {
-                selected.push("model_search:gpt".to_string());
+                push_unique(&mut selected, "model_search:gpt");
             }
             if has("model_search:deepseek") {
-                selected.push("model_search:deepseek".to_string());
+                push_unique(&mut selected, "model_search:deepseek");
             }
             if has("model_search:grok") {
-                selected.push("model_search:grok".to_string());
+                push_unique(&mut selected, "model_search:grok");
             }
         }
 
         if selected.is_empty() {
-            for s in available.iter().take(3) {
-                selected.push(s.id.clone());
+            for s in available.iter().filter(|s| is_source_healthy(s)).take(3) {
+                push_unique(&mut selected, &s.id);
             }
         }
+        enforce_exa_primary_priority(&mut selected, available);
 
         Ok(SourceSelection {
             backend: "heuristic".to_string(),
             selected_sources: selected,
-            rationale: "heuristic domain + equal-rights internal/external routing".to_string(),
+            rationale: "heuristic domain + paid Exa #1 web + TikHub primary social + equal-rights internal/external routing".to_string(),
         })
     }
 
@@ -494,9 +581,10 @@ impl DecisionJudge for HeuristicJudge {
             if next_queries.is_empty() {
                 next_queries.push(format!("{} limitations criticism benchmark", state.question));
             }
+            next_sources.push("exa".to_string());
             next_sources.push("tavily".to_string());
             next_sources.push("brave".to_string());
-            next_sources.push("exa".to_string());
+            next_sources.push("composio:yousearch".to_string());
             next_sources.push("github".to_string());
             next_sources.push("academic".to_string());
         }

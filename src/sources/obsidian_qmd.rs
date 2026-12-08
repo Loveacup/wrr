@@ -464,15 +464,15 @@ pub fn extract_wikilinks(raw: &str) -> Vec<String> {
 
 #[async_trait]
 impl SourceAdapter for ObsidianQmdAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "obsidian_qmd"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Obsidian Vault + QMD (Read-Only)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Internal Obsidian knowledge vault via QMD BM25/vsearch + direct read-only .md line-window readback; short keywords in Chinese or English work best."
     }
 

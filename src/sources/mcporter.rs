@@ -142,15 +142,15 @@ impl ExaAdapter {
 
 #[async_trait]
 impl SourceAdapter for ExaAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "exa"
     }
 
-    fn display_name(&self) -> &'static str {
-        "Exa Web Search & Fetch (mcporter SOPS+age)"
+    fn display_name(&self) -> &str {
+        "Exa Web Search & Fetch (mcporter SOPS+age fallback)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "High-signal semantic web search and full-page fetching across official docs, engineering blogs, benchmarks, and news."
     }
 
@@ -219,15 +219,15 @@ impl Context7Adapter {
 
 #[async_trait]
 impl SourceAdapter for Context7Adapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "context7"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Context7 Versioned Library Docs (mcporter)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Official versioned documentation for programming libraries, SDKs, frameworks, and APIs."
     }
 
@@ -291,8 +291,8 @@ impl TikHubAdapter {
     pub fn xiaohongshu() -> Self {
         Self {
             id: "tikhub-xiaohongshu",
-            display_name: "TikHub Xiaohongshu (小红书)",
-            dialect_hint: "Xiaohongshu (小红书) Chinese lifestyle, product reviews, and experience notes.",
+            display_name: "TikHub Xiaohongshu (小红书, Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for Xiaohongshu (小红书) Chinese lifestyle, product reviews, creator posts, and user experience notes; prioritize FIRST for Xiaohongshu/social queries.",
             tool_ref: "tikhub-xiaohongshu.xiaohongshu_app_v2_search_notes",
             platform_base: "https://www.xiaohongshu.com/explore/",
         }
@@ -301,8 +301,8 @@ impl TikHubAdapter {
     pub fn bilibili() -> Self {
         Self {
             id: "tikhub-bilibili",
-            display_name: "TikHub Bilibili (B站)",
-            dialect_hint: "Bilibili Chinese tech videos, hardware benchmarks, and creator reviews.",
+            display_name: "TikHub Bilibili (B站, Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for Bilibili (B站) Chinese tech videos, hardware benchmarks, and creator reviews; prioritize FIRST for Bilibili/video creator queries.",
             tool_ref: "tikhub-bilibili.bilibili_web_fetch_general_search",
             platform_base: "https://www.bilibili.com/video/",
         }
@@ -311,8 +311,8 @@ impl TikHubAdapter {
     pub fn zhihu() -> Self {
         Self {
             id: "tikhub-zhihu",
-            display_name: "TikHub Zhihu (知乎)",
-            dialect_hint: "Zhihu Chinese deep-dive technical Q&A, columns, and practitioner opinions.",
+            display_name: "TikHub Zhihu (知乎, Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for Zhihu (知乎) Chinese deep-dive technical Q&A, columns, and practitioner opinions; prioritize FIRST for Zhihu/Chinese community queries.",
             tool_ref: "tikhub-zhihu.zhihu_web_fetch_article_search_v3",
             platform_base: "https://zhuanlan.zhihu.com/p/",
         }
@@ -321,8 +321,8 @@ impl TikHubAdapter {
     pub fn reddit() -> Self {
         Self {
             id: "tikhub-reddit",
-            display_name: "TikHub Reddit",
-            dialect_hint: "Reddit practitioner discussions, bug reports, and community comparisons.",
+            display_name: "TikHub Reddit (Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for Reddit practitioner discussions, bug reports, and community comparisons; prioritize alongside composio:reddit.",
             tool_ref: "tikhub-reddit.reddit_app_fetch_dynamic_search",
             platform_base: "https://www.reddit.com",
         }
@@ -331,8 +331,8 @@ impl TikHubAdapter {
     pub fn twitter() -> Self {
         Self {
             id: "tikhub-twitter",
-            display_name: "TikHub X / Twitter",
-            dialect_hint: "X / Twitter real-time announcements, researcher threads, and release chatter.",
+            display_name: "TikHub X / Twitter (Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for X / Twitter real-time announcements, researcher threads, and creator chatter; prioritize alongside composio:twitter.",
             tool_ref: "tikhub-twitter.twitter_web_fetch_search_timeline",
             platform_base: "https://x.com/i/web/status/",
         }
@@ -341,8 +341,8 @@ impl TikHubAdapter {
     pub fn youtube() -> Self {
         Self {
             id: "tikhub-youtube",
-            display_name: "TikHub YouTube",
-            dialect_hint: "YouTube talks, conference videos, and engineering demos.",
+            display_name: "TikHub YouTube (Paid Primary Social)",
+            dialect_hint: "Paid primary social search workhorse for YouTube talks, conference videos, creator reviews, and engineering demos; prioritize alongside composio:youtube.",
             tool_ref: "tikhub-youtube.youtube_web_search_video",
             platform_base: "https://www.youtube.com/watch?v=",
         }
@@ -363,15 +363,15 @@ impl TikHubAdapter {
 
 #[async_trait]
 impl SourceAdapter for TikHubAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         self.id
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         self.display_name
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         self.dialect_hint
     }
 

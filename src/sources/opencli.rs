@@ -128,15 +128,15 @@ impl OpenCliAdapter {
 
 #[async_trait]
 impl SourceAdapter for OpenCliAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "opencli"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "OpenCLI Public Site Adapters (HackerNews / V2EX / cross-device SSH fallback)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Public-first non-interactive site adapters via opencli (e.g. Hacker News top/discussions, V2EX hot) with cross-device WRR_OPENCLI_REMOTE_SSH fallback for login-gated sessions."
     }
 
@@ -329,15 +329,15 @@ impl AgentReachAdapter {
 
 #[async_trait]
 impl SourceAdapter for AgentReachAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "agent_reach"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Agent-Reach CLI Reader (YouTube / Bilibili / V2EX / Web)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Non-interactive search and URL reader via agent-reach CLI (YouTube, Bilibili, V2EX, web search/read)."
     }
 

@@ -10,12 +10,13 @@ use wrr::decision::heuristic_judge::HeuristicJudge;
 use wrr::decision::jev_judge::JevJudge;
 use wrr::decision::local_judge::LocalOpenAiJudge;
 use wrr::decision::{
-    DecisionJudge, DecisionRouter, HopDecisionState, JudgeMode, QueryPlanner, SourceDescriptor,
+    enforce_exa_primary_priority, DecisionJudge, DecisionRouter, HopDecisionState, JudgeMode,
+    QueryPlanner, SourceDescriptor,
 };
 use wrr::doctor::{
     probe_bocha_with_base, probe_brave_with_base, probe_deepseek_with_models_url,
-    probe_github_with_base, probe_grok_with_config, probe_linear, probe_obsidian_qmd_with_local,
-    probe_tavily_with_base,
+    probe_exa_with_base, probe_github_with_base, probe_grok_with_config, probe_linear,
+    probe_obsidian_qmd_with_local, probe_tavily_with_base,
 };
 use wrr::feedback::{aggregate_feedback_events, render_issue_draft_markdown};
 use wrr::profile::{
@@ -30,16 +31,22 @@ use wrr::serve::{
 };
 use wrr::session::{count_independent_primary_families, SessionLedger};
 use wrr::sources::academic::{AcademicAdapter, CitationEdge};
+use wrr::sources::composio::{
+    extract_tool_version, inspect_composio_execute_response, ComposioClient, ComposioKaggleAdapter,
+    ComposioRedditAdapter, ComposioTwitterAdapter, ComposioYouSearchAdapter,
+    ComposioYouTubeAdapter,
+};
+use wrr::sources::exa::ExaDirectAdapter;
 use wrr::sources::github::GitHubAdapter;
 use wrr::sources::linear::LinearAdapter;
 use wrr::sources::model_search::{
     build_scout_lead_item, extract_markdown_and_bare_links, parse_opencli_grok_status,
-    DeepSeekScout, GrokConfig, GrokScout,
+    DeepSeekScout, GrokConfig, GrokScout, GROK_RELAY_TIMEOUT_SECS,
 };
 use wrr::sources::obsidian_qmd::{extract_wikilinks, parse_yaml_frontmatter, ObsidianQmdAdapter};
 use wrr::sources::opencli::{
     build_agent_reach_search_args, extract_cli_error_detail, is_login_or_bridge_error,
-    parse_first_json_value, AgentReachAdapter,
+    parse_first_json_value,
 };
 use wrr::sources::optional_local::SagAdapter;
 use wrr::sources::packages::PackagesAdapter;
@@ -762,7 +769,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     .await;
     assert_eq!(st_unauth, 401);
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.2.2
+    // Valid Bearer token => 200 OK on /v1/health with version 0.2.3
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -771,7 +778,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.2.2"));
+    assert_eq!(health_json["version"], json!("0.2.3"));
 
     // POST /v1/open on a temporary local .md file
     let note = tmp.path().join("serve_open_test.md");
@@ -2155,7 +2162,8 @@ async fn test_v022_agent_reach_flags_stdout_json_error_and_single_telemetry_writ
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_bin, perms).unwrap();
 
-        let adapter = AgentReachAdapter::with_bin(fake_bin.to_string_lossy().to_string());
+        let adapter =
+            wrr::sources::opencli::AgentReachAdapter::with_bin(fake_bin.to_string_lossy().to_string());
         let err = adapter.search("rust", 2).await.unwrap_err();
         let err_s = err.to_string();
         assert!(
@@ -2439,4 +2447,904 @@ async fn test_v022_verify_premise_guard_sufficiency_fidelity_outbound_leads_nois
     assert_eq!(corroborating_primary_families(&[good, noise1, noise2]), 1);
 
     judge_srv.abort();
+}
+
+// === v0.2.3 Contract Tests: Exa Paid #1 Direct REST, 3-Stage Open Waterfall, Dynamic Composio, Grok Timeout ===
+
+#[test]
+fn test_v023_grok_scout_relay_timeout_under_12s_and_secret_has_fast_env_sops() {
+    assert!(
+        GROK_RELAY_TIMEOUT_SECS <= 12,
+        "GrokScout per-relay timeout must be <= 12s, got {}",
+        GROK_RELAY_TIMEOUT_SECS
+    );
+    assert!(GrokScout::relay_timeout_secs() <= 12);
+
+    // Verify SecretStore::has_fast detects EXA_API_KEY and COMPOSIO_API_KEY in .env AND top-level SOPS JSON keys
+    let tmp = tempfile::tempdir().unwrap();
+    let env_path = tmp.path().join("mock.env");
+    std::fs::write(&env_path, "EXA_API_KEY=mock-exa-env-key\n").unwrap();
+
+    let sops_path = tmp.path().join("mock.sops.json");
+    std::fs::write(
+        &sops_path,
+        json!({
+            "COMPOSIO_API_KEY": "ENC[AES256_GCM,data:mock_encrypted_blob]",
+            "sops": { "version": "3.9.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.env_file_path = Some(env_path.to_string_lossy().to_string());
+    profile.sops_bundle_path = Some(sops_path.to_string_lossy().to_string());
+    let store = SecretStore::with_profile_isolated(profile);
+
+    assert!(store.has_fast(&["EXA_API_KEY"]));
+    assert!(store.has_fast(&["COMPOSIO_API_KEY"]));
+    assert!(!store.has_fast(&["NON_EXISTENT_SECRET_KEY"]));
+    assert!(!store.has_fast(&["sops"]));
+}
+
+#[tokio::test]
+async fn test_v023_exa_direct_rest_adapter_and_number_one_routing_priority() {
+    // 1. Mock Exa REST server validating POST /search and POST /contents with x-api-key
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+                let key_ok = lower.contains("x-api-key: mock-exa-key");
+                let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let (status, resp_body) = if !key_ok {
+                    ("401 Unauthorized", json!({"error": "missing x-api-key"}).to_string())
+                } else if target == "/search" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    assert_eq!(parsed["type"], json!("auto"));
+                    assert!(parsed["numResults"].as_u64().unwrap_or(0) >= 1);
+                    let long_text = "Tokio CancellationToken enables structured graceful shutdown across spawned async tasks in Rust. ".repeat(4);
+                    (
+                        "200 OK",
+                        json!({
+                            "resolvedSearchType": "neural",
+                            "results": [
+                                {
+                                    "title": "Tokio Graceful Shutdown Guide",
+                                    "url": "https://tokio.rs/tokio/topics/shutdown",
+                                    "publishedDate": "2026-06-15",
+                                    "author": "Tokio Maintainers",
+                                    "score": 0.94,
+                                    "highlights": ["Use CancellationToken for cooperative task cancellation."],
+                                    "text": long_text
+                                },
+                                {
+                                    "title": "Short Entry",
+                                    "url": "https://docs.rs/tokio-util/latest/tokio_util/sync/struct.CancellationToken.html",
+                                    "highlights": ["Brief API note."],
+                                    "text": ""
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/contents" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    assert_eq!(parsed["text"], json!(true));
+                    assert_eq!(parsed["livecrawl"], json!("fallback"));
+                    (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "title": "Tokio Shutdown Full Content",
+                                "url": "https://tokio.rs/tokio/topics/shutdown",
+                                "publishedDate": "2026-06-15",
+                                "author": "Tokio Team",
+                                "text": "Line 1: Graceful shutdown\nLine 2: CancellationToken\nLine 3: TaskTracker"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut map = std::collections::HashMap::new();
+    map.insert("EXA_API_KEY".to_string(), "mock-exa-key".to_string());
+    let secrets = SecretStore::from_in_memory(map);
+
+    let exa = ExaDirectAdapter::with_api_base(secrets.clone(), &base).with_mcporter_fallback(false);
+    assert_eq!(exa.id(), "exa");
+    assert!(exa.display_name().contains("Paid Workhorse"));
+    assert!(exa.dialect_hint().contains("FIRST"));
+
+    let items = exa
+        .search("Rust tokio CancellationToken best practices", 4)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].source, "exa");
+    assert_eq!(items[0].tier, EvidenceTier::Primary);
+    assert_eq!(items[0].read_depth, ReadDepth::PartialWindow);
+    assert_eq!(items[0].published_at, Some("2026-06-15".to_string()));
+    assert_eq!(items[0].metadata["via"], json!("direct_rest"));
+    assert_eq!(items[0].metadata["resolvedSearchType"], json!("neural"));
+    assert_eq!(items[0].metadata["author"], json!("Tokio Maintainers"));
+    assert_eq!(items[1].read_depth, ReadDepth::SnippetOnly);
+
+    let opened = exa
+        .open("https://tokio.rs/tokio/topics/shutdown", Some((1, 2)))
+        .await
+        .unwrap();
+    assert_eq!(opened.source, "exa_contents");
+    assert_eq!(opened.tier, EvidenceTier::Primary);
+    assert_eq!(opened.total_lines, 3);
+    assert!(opened.content.contains("CancellationToken"));
+
+    // Doctor direct REST probe for Exa
+    let client = reqwest::Client::new();
+    let doc_exa = probe_exa_with_base(true, &secrets, &client, &base).await;
+    assert_eq!(doc_exa.status, HealthStatus::Ok);
+    assert!(doc_exa.detail.contains("direct REST"));
+
+    // 2. Exa #1 routing priority across Heuristic, LocalOpenAiJudge, GoogleDecision1Judge, and fast/auto modes
+    let available = vec![
+        SourceDescriptor { id: "obsidian_qmd".into(), display_name: "Obsidian".into(), dialect_hint: "vault".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "tavily".into(), display_name: "Tavily".into(), dialect_hint: "web".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "brave".into(), display_name: "Brave".into(), dialect_hint: "web".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "composio:yousearch".into(), display_name: "YouSearch".into(), dialect_hint: "web".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "github".into(), display_name: "GitHub".into(), dialect_hint: "code".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "academic".into(), display_name: "Academic".into(), dialect_hint: "papers".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "packages".into(), display_name: "Packages".into(), dialect_hint: "pkg".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "opencli".into(), display_name: "OpenCLI".into(), dialect_hint: "hn".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "agent_reach".into(), display_name: "AgentReach".into(), dialect_hint: "cli".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "composio:kaggle".into(), display_name: "Kaggle".into(), dialect_hint: "datasets".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "tikhub-reddit".into(), display_name: "TikHub Reddit".into(), dialect_hint: "paid social".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "composio:reddit".into(), display_name: "Composio Reddit".into(), dialect_hint: "reddit".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "exa".into(), display_name: "Exa".into(), dialect_hint: "paid #1".into(), is_scout: false, health: HealthStatus::Ok },
+    ];
+
+    let h = HeuristicJudge::new();
+    let sel_tech = h
+        .select_sources("Rust tokio runtime cancellation token best practices", None, &available)
+        .await
+        .unwrap();
+    assert_eq!(sel_tech.selected_sources[0], "exa", "exa MUST be #1");
+    assert!(sel_tech.selected_sources.contains(&"tavily".to_string()));
+    assert!(sel_tech.selected_sources.contains(&"brave".to_string()));
+    assert!(sel_tech.selected_sources.contains(&"composio:yousearch".to_string()));
+
+    let sel_dataset = h
+        .select_sources("open LLM evaluation benchmark dataset", None, &available)
+        .await
+        .unwrap();
+    assert_eq!(sel_dataset.selected_sources[0], "exa");
+    assert!(sel_dataset.selected_sources.contains(&"composio:kaggle".to_string()));
+
+    let sel_social = h
+        .select_sources("tokio async rust reddit community discussion", None, &available)
+        .await
+        .unwrap();
+    assert_eq!(sel_social.selected_sources[0], "exa");
+    assert!(sel_social.selected_sources.contains(&"tikhub-reddit".to_string()));
+    assert!(sel_social.selected_sources.contains(&"composio:reddit".to_string()));
+
+    // Even when a mock LLM judge returns free/other sources omitting "exa", enforce_exa_primary_priority promotes "exa" to #1
+    let mut mock_selected = vec!["brave".to_string(), "tavily".to_string(), "github".to_string()];
+    enforce_exa_primary_priority(&mut mock_selected, &available);
+    assert_eq!(mock_selected[0], "exa");
+    assert!(mock_selected.contains(&"tavily".to_string()));
+    assert!(mock_selected.contains(&"brave".to_string()));
+
+    // Mock LocalOpenAiJudge returning ["brave", "github"] without "exa" MUST still return "exa" #1
+    let llm_resp = json!({
+        "choices": [{
+            "message": {
+                "content": "{\"selected_sources\": [\"brave\", \"github\"], \"rationale\": \"mock\"}"
+            }
+        }]
+    })
+    .to_string();
+    let llm_base = spawn_mock_json_server(llm_resp).await;
+    let local_judge = LocalOpenAiJudge::with_endpoint(
+        llm_base,
+        "MockJudge",
+        Some("mock-tok".into()),
+        secrets.clone(),
+    );
+    let llm_sel = local_judge
+        .select_sources("Rust async cancellation best practices", None, &available)
+        .await
+        .unwrap();
+    assert_eq!(
+        llm_sel.selected_sources[0], "exa",
+        "LocalOpenAiJudge must never displace paid exa from #1"
+    );
+
+    // Heuristic next-hop escalation puts "exa" #1 too
+    let dec = h
+        .decide_next_hop(&HopDecisionState {
+            question: "Compare Tokio vs async-std tradeoffs".into(),
+            context: None,
+            steering: None,
+            hop: 1,
+            max_hops: 3,
+            primary_items: vec![],
+            scout_items: vec![],
+            independent_primary_families: 0,
+            open_gaps: vec![],
+            counter_evidence_checked: false,
+            tried_queries: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(dec.should_continue);
+    assert_eq!(dec.next_sources.first().map(String::as_str), Some("exa"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v023_three_stage_open_waterfall_and_firecrawl_credit_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let firecrawl_calls = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let exa_calls_srv = exa_calls.clone();
+    let fc_calls_srv = firecrawl_calls.clone();
+    let srv = tokio::spawn(async move {
+        for _ in 0..32 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let exa_c = exa_calls_srv.clone();
+            let fc_c = fc_calls_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let (status, content_type, resp_body) = if target == "/rich" {
+                    let body = format!(
+                        "<html><head><title>Rich Static Page</title></head><body><p>{}</p></body></html>",
+                        "Rich static documentation paragraph with plenty of verified content. ".repeat(6)
+                    );
+                    ("200 OK", "text/html", body)
+                } else if target == "/medium" {
+                    // Between 180 and 239 chars clean text -> Stage 1 saves fallback, Stage 2 fails, returns Stage 1 without burning Firecrawl!
+                    let body = format!(
+                        "<html><head><title>Medium Page</title></head><body><p>{}</p></body></html>",
+                        "Medium static documentation text block. ".repeat(5)
+                    );
+                    ("200 OK", "text/html", body)
+                } else if target == "/js-shell" || target == "/js-blocked" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<html><head><title>SPA</title></head><body>Loading...</body></html>".to_string(),
+                    )
+                } else if target == "/exa/contents" {
+                    exa_c.fetch_add(1, Ordering::SeqCst);
+                    if body_part.contains("/js-shell") {
+                        let exa_text = "Exa direct contents retrieved the full technical article cleanly. ".repeat(5);
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "results": [{
+                                    "title": "Exa Rendered SPA",
+                                    "url": "http://mock/js-shell",
+                                    "text": exa_text
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({ "results": [{ "title": "Empty", "text": "" }] }).to_string(),
+                        )
+                    }
+                } else if target.starts_with("/composio/connected_accounts") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "items": [{
+                                "id": "ca_mock_firecrawl_1",
+                                "user_id": "user_mock_1",
+                                "status": "ACTIVE",
+                                "created_at": "2026-12-08T00:00:00Z",
+                                "toolkit": { "slug": "firecrawl" }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/composio/tools/FIRECRAWL_SCRAPE" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "slug": "FIRECRAWL_SCRAPE",
+                            "version": "20261201_01"
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/composio/tools/execute/FIRECRAWL_SCRAPE" {
+                    fc_c.fetch_add(1, Ordering::SeqCst);
+                    let md = "# Firecrawl JS Fallback\nFull rendered dynamic markdown content retrieved on Stage 3.";
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "data": {
+                                    "markdown": md,
+                                    "metadata": { "title": "Firecrawl Rendered Page" }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "application/json", json!({"error": "not found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    content_type,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = std::collections::HashMap::new();
+    map.insert("EXA_API_KEY".to_string(), "mock-exa-key".to_string());
+    map.insert("COMPOSIO_API_KEY".to_string(), "mock-composio-key".to_string());
+    let secrets = SecretStore::from_in_memory(map);
+
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        format!("{}/composio", base),
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(
+        ExaDirectAdapter::with_api_base(secrets.clone(), format!("{}/exa", base))
+            .with_mcporter_fallback(false),
+    );
+    let registry = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets.clone()),
+        composio.clone(),
+        exa,
+    );
+
+    // STRICT CREDIT GUARD: composio:firecrawl MUST NEVER be offered as a query source!
+    assert!(registry.get("composio:firecrawl").is_none());
+    assert!(!registry
+        .descriptors_resolved()
+        .await
+        .iter()
+        .any(|d| d.id == "composio:firecrawl"));
+
+    // Doctor reports composio:firecrawl strictly under category "open_fallback"
+    let doc_channels = composio.probe_doctor_channels(true).await;
+    let fc_doc = doc_channels
+        .iter()
+        .find(|c| c.id == "composio:firecrawl")
+        .expect("firecrawl doctor channel");
+    assert_eq!(fc_doc.category, "open_fallback");
+    assert_eq!(fc_doc.status, HealthStatus::Ok);
+    assert!(fc_doc.detail.contains("excluded from query fan-out"));
+
+    // Stage 1 success (>= 240 chars): neither Exa nor Firecrawl called
+    let r1 = registry
+        .open_locator(&format!("{}/rich", base), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.source, "http_fetch");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
+
+    // Stage 2 success (HTTP < 180 chars, Exa /contents >= 180 chars): Exa called once, Firecrawl NOT called!
+    let r2 = registry
+        .open_locator(&format!("{}/js-shell", base), None)
+        .await
+        .unwrap();
+    assert_eq!(r2.source, "exa_contents");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
+
+    // Stage 1 fallback preservation (HTTP 180..239 chars, Exa fails): returns http_fetch WITHOUT burning Firecrawl!
+    let r_med = registry
+        .open_locator(&format!("{}/medium", base), None)
+        .await
+        .unwrap();
+    assert_eq!(r_med.source, "http_fetch");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
+
+    // Stage 3 fallback (HTTP < 180 chars AND Exa fails): Firecrawl called once and succeeds!
+    let r3 = registry
+        .open_locator(&format!("{}/js-blocked", base), None)
+        .await
+        .unwrap();
+    assert_eq!(r3.source, "composio:firecrawl");
+    assert!(r3.content.contains("Firecrawl JS Fallback"));
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 1);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v023_composio_dynamic_discovery_denylist_twitter_activation_and_self_healing_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let twitter_active = Arc::new(AtomicBool::new(false));
+    let drifted_version = Arc::new(AtomicBool::new(true));
+    let yousearch_exec_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let tw_flag = twitter_active.clone();
+    let drift_flag = drifted_version.clone();
+    let ys_exec = yousearch_exec_count.clone();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..80 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tw = tw_flag.clone();
+            let dr = drift_flag.clone();
+            let ys = ys_exec.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+                let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                // Enforce Cloudflare WAF browser User-Agent & x-api-key on ALL Composio v3 calls!
+                if !lower.contains("user-agent: mozilla/5.0")
+                    || !lower.contains("x-api-key: mock-composio-key")
+                {
+                    let err_body = json!({"error": "cloudflare waf or auth rejected"}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let (status, resp_body) = if target.starts_with("/connected_accounts") {
+                    let tw_status = if tw.load(Ordering::SeqCst) {
+                        "ACTIVE"
+                    } else {
+                        "EXPIRED"
+                    };
+                    let ys_ca = if dr.load(Ordering::SeqCst) {
+                        "ca_mock_yousearch_v1"
+                    } else {
+                        "ca_mock_yousearch_v2"
+                    };
+                    (
+                        "200 OK",
+                        json!({
+                            "items": [
+                                { "id": ys_ca, "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "yousearch" } },
+                                { "id": "ca_mock_reddit_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "reddit" } },
+                                { "id": "ca_mock_youtube_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "youtube" } },
+                                { "id": "ca_mock_kaggle_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "kaggle" } },
+                                { "id": "ca_mock_twitter_1", "user_id": "user_mock_1", "status": tw_status, "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "twitter" } },
+                                { "id": "ca_mock_gmail_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "gmail" } },
+                                { "id": "ca_mock_cf_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "cloudflare" } },
+                                { "id": "ca_mock_exa_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "exa" } },
+                                { "id": "ca_mock_tavily_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "tavily" } },
+                                { "id": "ca_mock_brave_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "brave_search" } },
+                                { "id": "ca_mock_news_1", "user_id": "user_mock_1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": { "slug": "newsapi_mock" } }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/YOUSEARCH_YOU_SEARCH" {
+                    let ver = if dr.load(Ordering::SeqCst) {
+                        "20260101_01"
+                    } else {
+                        "20261208_02"
+                    };
+                    ("200 OK", json!({ "slug": "YOUSEARCH_YOU_SEARCH", "version": ver }).to_string())
+                } else if target == "/tools/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                    ("200 OK", json!({ "slug": "REDDIT_SEARCH_ACROSS_SUBREDDITS", "version": "20261201_01" }).to_string())
+                } else if target == "/tools/REDDIT_RETRIEVE_POST_COMMENTS" {
+                    (
+                        "200 OK",
+                        json!({
+                            "slug": "REDDIT_RETRIEVE_POST_COMMENTS",
+                            "version": "20261201_01",
+                            "input_parameters": {
+                                "properties": { "article": { "type": "string" } },
+                                "required": ["article"]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/YOUTUBE_SEARCH_YOU_TUBE" {
+                    ("200 OK", json!({ "slug": "YOUTUBE_SEARCH_YOU_TUBE", "version": "20261201_01" }).to_string())
+                } else if target == "/tools/KAGGLE_LIST_DATASETS" {
+                    ("200 OK", json!({ "slug": "KAGGLE_LIST_DATASETS", "version": "20261201_01" }).to_string())
+                } else if target == "/tools/TWITTER_RECENT_SEARCH" {
+                    ("200 OK", json!({ "slug": "TWITTER_RECENT_SEARCH", "version": "20261201_01" }).to_string())
+                } else if target.starts_with("/tools?toolkit_slug=newsapi_mock") {
+                    (
+                        "200 OK",
+                        json!({
+                            "items": [
+                                {
+                                    "slug": "NEWSAPI_MOCK_DELETE_SEARCH_INDEX",
+                                    "version": "20261201_01",
+                                    "description": "Mutating delete tool must be rejected",
+                                    "input_parameters": {
+                                        "properties": { "query": { "type": "string" } },
+                                        "required": ["query"]
+                                    }
+                                },
+                                {
+                                    "slug": "NEWSAPI_MOCK_SEARCH_ARTICLES",
+                                    "version": "20261201_01",
+                                    "description": "Search recent mock news articles",
+                                    "input_parameters": {
+                                        "properties": {
+                                            "query": { "type": "string" },
+                                            "limit": { "type": "integer" }
+                                        },
+                                        "required": ["query"]
+                                    }
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/YOUSEARCH_YOU_SEARCH" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    let ver = parsed["version"].as_str().unwrap_or("");
+                    assert_eq!(parsed["user_id"], json!("user_mock_1"));
+                    ys.fetch_add(1, Ordering::SeqCst);
+                    if ver == "20260101_01" {
+                        // Simulate stale version returning HTTP 200 with inner Forbidden -> triggers cache invalidation + 1x retry!
+                        dr.store(false, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "successful": true,
+                                "data": { "results": { "message": "Forbidden" } }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        assert_eq!(ver, "20261208_02");
+                        assert_eq!(parsed["connected_account_id"], json!("ca_mock_yousearch_v2"));
+                        (
+                            "200 OK",
+                            json!({
+                                "successful": true,
+                                "data": {
+                                    "results": {
+                                        "web": [{
+                                            "title": "YouSearch Rust Tokio",
+                                            "url": "https://example.org/yousearch-tokio",
+                                            "snippets": ["Tokio runtime cancellation patterns explained."],
+                                            "page_age": "2026-11-10"
+                                        }],
+                                        "news": [{
+                                            "title": "Tokio Release News",
+                                            "url": "https://example.org/tokio-news",
+                                            "description": "Latest Tokio release highlights."
+                                        }]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if target == "/tools/execute/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "search_results": {
+                                    "data": {
+                                        "children": [{
+                                            "data": {
+                                                "title": "Best Tokio cancellation patterns?",
+                                                "permalink": "/r/rust/comments/abc123/best_tokio_patterns/",
+                                                "subreddit": "rust",
+                                                "selftext": "How do you structure graceful shutdown in Tokio?",
+                                                "score": 142,
+                                                "num_comments": 31
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/REDDIT_RETRIEVE_POST_COMMENTS" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    assert_eq!(parsed["arguments"]["article"], json!("abc123"));
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "comments": [{
+                                    "author": "rustacean_mock",
+                                    "score": 55,
+                                    "body": "Use tokio_util::sync::CancellationToken with TaskTracker."
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/YOUTUBE_SEARCH_YOU_TUBE" {
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "response_data": {
+                                    "items": [{
+                                        "id": { "videoId": "dQw4w9Mock1" },
+                                        "snippet": {
+                                            "title": "Async Rust & Tokio Deep Dive",
+                                            "description": "Conference talk on async cancellation.",
+                                            "channelTitle": "RustConf Mock",
+                                            "publishedAt": "2026-09-01T12:00:00Z"
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/KAGGLE_LIST_DATASETS" {
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "data": [{
+                                    "ref": "mockorg/llm-eval-bench",
+                                    "title": "Open LLM Eval Benchmark",
+                                    "subtitle": "Curated evaluation corpus for reasoning models",
+                                    "downloadCount": 4200,
+                                    "usabilityRating": 0.94,
+                                    "licenseName": "MIT",
+                                    "lastUpdated": "2026-10-15"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/TWITTER_RECENT_SEARCH" {
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "data": [{
+                                    "id": "1900000000000000001",
+                                    "text": "Tokio 1.x CancellationToken works great for clean shutdown.",
+                                    "created_at": "2026-12-07T08:00:00Z"
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/NEWSAPI_MOCK_SEARCH_ARTICLES" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    assert_eq!(parsed["version"], json!("20261201_01"));
+                    assert_eq!(parsed["connected_account_id"], json!("ca_mock_news_1"));
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "articles": [{
+                                    "title": "Dynamic Composio News Hit",
+                                    "url": "https://news.example.org/dynamic-hit",
+                                    "description": "Returned via auto-discovered composio:newsapi_mock."
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Inner error inspection & version extraction unit checks
+    assert_eq!(
+        extract_tool_version(&json!({
+            "version": "00000000_00",
+            "available_versions": ["20261111_01", "20261104_00", "00000000_00"]
+        })),
+        Some("20261111_01".to_string()),
+        "extract_tool_version must prefer latest real version over 00000000_00 sentinel"
+    );
+    assert!(inspect_composio_execute_response(200, &json!({"successful": false, "error": "boom"})).is_err());
+    assert!(inspect_composio_execute_response(200, &json!({"successful": null})).is_err());
+    assert!(inspect_composio_execute_response(200, &json!({"successful": true, "data": {"results": {"message": "Forbidden"}}})).is_err());
+    assert!(inspect_composio_execute_response(200, &json!({"successful": true, "data": {"error": "quota exceeded"}})).is_err());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = std::collections::HashMap::new();
+    map.insert("COMPOSIO_API_KEY".to_string(), "mock-composio-key".to_string());
+    let secrets = SecretStore::from_in_memory(map);
+
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        &base,
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(ExaDirectAdapter::new(secrets.clone()).with_mcporter_fallback(false));
+    let registry = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets.clone()),
+        composio.clone(),
+        exa,
+    );
+
+    // 1. Dynamic discovery registers unknown search toolkit, skips direct-first overlap, blocks private denylist
+    let descs = registry.descriptors_resolved().await;
+    assert!(
+        descs.iter().any(|d| d.id == "composio:newsapi_mock" && d.health == HealthStatus::Ok),
+        "unknown active search toolkit should auto-register as composio:newsapi_mock"
+    );
+    assert!(registry.get("composio:newsapi_mock").is_some());
+    assert!(registry.get("composio:gmail").is_none(), "gmail MUST be blocked by denylist");
+    assert!(registry.get("composio:cloudflare").is_none(), "cloudflare MUST be blocked by denylist");
+    assert!(registry.get("composio:exa").is_none(), "exa overlap MUST be skipped");
+    assert!(registry.get("composio:tavily").is_none(), "tavily overlap MUST be skipped");
+    assert!(registry.get("composio:brave_search").is_none(), "brave_search overlap MUST be skipped");
+
+    // Discovery cache written strictly inside isolated tmp cache_dir
+    assert!(tmp.path().join("composio_discovery.json").is_file());
+
+    // 2. Dynamic auto-discovered adapter executes cleanly
+    let dyn_hits = registry
+        .get("composio:newsapi_mock")
+        .unwrap()
+        .search("rust", 3)
+        .await
+        .unwrap();
+    assert_eq!(dyn_hits.len(), 1);
+    assert_eq!(dyn_hits[0].source, "composio:newsapi_mock");
+    assert_eq!(dyn_hits[0].locator, "https://news.example.org/dynamic-hit");
+
+    // 3. Built-in YouSearch triggers version-drift self-healing cache invalidation + 1x retry!
+    let ys_adapter = ComposioYouSearchAdapter::new(composio.clone());
+    let ys_hits = ys_adapter.search("tokio", 5).await.unwrap();
+    assert_eq!(ys_hits.len(), 2);
+    assert_eq!(ys_hits[0].source, "composio:yousearch");
+    assert_eq!(ys_hits[0].tier, EvidenceTier::Primary);
+    assert_eq!(
+        yousearch_exec_count.load(Ordering::SeqCst),
+        2,
+        "expected 1st stale-version Forbidden + 1x cache-invalidated self-healing retry"
+    );
+
+    // 4. Built-in Reddit search + open() comments, YouTube, Kaggle
+    let reddit = ComposioRedditAdapter::new(composio.clone());
+    let r_hits = reddit.search("tokio", 3).await.unwrap();
+    assert_eq!(r_hits.len(), 1);
+    assert_eq!(
+        r_hits[0].locator,
+        "https://www.reddit.com/r/rust/comments/abc123/best_tokio_patterns/"
+    );
+    let r_opened = registry
+        .open_locator(&r_hits[0].locator, None)
+        .await
+        .unwrap();
+    assert_eq!(r_opened.source, "composio:reddit");
+    assert!(r_opened.content.contains("CancellationToken"));
+
+    let yt = ComposioYouTubeAdapter::new(composio.clone());
+    let yt_hits = yt.search("tokio", 3).await.unwrap();
+    assert_eq!(yt_hits.len(), 1);
+    assert_eq!(yt_hits[0].locator, "https://www.youtube.com/watch?v=dQw4w9Mock1");
+
+    let kaggle = ComposioKaggleAdapter::new(composio.clone());
+    let k_hits = kaggle.search("llm eval", 3).await.unwrap();
+    assert_eq!(k_hits.len(), 1);
+    assert_eq!(k_hits[0].locator, "https://www.kaggle.com/datasets/mockorg/llm-eval-bench");
+
+    // 5. Twitter EXPIRED -> OptionalUnconfigured -> flip to ACTIVE -> auto-activates with 0 code changes!
+    let tw_before = descs
+        .iter()
+        .find(|d| d.id == "composio:twitter")
+        .expect("twitter descriptor");
+    assert_eq!(tw_before.health, HealthStatus::OptionalUnconfigured);
+
+    twitter_active.store(true, Ordering::SeqCst);
+    composio.invalidate_cache();
+    let descs_after = registry.descriptors_resolved().await;
+    let tw_after = descs_after
+        .iter()
+        .find(|d| d.id == "composio:twitter")
+        .expect("twitter descriptor after activation");
+    assert_eq!(tw_after.health, HealthStatus::Ok);
+
+    let tw_adapter = ComposioTwitterAdapter::new(composio.clone());
+    let tw_hits = tw_adapter.search("tokio", 3).await.unwrap();
+    assert_eq!(tw_hits.len(), 1);
+    assert_eq!(tw_hits[0].locator, "https://x.com/i/web/status/1900000000000000001");
+
+    srv.abort();
 }

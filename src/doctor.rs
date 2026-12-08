@@ -11,6 +11,8 @@ use crate::profile::{
 use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::session::{atomic_write_bytes, cache_root};
+use crate::sources::composio::ComposioClient;
+use crate::sources::exa::DEFAULT_EXA_API_BASE;
 use crate::sources::github::{DEFAULT_GITHUB_API_BASE, GITHUB_USER_AGENT};
 use crate::sources::model_search::{
     parse_opencli_grok_status, DEEPSEEK_SEARCH_MODEL, DEFAULT_XAI_RESPONSES_URL,
@@ -72,6 +74,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         gpt_h,
         deepseek_h,
         grok_h,
+        exa_h,
         tavily_h,
         brave_h,
         bocha_h,
@@ -84,6 +87,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         agent_reach_h,
         sag_h,
         hindsight_h,
+        composio_h,
         mcporter_h,
     ) = tokio::join!(
         probe_jev(live),
@@ -94,6 +98,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_gpt_search(live, &secrets, &client),
         probe_deepseek(live, &secrets, &client),
         probe_grok(live, &secrets, &client),
+        probe_exa(live, &secrets, &client),
         probe_tavily(live, &secrets, &client),
         probe_brave(live, &secrets, &client),
         probe_bocha(live, &secrets, &client),
@@ -106,6 +111,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_agent_reach(live),
         probe_sag(live, &secrets, &lan_client),
         probe_hindsight(live, &lan_client),
+        probe_composio(live, &secrets),
         probe_mcporter(live),
     );
 
@@ -127,6 +133,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         gpt_h,
         deepseek_h,
         grok_h,
+        exa_h,
         tavily_h,
         brave_h,
         bocha_h,
@@ -140,6 +147,7 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         sag_h,
         hindsight_h,
     ];
+    channels.extend(composio_h);
     channels.extend(mcporter_h);
 
     let cache_path = health_cache_path();
@@ -967,6 +975,162 @@ async fn probe_grok(
     .await
 }
 
+pub async fn probe_exa_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+) -> ChannelHealth {
+    let ep = format!("{}/search", api_base.trim_end_matches('/'));
+    if let Some(key) = secrets.get_exa_api_key().await {
+        if !live {
+            return ChannelHealth {
+                id: "exa".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(ep),
+                models: vec!["exa-auto".into()],
+                detail: "EXA_API_KEY resolved in memory (paid primary direct REST; pass --live to probe)".to_string(),
+            };
+        }
+        let t0 = Instant::now();
+        let payload = serde_json::json!({
+            "query": "rust",
+            "numResults": 1,
+            "type": "auto"
+        });
+        return match client
+            .post(&ep)
+            .header("x-api-key", key)
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let body: Value = r.json().await.unwrap_or_default();
+                let count = body
+                    .get("results")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                ChannelHealth {
+                    id: "exa".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(ep),
+                    models: vec!["exa-auto".into()],
+                    detail: format!(
+                        "HTTP 200 live Exa direct REST ok (paid #1 primary, results={})",
+                        count
+                    ),
+                }
+            }
+            Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+                id: "exa".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::LocalOrAuthFault,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec![],
+                detail: format!("HTTP {} auth fault", r.status().as_u16()),
+            },
+            Ok(r) => ChannelHealth {
+                id: "exa".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::UpstreamError,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec![],
+                detail: format!("HTTP {}", r.status().as_u16()),
+            },
+            Err(_) => ChannelHealth {
+                id: "exa".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::UpstreamError,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec![],
+                detail: "Exa direct REST endpoint unreachable".to_string(),
+            },
+        };
+    }
+
+    // Fallback check: mcporter exa only if EXA_API_KEY is absent
+    let bin = resolve_binary("mcporter");
+    let catalog_path = resolved_mcporter_catalog_path();
+    if let Some(bin_path) = bin {
+        if catalog_path.is_file() {
+            let cat_str = catalog_path.to_string_lossy().to_string();
+            if !live {
+                return ChannelHealth {
+                    id: "exa".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: None,
+                    endpoint: Some(cat_str),
+                    models: vec!["mcporter-fallback".into()],
+                    detail: "EXA_API_KEY unset; mcporter exa fallback registered".to_string(),
+                };
+            }
+            let t0 = Instant::now();
+            let mut cmd = Command::new(&bin_path);
+            sanitize_child_env(&mut cmd);
+            cmd.args(["--config", cat_str.as_str(), "list", "exa"]);
+            return match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+                .await
+            {
+                Ok(Ok(out)) if out.status.success() => ChannelHealth {
+                    id: "exa".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(cat_str),
+                    models: vec!["mcporter-fallback".into()],
+                    detail: "EXA_API_KEY unset; mcporter exa fallback live handshake ok"
+                        .to_string(),
+                },
+                _ => ChannelHealth {
+                    id: "exa".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::UpstreamError,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(cat_str),
+                    models: vec![],
+                    detail: "EXA_API_KEY unset and mcporter exa fallback failed".to_string(),
+                },
+            };
+        }
+    }
+
+    ChannelHealth {
+        id: "exa".to_string(),
+        category: "primary_source".to_string(),
+        status: HealthStatus::MissingConfig,
+        latency_ms: None,
+        endpoint: Some(ep),
+        models: vec![],
+        detail: "missing_config: EXA_API_KEY not configured (and mcporter exa unavailable)"
+            .to_string(),
+    }
+}
+
+async fn probe_exa(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    probe_exa_with_base(live, secrets, client, DEFAULT_EXA_API_BASE).await
+}
+
+async fn probe_composio(live: bool, secrets: &SecretStore) -> Vec<ChannelHealth> {
+    ComposioClient::new(secrets.clone())
+        .probe_doctor_channels(live)
+        .await
+}
+
 pub async fn probe_tavily_with_base(
     live: bool,
     secrets: &SecretStore,
@@ -1584,7 +1748,6 @@ async fn probe_mcporter(live: bool) -> Vec<ChannelHealth> {
     let catalog_str = catalog_path.to_string_lossy().to_string();
     let catalog_ok = catalog_path.is_file();
     let targets = [
-        "exa",
         "context7",
         "tikhub-xiaohongshu",
         "tikhub-bilibili",

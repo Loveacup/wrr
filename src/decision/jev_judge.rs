@@ -1,7 +1,7 @@
 use super::heuristic_judge::HeuristicJudge;
 use super::{
-    ClaimVerification, DecisionJudge, HopDecisionState, NextHopDecision, RerankOutcome,
-    SourceDescriptor, SourceSelection,
+    enforce_exa_primary_priority, is_source_healthy, ClaimVerification, DecisionJudge,
+    HopDecisionState, NextHopDecision, RerankOutcome, SourceDescriptor, SourceSelection,
 };
 use crate::profile::resolve_binary_or_name;
 use crate::secrets::sanitize_child_env;
@@ -156,6 +156,9 @@ impl JevJudge {
         let mut next_sources = Vec::new();
         if should_continue {
             next_sources.push("exa".to_string());
+            next_sources.push("tavily".to_string());
+            next_sources.push("brave".to_string());
+            next_sources.push("composio:yousearch".to_string());
             next_sources.push("github".to_string());
             next_sources.push("academic".to_string());
         }
@@ -192,15 +195,7 @@ impl DecisionJudge for JevJudge {
     ) -> Result<SourceSelection> {
         let candidates: Vec<Value> = available
             .iter()
-            .filter(|s| {
-                !matches!(
-                    s.health,
-                    crate::types::HealthStatus::MissingConfig
-                        | crate::types::HealthStatus::UpstreamError
-                        | crate::types::HealthStatus::LocalOrAuthFault
-                        | crate::types::HealthStatus::OptionalUnconfigured
-                )
-            })
+            .filter(|s| is_source_healthy(s))
             .map(|s| {
                 json!({
                     "id": s.id,
@@ -229,8 +224,14 @@ impl DecisionJudge for JevJudge {
             .take(5)
             .collect();
         if selected.is_empty() {
-            selected = available.iter().take(3).map(|s| s.id.clone()).collect();
+            selected = available
+                .iter()
+                .filter(|s| is_source_healthy(s))
+                .take(3)
+                .map(|s| s.id.clone())
+                .collect();
         }
+        enforce_exa_primary_priority(&mut selected, available);
         Ok(SourceSelection {
             backend: "jev".to_string(),
             selected_sources: selected,

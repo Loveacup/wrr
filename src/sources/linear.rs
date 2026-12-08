@@ -436,15 +436,15 @@ fn extract_comments_excerpt(issue: &Value, max_comments: usize) -> String {
 
 #[async_trait]
 impl SourceAdapter for LinearAdapter {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "linear"
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         "Linear Live Work State (GraphQL / linear CLI / orca linear)"
     }
 
-    fn dialect_hint(&self) -> &'static str {
+    fn dialect_hint(&self) -> &str {
         "Live Linear issues, project status, acceptance state, workflow states, and ticket comments (e.g. ENG-123); cross-check against Obsidian notes."
     }
 

@@ -8,9 +8,26 @@ pub const DEFAULT_PUBLIC_HINDSIGHT_URL: &str = "http://127.0.0.1:18888";
 pub const DEFAULT_PUBLIC_HINDSIGHT_BANK: &str = "default";
 pub const DEFAULT_DEEPSEEK_ANTHROPIC_URL: &str = "https://api.deepseek.com/anthropic/v1/messages";
 pub const DEFAULT_GROK_RELAY_MODEL: &str = "grok-4.2";
+pub const DEFAULT_COMPOSIO_DISCOVERY_TTL_SECS: u64 = 900;
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposioCustomSourceConfig {
+    pub id: String,
+    pub toolkit: String,
+    pub tool_slug: String,
+    pub query_arg: String,
+    #[serde(default)]
+    pub limit_arg: Option<String>,
+    #[serde(default)]
+    pub max_limit: Option<usize>,
+    #[serde(default)]
+    pub dialect_hint: Option<String>,
+    #[serde(default)]
+    pub is_scout: Option<bool>,
 }
 
 /// Optional user- and machine-specific configuration loaded from:
@@ -56,6 +73,16 @@ pub struct ProfileConfig {
     pub grok_prefer_opencli: bool,
     #[serde(default = "default_true")]
     pub grok_allow_opencli_fallback: bool,
+    #[serde(default)]
+    pub composio_discovery_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub composio_disabled_toolkits: Vec<String>,
+    #[serde(default)]
+    pub composio_force_enable_toolkits: Vec<String>,
+    #[serde(default)]
+    pub composio_account_pins: BTreeMap<String, String>,
+    #[serde(default)]
+    pub composio_custom_sources: Vec<ComposioCustomSourceConfig>,
 }
 
 impl Default for ProfileConfig {
@@ -85,6 +112,11 @@ impl Default for ProfileConfig {
             grok_relay_model: None,
             grok_prefer_opencli: false,
             grok_allow_opencli_fallback: true,
+            composio_discovery_ttl_secs: None,
+            composio_disabled_toolkits: Vec::new(),
+            composio_force_enable_toolkits: Vec::new(),
+            composio_account_pins: BTreeMap::new(),
+            composio_custom_sources: Vec::new(),
         }
     }
 }
@@ -439,6 +471,55 @@ pub fn resolved_grok_allow_opencli_fallback() -> bool {
         return !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off");
     }
     load_profile().grok_allow_opencli_fallback
+}
+
+pub fn resolved_composio_discovery_ttl_secs() -> u64 {
+    if let Some(v) = non_empty_env("WRR_COMPOSIO_DISCOVERY_TTL_SECS") {
+        if let Ok(parsed) = v.parse::<u64>() {
+            return parsed;
+        }
+    }
+    load_profile()
+        .composio_discovery_ttl_secs
+        .unwrap_or(DEFAULT_COMPOSIO_DISCOVERY_TTL_SECS)
+}
+
+pub fn resolved_composio_disabled_toolkits() -> Vec<String> {
+    load_profile()
+        .composio_disabled_toolkits
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn resolved_composio_force_enable_toolkits() -> Vec<String> {
+    load_profile()
+        .composio_force_enable_toolkits
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn resolved_composio_account_pins() -> BTreeMap<String, String> {
+    load_profile()
+        .composio_account_pins
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_string();
+            if kt.is_empty() || vt.is_empty() {
+                None
+            } else {
+                Some((kt, vt))
+            }
+        })
+        .collect()
+}
+
+pub fn resolved_composio_custom_sources() -> Vec<ComposioCustomSourceConfig> {
+    load_profile().composio_custom_sources
 }
 
 fn default_platform_cache_dir() -> PathBuf {
