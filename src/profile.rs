@@ -6,6 +6,12 @@ pub const DEFAULT_PUBLIC_LOCAL_JUDGE_URL: &str = "http://127.0.0.1:8088/v1";
 pub const DEFAULT_PUBLIC_LOCAL_JUDGE_MODEL: &str = "Qwen3.5-27B";
 pub const DEFAULT_PUBLIC_HINDSIGHT_URL: &str = "http://127.0.0.1:18888";
 pub const DEFAULT_PUBLIC_HINDSIGHT_BANK: &str = "default";
+pub const DEFAULT_DEEPSEEK_ANTHROPIC_URL: &str = "https://api.deepseek.com/anthropic/v1/messages";
+pub const DEFAULT_GROK_RELAY_MODEL: &str = "grok-4.2";
+
+fn default_true() -> bool {
+    true
+}
 
 /// Optional user- and machine-specific configuration loaded from:
 ///   1. `WRR_PROFILE_PATH` environment variable (if set and non-empty), OR
@@ -14,7 +20,7 @@ pub const DEFAULT_PUBLIC_HINDSIGHT_BANK: &str = "default";
 ///
 /// Precedence everywhere in WRR:
 ///   explicit environment variable > `profile.json` > generic public-safe defaults.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProfileConfig {
     pub obsidian_vault_path: Option<String>,
@@ -40,6 +46,47 @@ pub struct ProfileConfig {
     pub remote_serve_url: Option<String>,
     #[serde(default)]
     pub remote_serve_urls: Vec<String>,
+    #[serde(default)]
+    pub deepseek_anthropic_url: Option<String>,
+    #[serde(default)]
+    pub grok_relay_urls: Vec<String>,
+    #[serde(default)]
+    pub grok_relay_model: Option<String>,
+    #[serde(default)]
+    pub grok_prefer_opencli: bool,
+    #[serde(default = "default_true")]
+    pub grok_allow_opencli_fallback: bool,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            obsidian_vault_path: None,
+            obsidian_collections: Vec::new(),
+            local_judge_url: None,
+            local_judge_model: None,
+            local_judge_api_key_envs: Vec::new(),
+            planner_url: None,
+            planner_model: None,
+            magpie_url: None,
+            sops_bundle_path: None,
+            env_file_path: None,
+            op_env_path: None,
+            op_secret_refs: BTreeMap::new(),
+            opencli_remote_ssh: None,
+            hindsight_url: None,
+            hindsight_bank: None,
+            mcporter_catalog_path: None,
+            cache_dir: None,
+            remote_serve_url: None,
+            remote_serve_urls: Vec::new(),
+            deepseek_anthropic_url: None,
+            grok_relay_urls: Vec::new(),
+            grok_relay_model: None,
+            grok_prefer_opencli: false,
+            grok_allow_opencli_fallback: true,
+        }
+    }
 }
 
 /// Cross-platform user home directory resolution (`HOME` on Unix, `USERPROFILE` / `HOMEDRIVE+HOMEPATH` on Windows).
@@ -334,6 +381,64 @@ pub fn resolved_remote_serve_urls() -> Vec<String> {
     }
     let profile = load_profile();
     resolved_remote_serve_urls_from(&profile)
+}
+
+pub fn resolved_deepseek_anthropic_url() -> String {
+    if let Some(v) = non_empty_env("DEEPSEEK_ANTHROPIC_URL")
+        .or_else(|| non_empty_env("WRR_DEEPSEEK_ANTHROPIC_URL"))
+    {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.deepseek_anthropic_url)
+        .unwrap_or_else(|| DEFAULT_DEEPSEEK_ANTHROPIC_URL.to_string())
+}
+
+pub fn resolved_grok_relay_urls_from(profile: &ProfileConfig) -> Vec<String> {
+    let mut urls = Vec::new();
+    for u in &profile.grok_relay_urls {
+        push_unique_url(&mut urls, u);
+    }
+    urls
+}
+
+/// Resolves ordered Grok relay base URLs.
+/// Precedence:
+///   1. `GROK_RELAY_BASE_URL` environment variable (comma-separated or single URL)
+///   2. `profile.json` (`grok_relay_urls`)
+pub fn resolved_grok_relay_urls() -> Vec<String> {
+    if let Some(raw) = non_empty_env("GROK_RELAY_BASE_URL") {
+        let mut urls = Vec::new();
+        for item in raw.split(',') {
+            push_unique_url(&mut urls, item);
+        }
+        return urls;
+    }
+    let profile = load_profile();
+    resolved_grok_relay_urls_from(&profile)
+}
+
+pub fn resolved_grok_relay_model() -> String {
+    if let Some(v) = non_empty_env("GROK_RELAY_MODEL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.grok_relay_model)
+        .unwrap_or_else(|| DEFAULT_GROK_RELAY_MODEL.to_string())
+}
+
+pub fn resolved_grok_prefer_opencli() -> bool {
+    if let Some(v) = non_empty_env("WRR_GROK_PREFER_OPENCLI") {
+        return matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    }
+    load_profile().grok_prefer_opencli
+}
+
+pub fn resolved_grok_allow_opencli_fallback() -> bool {
+    if let Some(v) = non_empty_env("WRR_GROK_ALLOW_OPENCLI_FALLBACK") {
+        return !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off");
+    }
+    load_profile().grok_allow_opencli_fallback
 }
 
 fn default_platform_cache_dir() -> PathBuf {

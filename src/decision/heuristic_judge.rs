@@ -290,6 +290,15 @@ impl DecisionJudge for HeuristicJudge {
         if has("exa") {
             selected.push("exa".to_string());
         }
+        if has("tavily") {
+            selected.push("tavily".to_string());
+        }
+        if has("brave") {
+            selected.push("brave".to_string());
+        }
+        if has("bocha") {
+            selected.push("bocha".to_string());
+        }
         if (combined.contains("docs")
             || combined.contains("api")
             || combined.contains("sdk")
@@ -338,6 +347,12 @@ impl DecisionJudge for HeuristicJudge {
             }
             if has("model_search:gpt") {
                 selected.push("model_search:gpt".to_string());
+            }
+            if has("model_search:deepseek") {
+                selected.push("model_search:deepseek".to_string());
+            }
+            if has("model_search:grok") {
+                selected.push("model_search:grok".to_string());
             }
         }
 
@@ -479,6 +494,8 @@ impl DecisionJudge for HeuristicJudge {
             if next_queries.is_empty() {
                 next_queries.push(format!("{} limitations criticism benchmark", state.question));
             }
+            next_sources.push("tavily".to_string());
+            next_sources.push("brave".to_string());
             next_sources.push("exa".to_string());
             next_sources.push("github".to_string());
             next_sources.push("academic".to_string());

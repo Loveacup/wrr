@@ -491,6 +491,96 @@ impl SecretStore {
         self.get_env_or_sops(&["WRR_SAG_TOKEN", "SAG_API_KEY"]).await
     }
 
+    pub async fn get_tavily_api_key(&self) -> Option<String> {
+        let names = ["TAVILY_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_brave_api_key(&self) -> Option<String> {
+        let names = ["BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_bocha_api_key(&self) -> Option<String> {
+        let names = ["BOCHA_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_xai_api_key(&self) -> Option<String> {
+        let names = ["XAI_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_grok_relay_api_key(&self) -> Option<String> {
+        let names = ["GROK_RELAY_API_KEY", "AI_GPT_01A_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    /// Synchronous best-effort presence check across in-memory cache, process env, and `.env` file.
+    /// Does not spawn `sops` or `op`; use async getters when full SOPS/1P resolution is needed.
+    pub fn has_fast(&self, names: &[&str]) -> bool {
+        if let Ok(cache) = self.inner.cache.try_read() {
+            for name in names {
+                if cache
+                    .get(*name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        if !self.inner.ignore_process_env {
+            for name in names {
+                if std::env::var(name)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        if let Ok(emap) = self.inner.env_file_map.try_read() {
+            for name in names {
+                if emap
+                    .get(*name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Ok(smap) = self.inner.sops_map.try_read() {
+            for name in names {
+                if smap
+                    .get(*name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Defense-in-depth redaction so no cached secret ever leaks into errors or JSON output.
     pub async fn redact(&self, input: &str) -> String {
         let mut out = input.to_string();

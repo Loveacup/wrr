@@ -1,19 +1,24 @@
 use crate::decision::{DecisionRouter, HopDecisionState, JudgeMode, SourceDescriptor};
 use crate::doctor::load_cached_health_map;
 use crate::secrets::SecretStore;
-use crate::session::{count_independent_primary_families, SessionLedger};
+use crate::session::{
+    count_independent_primary_families, SessionLedger, MIN_CORROBORATING_SCORE,
+};
 use crate::sources::academic::AcademicAdapter;
 use crate::sources::linear::LinearAdapter;
 use crate::sources::packages::PackagesAdapter;
 use crate::sources::SourceRegistry;
-use crate::telemetry::{classify_error, record_operation};
+use crate::telemetry::{classify_error, record_operation, record_operation_to};
 use crate::types::{
     canonicalize_locator, CitationEntry, DeliveryMode, EvidenceItem, EvidenceTier, FaultClass,
     HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth,
 };
 use anyhow::Result;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -51,22 +56,114 @@ pub fn should_trigger_marginal_gain_breaker(
     None
 }
 
-/// Evaluates the three HostCheckpoint gates:
+/// Counts corroborating independent primary source families, strictly excluding
+/// `ScoutLead` items, prompt-injected items, and low-score noise hits (`relevance_score < 0.25`).
+pub fn corroborating_primary_families(items: &[EvidenceItem]) -> usize {
+    count_independent_primary_families(items)
+}
+
+/// Detects comparative, trade-off, or multi-entity open prompts where a single hop or single
+/// counter-hit must NOT trigger an early `PremiseContradicted` stop.
+pub fn is_comparative_or_open_query(question: &str) -> bool {
+    let low = question.to_lowercase();
+    let zh_cues = [
+        "对比",
+        "比较",
+        "区别",
+        "权衡",
+        "优缺点",
+        "还是",
+        "差异",
+        "哪个好",
+        "选型",
+    ];
+    if zh_cues.iter().any(|c| low.contains(c)) {
+        return true;
+    }
+
+    static RE_EN_COMPARE: OnceLock<Regex> = OnceLock::new();
+    let re_en = RE_EN_COMPARE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:vs\.?|versus|compare|comparison|differences?|trade-?offs?|pros\s+and\s+cons|or)\b",
+        )
+        .unwrap()
+    });
+    if re_en.is_match(question) {
+        return true;
+    }
+
+    // Detect multi-entity patterns such as `A / B` (outside URLs/paths) or `EntityA, EntityB, EntityC`
+    if !low.contains("http://") && !low.contains("https://") {
+        static RE_SLASH_ENTITIES: OnceLock<Regex> = OnceLock::new();
+        let re_slash = RE_SLASH_ENTITIES
+            .get_or_init(|| Regex::new(r"[A-Za-z0-9\u{4e00}-\u{9fff}]\s+/\s+[A-Za-z0-9\u{4e00}-\u{9fff}]").unwrap());
+        if re_slash.is_match(question) {
+            return true;
+        }
+        // Multiple comma/Chinese-enumeration separated distinct entities (at least 2 separators)
+        let sep_count = question.matches('、').count() + question.matches(',').count();
+        if sep_count >= 2 {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Resolves final `judgment.sufficient`:
+/// - For active LLM / decision judges (`local`, `local:*`, `jev`, `google-decision-1`), faithfully
+///   preserves the judge's `last_sufficient` decision without blindly overriding `false` to `true`.
+/// - Only applies the deterministic `(primary_families / score)` fallback when the active backend
+///   is `heuristic` (or `none`).
+pub fn resolve_final_sufficiency(
+    judge_backend: &str,
+    last_sufficient: bool,
+    primary_families: usize,
+    top_primary_score: f64,
+) -> bool {
+    if judge_backend == "heuristic" || judge_backend == "none" {
+        last_sufficient || (primary_families >= 1 && top_primary_score >= 0.55)
+    } else {
+        last_sufficient
+    }
+}
+
+/// Evaluates the three HostCheckpoint gates with hop & corroboration awareness:
 ///   1. `HeavyActionGate`: excessive hop budget or massive fan-out without `--steering` confirmation
-///   2. `PremiseContradicted`: primary evidence directly contradicts the core premise
+///   2. `PremiseContradicted`: primary evidence directly contradicts the core premise — suppressed
+///      on Hop 1 for comparative/open prompts or single-hop partial evidence; comparative prompts
+///      strictly require `hop >= 2` AND `>= 2` corroborating primary families.
 ///   3. `ScopeFork`: genuinely ambiguous multi-branch scope flagged by judge or explicit fork prompt
-pub fn evaluate_checkpoints(
+pub fn evaluate_checkpoints_for_hop(
     question: &str,
     steering: Option<&str>,
+    hop: usize,
     max_hops: usize,
     planned_fetches: usize,
     contradicted_evidence_ids: &[String],
+    corroborating_contradiction_families: usize,
     judge_checkpoint: Option<HostCheckpoint>,
 ) -> Option<HostCheckpoint> {
+    let comparative = is_comparative_or_open_query(question);
+    let allow_premise_contradicted = if comparative {
+        hop >= 2 && corroborating_contradiction_families >= 2
+    } else if hop <= 1 && max_hops > 1 {
+        corroborating_contradiction_families >= 2
+    } else {
+        corroborating_contradiction_families >= 1 || !contradicted_evidence_ids.is_empty()
+    };
+
     if let Some(cp) = judge_checkpoint {
-        return Some(cp);
+        match cp {
+            HostCheckpoint::PremiseContradicted { .. } => {
+                if allow_premise_contradicted {
+                    return Some(cp);
+                }
+            }
+            other => return Some(other),
+        }
     }
-    if !contradicted_evidence_ids.is_empty() {
+    if !contradicted_evidence_ids.is_empty() && allow_premise_contradicted {
         return Some(HostCheckpoint::PremiseContradicted {
             premise: question.to_string(),
             counter_evidence_ids: contradicted_evidence_ids.to_vec(),
@@ -87,6 +184,28 @@ pub fn evaluate_checkpoints(
         });
     }
     None
+}
+
+/// Evaluates the three HostCheckpoint gates (backward-compatible helper assuming hop >= 2 when
+/// called outside the hop loop, while still enforcing comparative multi-corroboration protection).
+pub fn evaluate_checkpoints(
+    question: &str,
+    steering: Option<&str>,
+    max_hops: usize,
+    planned_fetches: usize,
+    contradicted_evidence_ids: &[String],
+    judge_checkpoint: Option<HostCheckpoint>,
+) -> Option<HostCheckpoint> {
+    evaluate_checkpoints_for_hop(
+        question,
+        steering,
+        2,
+        max_hops,
+        planned_fetches,
+        contradicted_evidence_ids,
+        contradicted_evidence_ids.len(),
+        judge_checkpoint,
+    )
 }
 
 /// Assigns `[1..N]` verbatim citations STRICTLY to non-injected `EvidenceTier::Primary` items.
@@ -219,6 +338,7 @@ pub struct ResearchEngine {
     secrets: SecretStore,
     sources: SourceRegistry,
     router: DecisionRouter,
+    cache_dir: Option<PathBuf>,
 }
 
 impl ResearchEngine {
@@ -231,6 +351,7 @@ impl ResearchEngine {
             secrets,
             sources,
             router,
+            cache_dir: None,
         }
     }
 
@@ -244,6 +365,7 @@ impl ResearchEngine {
             secrets,
             sources,
             router,
+            cache_dir: None,
         }
     }
 
@@ -258,6 +380,74 @@ impl ResearchEngine {
             secrets,
             sources,
             router,
+            cache_dir: None,
+        }
+    }
+
+    /// Bind an explicit isolated cache directory (for sessions and `operations.jsonl`),
+    /// preventing tests or isolated runs from writing into default workspace/user `.cache/`.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Override the `DecisionRouter` (useful for deterministic mock-judge verification tests).
+    pub fn with_router(mut self, router: DecisionRouter) -> Self {
+        self.router = router;
+        self
+    }
+
+    fn load_session_ledger(&self, session_id: &str, question: &str) -> SessionLedger {
+        match self.cache_dir {
+            Some(ref dir) => {
+                let path = SessionLedger::session_path_in(dir, session_id);
+                SessionLedger::load_or_create_at(&path, session_id, question)
+            }
+            None => SessionLedger::load_or_create(session_id, question),
+        }
+    }
+
+    fn save_session_ledger(&self, ledger: &mut SessionLedger) -> Result<PathBuf> {
+        match self.cache_dir {
+            Some(ref dir) => {
+                let path = SessionLedger::session_path_in(dir, &ledger.session_id);
+                ledger.save_to(&path)?;
+                Ok(path)
+            }
+            None => ledger.save(),
+        }
+    }
+
+    fn record_op(
+        cache_dir: Option<&PathBuf>,
+        channel: &str,
+        latency_ms: u64,
+        ok: bool,
+        fault_class: FaultClass,
+        reason_code: &str,
+        raw_error_summary: &str,
+    ) {
+        match cache_dir {
+            Some(dir) => {
+                let path = dir.join("operations.jsonl");
+                let _ = record_operation_to(
+                    &path,
+                    channel,
+                    latency_ms,
+                    ok,
+                    fault_class,
+                    reason_code,
+                    raw_error_summary,
+                );
+            }
+            None => record_operation(
+                channel,
+                latency_ms,
+                ok,
+                fault_class,
+                reason_code,
+                raw_error_summary,
+            ),
         }
     }
 
@@ -289,7 +479,7 @@ impl ResearchEngine {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
-        let mut ledger = SessionLedger::load_or_create(&session_id, &opts.question);
+        let mut ledger = self.load_session_ledger(&session_id, &opts.question);
         let effective_max_hops = match opts.delivery_mode {
             DeliveryMode::Fast => 1,
             _ => opts.max_hops.clamp(1, 10),
@@ -300,12 +490,14 @@ impl ResearchEngine {
         };
 
         // Pre-flight HeavyActionGate check
-        if let Some(cp) = evaluate_checkpoints(
+        if let Some(cp) = evaluate_checkpoints_for_hop(
             &opts.question,
             opts.steering.as_deref(),
+            0,
             effective_max_hops,
             0,
             &[],
+            0,
             None,
         ) {
             if let Some(ref mut emit) = emitter {
@@ -315,7 +507,10 @@ impl ResearchEngine {
                     "checkpoint": cp
                 }));
             }
-            let ledger_path = ledger.save()?.to_string_lossy().to_string();
+            let ledger_path = self
+                .save_session_ledger(&mut ledger)?
+                .to_string_lossy()
+                .to_string();
             let resp = QueryResponse {
                 session_id,
                 question: opts.question,
@@ -357,7 +552,7 @@ impl ResearchEngine {
             return Ok(resp);
         }
 
-        let all_descriptors = self.sources.descriptors();
+        let all_descriptors = self.sources.descriptors_resolved().await;
         let mut last_judge_backend = self.router.mode.as_str().to_string();
         let mut last_planner_backend = "heuristic".to_string();
         let mut last_screening = "local-only".to_string();
@@ -393,8 +588,11 @@ impl ResearchEngine {
                 }
             } else {
                 let mut srcs = pending_next_sources.clone();
-                for fallback in ["exa", "github", "academic", "packages"] {
-                    if !srcs.iter().any(|s| s == fallback) && self.sources.get(fallback).is_some() {
+                for fallback in ["tavily", "brave", "exa", "github", "academic", "packages"] {
+                    let healthy = all_descriptors.iter().any(|d| {
+                        d.id == fallback && d.health == crate::types::HealthStatus::Ok
+                    });
+                    if healthy && !srcs.iter().any(|s| s == fallback) && self.sources.get(fallback).is_some() {
                         srcs.push(fallback.to_string());
                     }
                 }
@@ -418,7 +616,12 @@ impl ResearchEngine {
                             .iter()
                             .any(|id| id.starts_with("model_search:"));
                         if !has_scout {
-                            for candidate_scout in ["model_search:gemini", "model_search:gpt"] {
+                            for candidate_scout in [
+                                "model_search:gemini",
+                                "model_search:gpt",
+                                "model_search:deepseek",
+                                "model_search:grok",
+                            ] {
                                 let ok = all_descriptors.iter().any(|d| {
                                     d.id == candidate_scout
                                         && d.health == crate::types::HealthStatus::Ok
@@ -496,6 +699,7 @@ impl ResearchEngine {
                         let q_owned = q.clone();
                         let a_clone = adapter.clone();
                         let timeout_dur = source_timeout;
+                        let op_cache_dir = self.cache_dir.clone();
                         search_futs.push(async move {
                             let st0 = Instant::now();
                             let res =
@@ -504,7 +708,8 @@ impl ResearchEngine {
                             let elapsed = st0.elapsed().as_millis() as u64;
                             match res {
                                 Ok(Ok(items)) => {
-                                    record_operation(
+                                    Self::record_op(
+                                        op_cache_dir.as_ref(),
                                         a_clone.id(),
                                         elapsed,
                                         true,
@@ -517,12 +722,21 @@ impl ResearchEngine {
                                 Ok(Err(e)) => {
                                     let msg = e.to_string();
                                     let (fc, rc) = classify_error(&msg);
-                                    record_operation(a_clone.id(), elapsed, false, fc, &rc, &msg);
+                                    Self::record_op(
+                                        op_cache_dir.as_ref(),
+                                        a_clone.id(),
+                                        elapsed,
+                                        false,
+                                        fc,
+                                        &rc,
+                                        &msg,
+                                    );
                                     (a_clone.id().to_string(), Err(e))
                                 }
                                 Err(_) => {
                                     let msg = format!("source '{}' timed out", a_clone.id());
-                                    record_operation(
+                                    Self::record_op(
+                                        op_cache_dir.as_ref(),
                                         a_clone.id(),
                                         elapsed,
                                         false,
@@ -573,8 +787,11 @@ impl ResearchEngine {
                         }
                     }
                 } else if it.tier == EvidenceTier::Primary {
+                    let allow_https_outbound = it.source == "obsidian_qmd" || it.source == "linear";
                     for u in &it.extracted_leads {
-                        if is_structured_vertical_locator(u) {
+                        if is_structured_vertical_locator(u)
+                            || (allow_https_outbound && u.starts_with("https://"))
+                        {
                             let ck = canonicalize_locator(u);
                             if !ledger.read_locators.contains(&ck) && seen_lead_keys.insert(ck) {
                                 primary_trail_leads.push(u.clone());
@@ -585,8 +802,10 @@ impl ResearchEngine {
             }
             let scout_leads_extracted = scout_lead_urls.len();
 
-            // Prioritize structured vertical locators inside scout leads too
+            // Prioritize structured vertical locators inside both scout and primary trail leads
             scout_lead_urls.sort_by_key(|u| if is_structured_vertical_locator(u) { 0 } else { 1 });
+            primary_trail_leads
+                .sort_by_key(|u| if is_structured_vertical_locator(u) { 0 } else { 1 });
 
             let max_fetches = match opts.delivery_mode {
                 DeliveryMode::Fast => 2,
@@ -729,26 +948,48 @@ impl ResearchEngine {
             }
 
             let mut contradicted_ids = Vec::new();
+            let mut contradicted_families: HashSet<String> = HashSet::new();
             if let Some(top_claim) = extracted.claims.first() {
-                if let Some(top_primary) = ledger
+                // Verify against top distinct-family primary items (score >= 0.25) so multi-family
+                // corroboration is measured accurately before any PremiseContradicted stop.
+                let mut candidate_indices: Vec<usize> = ledger
                     .evidence_items
-                    .iter_mut()
-                    .filter(|i| i.tier == EvidenceTier::Primary && !i.injection_flagged)
-                    .max_by(|a, b| {
-                        a.relevance_score
-                            .partial_cmp(&b.relevance_score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| {
+                        i.tier == EvidenceTier::Primary
+                            && !i.injection_flagged
+                            && i.relevance_score >= MIN_CORROBORATING_SCORE
                     })
-                {
+                    .map(|(idx, _)| idx)
+                    .collect();
+                candidate_indices.sort_by(|&a, &b| {
+                    ledger.evidence_items[b]
+                        .relevance_score
+                        .partial_cmp(&ledger.evidence_items[a].relevance_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut checked_fams: HashSet<String> = HashSet::new();
+                for idx in candidate_indices {
+                    if checked_fams.len() >= 3 {
+                        break;
+                    }
+                    let fam = ledger.evidence_items[idx].source_family.clone();
+                    if !checked_fams.insert(fam.clone()) {
+                        continue;
+                    }
+                    let excerpt_owned = ledger.evidence_items[idx].best_text().to_string();
                     let ver = self
                         .router
-                        .verify_claim_against_excerpt(top_claim, top_primary.best_text())
+                        .verify_claim_against_excerpt(top_claim, &excerpt_owned)
                         .await;
-                    if ver.supported && !top_primary.verified_claims.contains(top_claim) {
-                        top_primary.verified_claims.push(top_claim.clone());
+                    let item_mut = &mut ledger.evidence_items[idx];
+                    if ver.supported && !item_mut.verified_claims.contains(top_claim) {
+                        item_mut.verified_claims.push(top_claim.clone());
                     }
                     if ver.contradicted {
-                        contradicted_ids.push(top_primary.id.clone());
+                        contradicted_ids.push(item_mut.id.clone());
+                        contradicted_families.insert(fam);
                     }
                 }
             }
@@ -766,7 +1007,9 @@ impl ResearchEngine {
                 cur_unresolved_gaps,
             ) {
                 early_stop_reason = Some(breaker_reason.clone());
-                last_sufficient = cur_families >= 1;
+                if last_judge_backend == "heuristic" || last_judge_backend == "none" {
+                    last_sufficient = cur_families >= 1;
+                }
                 last_rationale = breaker_reason.clone();
                 let trace = HopTrace {
                     hop,
@@ -828,12 +1071,14 @@ impl ResearchEngine {
             last_rationale = next_dec.rationale.clone();
             ledger.open_gaps = next_dec.open_gaps.clone();
 
-            active_checkpoint = evaluate_checkpoints(
+            active_checkpoint = evaluate_checkpoints_for_hop(
                 &opts.question,
                 opts.steering.as_deref(),
+                hop,
                 effective_max_hops,
                 raw_candidates_count,
                 &contradicted_ids,
+                contradicted_families.len(),
                 next_dec.checkpoint.clone(),
             );
 
@@ -895,7 +1140,19 @@ impl ResearchEngine {
 
         // Build verified [1..N] primary-only citation ledger
         let citations = build_verified_citations(&mut ledger.evidence_items, 10);
-        let primary_families = count_independent_primary_families(&ledger.evidence_items);
+        let primary_families = corroborating_primary_families(&ledger.evidence_items);
+        let top_primary_score = ledger
+            .evidence_items
+            .iter()
+            .filter(|i| i.tier == EvidenceTier::Primary && !i.injection_flagged)
+            .map(|i| i.relevance_score)
+            .fold(0.0_f64, f64::max);
+        let final_sufficient = resolve_final_sufficiency(
+            &last_judge_backend,
+            last_sufficient,
+            primary_families,
+            top_primary_score,
+        );
         let scout_lead_count = ledger
             .evidence_items
             .iter()
@@ -912,7 +1169,10 @@ impl ResearchEngine {
             &active_checkpoint,
         );
         let safe_summary = self.secrets.redact(&summary).await;
-        let ledger_path = ledger.save()?.to_string_lossy().to_string();
+        let ledger_path = self
+            .save_session_ledger(&mut ledger)?
+            .to_string_lossy()
+            .to_string();
 
         let resp = QueryResponse {
             session_id,
@@ -929,7 +1189,7 @@ impl ResearchEngine {
                 planner_used: last_planner_backend,
                 screening: last_screening,
                 answerable: last_answerable,
-                sufficient: last_sufficient || primary_families >= 1,
+                sufficient: final_sufficient,
                 sufficiency: last_sufficiency,
                 dropped_injection_ids: dropped_injections,
                 independent_primary_families: primary_families,

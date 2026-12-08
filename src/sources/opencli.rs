@@ -1,15 +1,12 @@
 use super::{slice_lines, SourceAdapter};
 use crate::profile::{resolve_binary_or_name, resolved_opencli_remote_ssh};
 use crate::secrets::sanitize_child_env;
-use crate::telemetry::record_operation;
 use crate::types::{
-    canonicalize_locator, now_rfc3339, EvidenceItem, EvidenceTier, FaultClass, OpenResponse,
-    ReadDepth,
+    canonicalize_locator, now_rfc3339, EvidenceItem, EvidenceTier, OpenResponse, ReadDepth,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::time::Instant;
 use tokio::process::Command;
 
 /// Extracts the first JSON object/array from CLI stdout (ignoring trailing update notices).
@@ -65,7 +62,6 @@ impl OpenCliAdapter {
     }
 
     pub async fn run_opencli_json(&self, args: &[&str]) -> Result<Value> {
-        let t0 = Instant::now();
         let mut full_args: Vec<&str> = args.to_vec();
         if !full_args.contains(&"-f") && !full_args.contains(&"--format") {
             full_args.push("-f");
@@ -85,14 +81,6 @@ impl OpenCliAdapter {
         if out.status.success() {
             if let Ok(val) = parse_first_json_value(&stdout) {
                 if val.get("ok").and_then(|v| v.as_bool()) != Some(false) {
-                    record_operation(
-                        "opencli",
-                        t0.elapsed().as_millis() as u64,
-                        true,
-                        FaultClass::None,
-                        "ok",
-                        "",
-                    );
                     return Ok(val);
                 }
             }
@@ -119,43 +107,20 @@ impl OpenCliAdapter {
                     if rem_out.status.success() {
                         let rem_stdout = String::from_utf8_lossy(&rem_out.stdout);
                         if let Ok(val) = parse_first_json_value(&rem_stdout) {
-                            record_operation(
-                                "opencli",
-                                t0.elapsed().as_millis() as u64,
-                                true,
-                                FaultClass::None,
-                                "remote_ssh_fallback_ok",
-                                "",
-                            );
                             return Ok(val);
                         }
                     }
                 }
             }
             let msg = "expired_auth_or_session: opencli local browser extension/session unavailable; configure WRR_OPENCLI_REMOTE_SSH or run `opencli doctor`";
-            record_operation(
-                "opencli",
-                t0.elapsed().as_millis() as u64,
-                false,
-                FaultClass::ExpiredAuthOrSession,
-                "expired_auth_or_session",
-                msg,
-            );
             return Err(anyhow!("{}", msg));
         }
 
+        let detail = extract_cli_error_detail(&stdout, &stderr);
         let msg = format!(
             "opencli failed (rc={:?}): {}",
             out.status.code(),
-            stderr.chars().take(180).collect::<String>()
-        );
-        record_operation(
-            "opencli",
-            t0.elapsed().as_millis() as u64,
-            false,
-            FaultClass::UpstreamDegraded,
-            "opencli_command_failed",
-            &msg,
+            detail
         );
         Err(anyhow!("{}", msg))
     }
@@ -252,6 +217,76 @@ impl SourceAdapter for OpenCliAdapter {
     }
 }
 
+/// Extracts a non-empty human-readable error message from CLI `stderr` and structured JSON `stdout`
+/// (e.g. `{"ok": false, "error": {"code": "...", "message": "..."}}` when `stderr` is empty).
+pub fn extract_cli_error_detail(stdout: &str, stderr: &str) -> String {
+    if let Ok(val) = parse_first_json_value(stdout) {
+        let msg = val
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("error").and_then(|v| v.as_str()))
+            .or_else(|| val.get("message").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = msg {
+            let code = val
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let formatted = match code {
+                Some(c) => format!("[{}] {}", c, m),
+                None => m.to_string(),
+            };
+            return formatted.chars().take(240).collect();
+        }
+    }
+    let err_trim = stderr.trim();
+    if !err_trim.is_empty() {
+        return err_trim.chars().take(240).collect();
+    }
+    let out_trim = stdout.trim();
+    if !out_trim.is_empty() {
+        return out_trim.chars().take(240).collect();
+    }
+    "command exited with non-zero status and no output".to_string()
+}
+
+/// Builds verified `agent-reach` CLI arguments for a search query without invalid flags
+/// (note: `agent-reach web search`, `v2ex hot`, `youtube search`, `bilibili search` reject
+/// `--backend public-web` with `BAD_INPUT`).
+pub fn build_agent_reach_search_args(query: &str, max_results: usize) -> Vec<String> {
+    let low = query.to_ascii_lowercase();
+    let limit_s = max_results.clamp(1, 5).to_string();
+    if low.contains("v2ex") {
+        vec!["v2ex".into(), "hot".into(), "--limit".into(), limit_s]
+    } else if low.contains("youtube") {
+        vec![
+            "youtube".into(),
+            "search".into(),
+            query.into(),
+            "--limit".into(),
+            limit_s,
+        ]
+    } else if low.contains("bilibili") || low.contains("b站") {
+        vec![
+            "bilibili".into(),
+            "search".into(),
+            query.into(),
+            "--limit".into(),
+            limit_s,
+        ]
+    } else {
+        vec![
+            "web".into(),
+            "search".into(),
+            query.into(),
+            "--limit".into(),
+            limit_s,
+        ]
+    }
+}
+
 pub struct AgentReachAdapter {
     bin: String,
 }
@@ -262,17 +297,16 @@ impl AgentReachAdapter {
         Self { bin }
     }
 
-    /// Always enforces `--backend public-web` so NO interactive browser popup or CAPTCHA is ever triggered.
-    pub async fn run_public_web(&self, args: &[&str]) -> Result<Value> {
-        let t0 = Instant::now();
-        let mut full_args: Vec<&str> = args.to_vec();
-        if !full_args.contains(&"--backend") {
-            full_args.push("--backend");
-            full_args.push("public-web");
-        }
+    pub fn with_bin(bin: impl Into<String>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    /// Executes `agent-reach` using strictly supported CLI flags, parsing JSON `error.message`
+    /// from `stdout` whenever `stderr` is empty. Telemetry is recorded once by `verify.rs`.
+    pub async fn run_command(&self, args: &[&str]) -> Result<Value> {
         let mut cmd = Command::new(&self.bin);
         sanitize_child_env(&mut cmd);
-        cmd.args(&full_args);
+        cmd.args(args);
         let out = tokio::time::timeout(std::time::Duration::from_secs(18), cmd.output())
             .await
             .map_err(|_| anyhow!("agent-reach timed out"))?
@@ -280,35 +314,15 @@ impl AgentReachAdapter {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            let msg = format!(
-                "agent-reach failed (rc={:?}): {}",
-                out.status.code(),
-                stderr.chars().take(180).collect::<String>()
-            );
-            let fc = if is_login_or_bridge_error(&msg) {
-                FaultClass::ExpiredAuthOrSession
-            } else {
-                FaultClass::UpstreamDegraded
-            };
-            record_operation(
-                "agent_reach",
-                t0.elapsed().as_millis() as u64,
-                false,
-                fc,
-                "agent_reach_error",
-                &msg,
-            );
+            let detail = extract_cli_error_detail(&stdout, &stderr);
+            let msg = format!("agent-reach failed (rc={:?}): {}", out.status.code(), detail);
             return Err(anyhow!("{}", msg));
         }
         let val = parse_first_json_value(&stdout)?;
-        record_operation(
-            "agent_reach",
-            t0.elapsed().as_millis() as u64,
-            true,
-            FaultClass::None,
-            "ok",
-            "",
-        );
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let detail = extract_cli_error_detail(&stdout, &stderr);
+            return Err(anyhow!("agent-reach error: {}", detail));
+        }
         Ok(val)
     }
 }
@@ -320,29 +334,17 @@ impl SourceAdapter for AgentReachAdapter {
     }
 
     fn display_name(&self) -> &'static str {
-        "Agent-Reach Public-Web Reader (YouTube / Bilibili / V2EX / Web)"
+        "Agent-Reach CLI Reader (YouTube / Bilibili / V2EX / Web)"
     }
 
     fn dialect_hint(&self) -> &'static str {
-        "Non-interactive public-web search and URL reader via agent-reach --backend public-web (YouTube, Bilibili, V2EX, web pages); never opens browser login popups."
+        "Non-interactive search and URL reader via agent-reach CLI (YouTube, Bilibili, V2EX, web search/read)."
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        let low = query.to_ascii_lowercase();
-        let limit_s = max_results.clamp(1, 5).to_string();
-        let val = if low.contains("v2ex") {
-            self.run_public_web(&["v2ex", "hot", "--limit", &limit_s])
-                .await?
-        } else if low.contains("youtube") {
-            self.run_public_web(&["youtube", "search", query, "--limit", &limit_s])
-                .await?
-        } else if low.contains("bilibili") || low.contains("b站") {
-            self.run_public_web(&["bilibili", "search", query, "--limit", &limit_s])
-                .await?
-        } else {
-            self.run_public_web(&["web", "search", query, "--limit", &limit_s])
-                .await?
-        };
+        let args = build_agent_reach_search_args(query, max_results);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let val = self.run_command(&arg_refs).await?;
 
         let mut items = Vec::new();
         collect_agent_reach_items(&val, &mut items, max_results);
@@ -354,7 +356,7 @@ impl SourceAdapter for AgentReachAdapter {
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
-        let val = self.run_public_web(&["read", locator]).await?;
+        let val = self.run_command(&["read", locator]).await?;
         let title = val
             .pointer("/data/title")
             .or_else(|| val.get("title"))
@@ -385,7 +387,7 @@ impl SourceAdapter for AgentReachAdapter {
             wikilinks: Vec::new(),
             backlinks: Vec::new(),
             extracted_leads: Vec::new(),
-            metadata: json!({ "backend": "public-web" }),
+            metadata: json!({ "provider": "agent_reach" }),
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),

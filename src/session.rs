@@ -255,8 +255,12 @@ impl SessionLedger {
     }
 
     pub fn session_path(session_id: &str) -> PathBuf {
+        Self::session_path_in(&cache_root(), session_id)
+    }
+
+    pub fn session_path_in(cache_dir: &Path, session_id: &str) -> PathBuf {
         let safe_id = Self::sanitize_session_id(session_id);
-        cache_root().join("sessions").join(format!("{}.json", safe_id))
+        cache_dir.join("sessions").join(format!("{}.json", safe_id))
     }
 
     pub fn session_lock_path(session_id: &str) -> PathBuf {
@@ -407,12 +411,20 @@ fn depth_rank(d: ReadDepth) -> u8 {
     }
 }
 
-/// Echo-chamber invariant: ONLY non-injected `EvidenceTier::Primary` items contribute
-/// independent `source_family` votes. `ScoutLead` items contribute strictly `0` votes.
+/// Minimum relevance score required for a primary item to count as an independent
+/// corroborating source family (excludes low-score noise hits).
+pub const MIN_CORROBORATING_SCORE: f64 = 0.25;
+
+/// Echo-chamber invariant: ONLY non-injected `EvidenceTier::Primary` items with
+/// `relevance_score >= 0.25` contribute independent `source_family` votes.
+/// `ScoutLead` items contribute strictly `0` votes.
 pub fn count_independent_primary_families(items: &[EvidenceItem]) -> usize {
     let mut families = BTreeSet::new();
     for it in items {
-        if it.tier == EvidenceTier::Primary && !it.injection_flagged {
+        if it.tier == EvidenceTier::Primary
+            && !it.injection_flagged
+            && it.relevance_score >= MIN_CORROBORATING_SCORE
+        {
             families.insert(it.source_family.clone());
         }
     }

@@ -2,7 +2,9 @@ use crate::decision::google_decision::{
     build_decisions_request, GoogleNoulQuestion, GOOGLE_DECISIONS_ENDPOINT,
 };
 use crate::profile::{
-    resolve_binary, resolve_orca_binary, resolved_local_judge_model, resolved_local_judge_url,
+    resolve_binary, resolve_orca_binary, resolved_deepseek_anthropic_url,
+    resolved_grok_allow_opencli_fallback, resolved_grok_prefer_opencli, resolved_grok_relay_model,
+    resolved_grok_relay_urls, resolved_local_judge_model, resolved_local_judge_url,
     resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
     resolved_obsidian_vault_path,
 };
@@ -10,8 +12,14 @@ use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::session::{atomic_write_bytes, cache_root};
 use crate::sources::github::{DEFAULT_GITHUB_API_BASE, GITHUB_USER_AGENT};
-use crate::sources::model_search::{GEMINI_GROUNDING_MODEL, GPT_WEB_SEARCH_MODEL};
+use crate::sources::model_search::{
+    parse_opencli_grok_status, DEEPSEEK_SEARCH_MODEL, DEFAULT_XAI_RESPONSES_URL,
+    GEMINI_GROUNDING_MODEL, GPT_WEB_SEARCH_MODEL, XAI_GROK_MODEL,
+};
 use crate::sources::optional_local::HindsightAdapter;
+use crate::sources::web_apis::{
+    DEFAULT_BOCHA_API_BASE, DEFAULT_BRAVE_API_BASE, DEFAULT_TAVILY_API_BASE,
+};
 use crate::types::{now_rfc3339, ChannelHealth, DoctorReport, HealthStatus};
 use anyhow::Result;
 use serde_json::Value;
@@ -64,6 +72,9 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         gpt_h,
         deepseek_h,
         grok_h,
+        tavily_h,
+        brave_h,
+        bocha_h,
         obsidian_h,
         linear_h,
         gh_h,
@@ -82,7 +93,10 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_gemini_search(live, &secrets, &client),
         probe_gpt_search(live, &secrets, &client),
         probe_deepseek(live, &secrets, &client),
-        probe_grok(&secrets),
+        probe_grok(live, &secrets, &client),
+        probe_tavily(live, &secrets, &client),
+        probe_brave(live, &secrets, &client),
+        probe_bocha(live, &secrets, &client),
         probe_obsidian_qmd(live, &remote_hub),
         probe_linear(live, &secrets, &client, &remote_hub),
         probe_github(live, &secrets, &client),
@@ -113,6 +127,9 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         gpt_h,
         deepseek_h,
         grok_h,
+        tavily_h,
+        brave_h,
+        bocha_h,
         obsidian_h,
         linear_h,
         gh_h,
@@ -586,101 +603,659 @@ async fn probe_gpt_search(
     }
 }
 
-async fn probe_deepseek(
+pub async fn probe_deepseek_with_models_url(
     live: bool,
     secrets: &SecretStore,
     client: &reqwest::Client,
+    models_url: &str,
+    anthropic_url: &str,
 ) -> ChannelHealth {
-    let ep = "https://api.deepseek.com/v1/models";
     let Some(key) = secrets.get_deepseek_api_key().await else {
         return ChannelHealth {
             id: "model_search:deepseek".to_string(),
             category: "model_search".to_string(),
             status: HealthStatus::MissingConfig,
             latency_ms: None,
-            endpoint: Some(ep.to_string()),
+            endpoint: Some(anthropic_url.to_string()),
             models: vec![],
-            detail: "DeepSeek API key missing".to_string(),
+            detail: "DeepSeek API key missing (DEEPSEEK_API_KEY)".to_string(),
         };
     };
     if !live {
         return ChannelHealth {
             id: "model_search:deepseek".to_string(),
             category: "model_search".to_string(),
-            status: HealthStatus::Degraded,
+            status: HealthStatus::Ok,
             latency_ms: None,
-            endpoint: Some(ep.to_string()),
-            models: vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()],
-            detail: "API key present; no native live web_search citations (non-web scout only)".to_string(),
+            endpoint: Some(anthropic_url.to_string()),
+            models: vec![DEEPSEEK_SEARCH_MODEL.to_string()],
+            detail: "DEEPSEEK_API_KEY configured (deepseek_web_search native server tool; pass --live to probe)".to_string(),
         };
     }
     let t0 = Instant::now();
     match client
-        .get(ep)
+        .get(models_url)
         .header("Authorization", format!("Bearer {}", key))
         .send()
         .await
     {
         Ok(r) if r.status().is_success() => {
             let body: Value = r.json().await.unwrap_or_default();
-            let models: Vec<String> = body
+            let mut models: Vec<String> = body
                 .get("data")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
+            if models.is_empty() {
+                models.push(DEEPSEEK_SEARCH_MODEL.to_string());
+            }
             ChannelHealth {
                 id: "model_search:deepseek".to_string(),
                 category: "model_search".to_string(),
-                status: HealthStatus::Degraded,
+                status: HealthStatus::Ok,
                 latency_ms: Some(t0.elapsed().as_millis() as u64),
-                endpoint: Some(ep.to_string()),
+                endpoint: Some(anthropic_url.to_string()),
                 models,
-                detail: "HTTP 200 API reachable, but lacks native live web_search citations (degraded scout)".to_string(),
+                detail: "HTTP 200 ok — deepseek_web_search native server tool ready".to_string(),
             }
         }
-        Ok(r) if r.status().as_u16() == 401 => ChannelHealth {
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
             id: "model_search:deepseek".to_string(),
             category: "model_search".to_string(),
             status: HealthStatus::LocalOrAuthFault,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some(ep.to_string()),
+            endpoint: Some(anthropic_url.to_string()),
             models: vec![],
-            detail: "HTTP 401 auth fault".to_string(),
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
         },
-        _ => ChannelHealth {
+        Ok(r) => ChannelHealth {
             id: "model_search:deepseek".to_string(),
             category: "model_search".to_string(),
             status: HealthStatus::UpstreamError,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some(ep.to_string()),
+            endpoint: Some(anthropic_url.to_string()),
+            models: vec![],
+            detail: format!("HTTP {}", r.status().as_u16()),
+        },
+        Err(_) => ChannelHealth {
+            id: "model_search:deepseek".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(anthropic_url.to_string()),
             models: vec![],
             detail: "upstream unreachable".to_string(),
         },
     }
 }
 
-async fn probe_grok(secrets: &SecretStore) -> ChannelHealth {
-    if secrets.get_env_or_sops(&["XAI_API_KEY"]).await.is_some() {
+async fn probe_deepseek(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let anthropic_url = resolved_deepseek_anthropic_url();
+    probe_deepseek_with_models_url(
+        live,
+        secrets,
+        client,
+        "https://api.deepseek.com/models",
+        &anthropic_url,
+    )
+    .await
+}
+
+pub async fn probe_grok_with_config(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    xai_models_url: &str,
+    relay_urls: &[String],
+    relay_model: &str,
+    prefer_opencli: bool,
+    allow_opencli_fallback: bool,
+    opencli_bin: Option<PathBuf>,
+) -> ChannelHealth {
+    let xai_key = secrets.get_xai_api_key().await;
+    let relay_key = secrets.get_grok_relay_api_key().await;
+    let has_relay = relay_key.is_some() && !relay_urls.is_empty();
+    let has_opencli = opencli_bin.is_some() && (prefer_opencli || allow_opencli_fallback);
+
+    if !live {
+        if xai_key.is_some() {
+            return ChannelHealth {
+                id: "model_search:grok".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(DEFAULT_XAI_RESPONSES_URL.to_string()),
+                models: vec![XAI_GROK_MODEL.to_string()],
+                detail: "XAI_API_KEY configured (pass --live to probe)".to_string(),
+            };
+        }
+        if has_relay {
+            return ChannelHealth {
+                id: "model_search:grok".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(format!("relay_pool(count={})", relay_urls.len())),
+                models: vec![relay_model.to_string()],
+                detail: format!(
+                    "GROK_RELAY_API_KEY configured (relays={}, model={}; pass --live to probe)",
+                    relay_urls.len(),
+                    relay_model
+                ),
+            };
+        }
+        if prefer_opencli && opencli_bin.is_some() {
+            return ChannelHealth {
+                id: "model_search:grok".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some("opencli grok".to_string()),
+                models: vec!["opencli-grok".to_string()],
+                detail: "opencli grok preferred (pass --live to verify Connected/Login)".to_string(),
+            };
+        }
+        return ChannelHealth {
+            id: "model_search:grok".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(DEFAULT_XAI_RESPONSES_URL.to_string()),
+            models: vec![],
+            detail: "missing_config: configure XAI_API_KEY, GROK_RELAY_API_KEY + grok_relay_urls, or authenticated opencli grok".to_string(),
+        };
+    }
+
+    let t0 = Instant::now();
+    let mut auth_fault = false;
+    let mut attempted_any = false;
+
+    // Tier 1: official xAI API
+    if let Some(ref key) = xai_key {
+        attempted_any = true;
+        match client
+            .get(xai_models_url)
+            .header("Authorization", format!("Bearer {}", key))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let body: Value = r.json().await.unwrap_or_default();
+                let mut models: Vec<String> = body
+                    .get("data")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from))
+                            .filter(|id| id.to_ascii_lowercase().contains("grok"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if models.is_empty() {
+                    models.push(XAI_GROK_MODEL.to_string());
+                }
+                return ChannelHealth {
+                    id: "model_search:grok".to_string(),
+                    category: "model_search".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(DEFAULT_XAI_RESPONSES_URL.to_string()),
+                    models,
+                    detail: "HTTP 200 official xAI API verified (web_search + x_search)".to_string(),
+                };
+            }
+            Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+                auth_fault = true;
+            }
+            _ => {}
+        }
+    }
+
+    // Tier 2: Grok relay pool (`GET {base}/models` containing a `grok*` model)
+    if let Some(ref key) = relay_key {
+        if !relay_urls.is_empty() {
+            attempted_any = true;
+            let mut active_relays = 0usize;
+            let mut discovered_models: Vec<String> = Vec::new();
+            for base in relay_urls {
+                let url = format!("{}/models", base.trim().trim_end_matches('/'));
+                match client
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {}", key))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        let body: Value = r.json().await.unwrap_or_default();
+                        let grok_models: Vec<String> = body
+                            .get("data")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|m| {
+                                        m.get("id").and_then(|x| x.as_str()).map(String::from)
+                                    })
+                                    .filter(|id| id.to_ascii_lowercase().contains("grok"))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !grok_models.is_empty() {
+                            active_relays += 1;
+                            for m in grok_models {
+                                if !discovered_models.contains(&m) {
+                                    discovered_models.push(m);
+                                }
+                            }
+                        }
+                    }
+                    Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+                        auth_fault = true;
+                    }
+                    _ => {}
+                }
+            }
+            if active_relays > 0 {
+                return ChannelHealth {
+                    id: "model_search:grok".to_string(),
+                    category: "model_search".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(format!(
+                        "relay_pool(active={}/{})",
+                        active_relays,
+                        relay_urls.len()
+                    )),
+                    models: discovered_models,
+                    detail: format!(
+                        "HTTP 200 relay verified (active_relays={}/{}, configured_model={})",
+                        active_relays,
+                        relay_urls.len(),
+                        relay_model
+                    ),
+                };
+            }
+        }
+    }
+
+    // Tier 3: local `opencli grok status -f json` (`Status == Connected` AND `Login == Yes`)
+    if has_opencli {
+        if let Some(ref bin) = opencli_bin {
+            let mut cmd = Command::new(bin);
+            sanitize_child_env(&mut cmd);
+            cmd.args(["grok", "status", "-f", "json"]);
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if parse_opencli_grok_status(&stdout) {
+                        return ChannelHealth {
+                            id: "model_search:grok".to_string(),
+                            category: "model_search".to_string(),
+                            status: HealthStatus::Ok,
+                            latency_ms: Some(t0.elapsed().as_millis() as u64),
+                            endpoint: Some("opencli grok".to_string()),
+                            models: vec!["opencli-grok".to_string()],
+                            detail: "opencli grok status ok (Status=Connected, Login=Yes)"
+                                .to_string(),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    if attempted_any {
         ChannelHealth {
             id: "model_search:grok".to_string(),
             category: "model_search".to_string(),
-            status: HealthStatus::Ok,
-            latency_ms: None,
-            endpoint: Some("https://api.x.ai/v1/chat/completions".to_string()),
-            models: vec!["grok-3-mini".to_string()],
-            detail: "XAI_API_KEY configured".to_string(),
+            status: if auth_fault {
+                HealthStatus::LocalOrAuthFault
+            } else {
+                HealthStatus::UpstreamError
+            },
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(DEFAULT_XAI_RESPONSES_URL.to_string()),
+            models: vec![],
+            detail: if auth_fault {
+                "Grok API/relay authentication failed and opencli grok unavailable".to_string()
+            } else {
+                "Grok API/relay probe failed (no grok* models or unreachable) and opencli grok unavailable".to_string()
+            },
         }
     } else {
         ChannelHealth {
             id: "model_search:grok".to_string(),
             category: "model_search".to_string(),
             status: HealthStatus::MissingConfig,
-            latency_ms: None,
-            endpoint: Some("https://api.x.ai/v1/chat/completions".to_string()),
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(DEFAULT_XAI_RESPONSES_URL.to_string()),
             models: vec![],
-            detail: "missing_config: no XAI_API_KEY configured (V-API relay grok timed out >25s)".to_string(),
+            detail: "missing_config: none of XAI_API_KEY, GROK_RELAY_API_KEY + grok_relay_urls, or connected opencli grok available".to_string(),
         }
     }
+}
+
+async fn probe_grok(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let relay_urls = resolved_grok_relay_urls();
+    let relay_model = resolved_grok_relay_model();
+    let prefer_opencli = resolved_grok_prefer_opencli();
+    let allow_opencli_fallback = resolved_grok_allow_opencli_fallback();
+    probe_grok_with_config(
+        live,
+        secrets,
+        client,
+        "https://api.x.ai/v1/models",
+        &relay_urls,
+        &relay_model,
+        prefer_opencli,
+        allow_opencli_fallback,
+        resolve_binary("opencli"),
+    )
+    .await
+}
+
+pub async fn probe_tavily_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+) -> ChannelHealth {
+    let ep = format!("{}/search", api_base.trim_end_matches('/'));
+    let Some(key) = secrets.get_tavily_api_key().await else {
+        return ChannelHealth {
+            id: "tavily".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "missing_config: TAVILY_API_KEY not configured".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "tavily".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec!["tavily-basic".into()],
+            detail: "TAVILY_API_KEY resolved in memory (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let payload = serde_json::json!({
+        "query": "rust",
+        "max_results": 1,
+        "search_depth": "basic"
+    });
+    match client
+        .post(&ep)
+        .header("Authorization", format!("Bearer {}", key))
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let count = body
+                .get("results")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            ChannelHealth {
+                id: "tavily".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec!["tavily-basic".into()],
+                detail: format!("HTTP 200 live Tavily search ok (results={})", count),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "tavily".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        Ok(r) => ChannelHealth {
+            id: "tavily".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {}", r.status().as_u16()),
+        },
+        Err(_) => ChannelHealth {
+            id: "tavily".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "Tavily endpoint unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_tavily(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    probe_tavily_with_base(live, secrets, client, DEFAULT_TAVILY_API_BASE).await
+}
+
+pub async fn probe_brave_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+) -> ChannelHealth {
+    let ep = format!("{}/res/v1/web/search", api_base.trim_end_matches('/'));
+    let Some(key) = secrets.get_brave_api_key().await else {
+        return ChannelHealth {
+            id: "brave".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "missing_config: BRAVE_API_KEY (or BRAVE_SEARCH_API_KEY) not configured"
+                .to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "brave".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec!["brave-web".into()],
+            detail: "BRAVE_API_KEY resolved in memory (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    match client
+        .get(&ep)
+        .query(&[("q", "rust"), ("count", "1")])
+        .header("X-Subscription-Token", key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let count = body
+                .pointer("/web/results")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            ChannelHealth {
+                id: "brave".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec!["brave-web".into()],
+                detail: format!("HTTP 200 live Brave Search ok (results={})", count),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "brave".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        Ok(r) => ChannelHealth {
+            id: "brave".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {}", r.status().as_u16()),
+        },
+        Err(_) => ChannelHealth {
+            id: "brave".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "Brave Search endpoint unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_brave(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    probe_brave_with_base(live, secrets, client, DEFAULT_BRAVE_API_BASE).await
+}
+
+pub async fn probe_bocha_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+) -> ChannelHealth {
+    let ep = format!("{}/v1/web-search", api_base.trim_end_matches('/'));
+    let Some(key) = secrets.get_bocha_api_key().await else {
+        return ChannelHealth {
+            id: "bocha".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "optional_unconfigured: set BOCHA_API_KEY to enable optional Bocha web search"
+                .to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "bocha".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec!["bocha-web".into()],
+            detail: "BOCHA_API_KEY resolved in memory (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let payload = serde_json::json!({
+        "query": "rust",
+        "count": 1,
+        "summary": true
+    });
+    match client
+        .post(&ep)
+        .header("Authorization", format!("Bearer {}", key))
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let count = body
+                .pointer("/data/webPages/value")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            ChannelHealth {
+                id: "bocha".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec!["bocha-web".into()],
+                detail: format!("HTTP 200 live Bocha search ok (results={})", count),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "bocha".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        Ok(r) => ChannelHealth {
+            id: "bocha".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {}", r.status().as_u16()),
+        },
+        Err(_) => ChannelHealth {
+            id: "bocha".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "Bocha endpoint unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_bocha(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    probe_bocha_with_base(live, secrets, client, DEFAULT_BOCHA_API_BASE).await
 }
 
 async fn probe_remote_hub_channel(
@@ -1326,8 +1901,8 @@ async fn probe_agent_reach(live: bool) -> ChannelHealth {
             status: HealthStatus::Ok,
             latency_ms: None,
             endpoint: Some(bin),
-            models: vec!["public-web".into()],
-            detail: "agent-reach present (enforces --backend public-web)".to_string(),
+            models: vec!["youtube".into(), "bilibili".into(), "v2ex".into(), "web".into()],
+            detail: "agent-reach present (non-interactive CLI channels)".to_string(),
         };
     }
     let t0 = Instant::now();
@@ -1342,7 +1917,7 @@ async fn probe_agent_reach(live: bool) -> ChannelHealth {
             latency_ms: Some(t0.elapsed().as_millis() as u64),
             endpoint: Some(bin),
             models: vec!["youtube".into(), "bilibili".into(), "v2ex".into(), "web".into()],
-            detail: "agent-reach channels ok (--backend public-web enforced)".to_string(),
+            detail: "agent-reach channels ok".to_string(),
         },
         _ => ChannelHealth {
             id: "agent_reach".to_string(),

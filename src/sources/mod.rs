@@ -7,6 +7,7 @@ pub mod obsidian_qmd;
 pub mod opencli;
 pub mod optional_local;
 pub mod packages;
+pub mod web_apis;
 
 use crate::decision::SourceDescriptor;
 use crate::remote::RemoteHubClient;
@@ -45,6 +46,7 @@ pub struct SourceRegistry {
     adapters: Vec<Arc<dyn SourceAdapter>>,
     by_id: HashMap<String, Arc<dyn SourceAdapter>>,
     health_map: HashMap<String, HealthStatus>,
+    secrets: SecretStore,
     http: reqwest::Client,
 }
 
@@ -91,6 +93,9 @@ impl SourceRegistry {
             Arc::new(github::GitHubAdapter::new(secrets.clone())),
             Arc::new(academic::AcademicAdapter::new()),
             Arc::new(packages::PackagesAdapter::new()),
+            Arc::new(web_apis::TavilyAdapter::new(secrets.clone())),
+            Arc::new(web_apis::BraveAdapter::new(secrets.clone())),
+            Arc::new(web_apis::BochaAdapter::new(secrets.clone())),
             Arc::new(opencli::OpenCliAdapter::new()),
             Arc::new(opencli::AgentReachAdapter::new()),
             Arc::new(optional_local::SagAdapter::new(secrets.clone())),
@@ -106,7 +111,7 @@ impl SourceRegistry {
             Arc::new(model_search::GeminiSearchScout::new(secrets.clone())),
             Arc::new(model_search::GptSearchScout::new(secrets.clone())),
             Arc::new(model_search::DeepSeekScout::new(secrets.clone())),
-            Arc::new(model_search::GrokScout::new(secrets)),
+            Arc::new(model_search::GrokScout::new(secrets.clone())),
         ];
 
         // Keep stable order
@@ -126,6 +131,7 @@ impl SourceRegistry {
             adapters,
             by_id,
             health_map,
+            secrets,
             http,
         }
     }
@@ -135,8 +141,49 @@ impl SourceRegistry {
             .iter()
             .map(|a| {
                 let default_health = match a.id() {
-                    "model_search:deepseek" => HealthStatus::Degraded,
-                    "model_search:grok" => HealthStatus::MissingConfig,
+                    "tavily" => {
+                        if self.secrets.has_fast(&["TAVILY_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
+                    "brave" => {
+                        if self
+                            .secrets
+                            .has_fast(&["BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"])
+                        {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
+                    "bocha" => {
+                        if self.secrets.has_fast(&["BOCHA_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::OptionalUnconfigured
+                        }
+                    }
+                    "model_search:deepseek" => {
+                        if self.secrets.has_fast(&["DEEPSEEK_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
+                    "model_search:grok" => {
+                        let has_xai = self.secrets.has_fast(&["XAI_API_KEY"]);
+                        let has_relay = self
+                            .secrets
+                            .has_fast(&["GROK_RELAY_API_KEY", "AI_GPT_01A_API_KEY"])
+                            && !crate::profile::resolved_grok_relay_urls().is_empty();
+                        if has_xai || has_relay {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
                     "sag" => {
                         if std::env::var("WRR_SAG_URL")
                             .ok()
@@ -171,6 +218,60 @@ impl SourceRegistry {
                 }
             })
             .collect()
+    }
+
+    /// Resolves descriptors using cached `health.json` on the `0ms` hot path, and falls back to
+    /// async `SecretStore` lookup (env -> `.env` -> SOPS) for newly-added keyed adapters when
+    /// no cached `health.json` entry exists yet.
+    pub async fn descriptors_resolved(&self) -> Vec<SourceDescriptor> {
+        let mut descs = self.descriptors();
+        for d in &mut descs {
+            if self.health_map.contains_key(&d.id) {
+                continue;
+            }
+            match d.id.as_str() {
+                "tavily" => {
+                    d.health = if self.secrets.get_tavily_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                "brave" => {
+                    d.health = if self.secrets.get_brave_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                "bocha" => {
+                    d.health = if self.secrets.get_bocha_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::OptionalUnconfigured
+                    };
+                }
+                "model_search:deepseek" => {
+                    d.health = if self.secrets.get_deepseek_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                "model_search:grok" => {
+                    let has_xai = self.secrets.get_xai_api_key().await.is_some();
+                    let has_relay = self.secrets.get_grok_relay_api_key().await.is_some()
+                        && !crate::profile::resolved_grok_relay_urls().is_empty();
+                    d.health = if has_xai || has_relay {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                _ => {}
+            }
+        }
+        descs
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn SourceAdapter>> {
@@ -338,4 +439,46 @@ pub fn html_to_clean_text(html: &str) -> String {
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Scans full raw text (prior to line-window truncation) for `https://github.com/<owner>/<repo>`
+/// and external `https://...` URLs so follow-up hops can discover linked repos/URLs even if
+/// they appear past line 80 of an Obsidian note or Linear issue.
+pub fn extract_outbound_leads(raw: &str, self_locator: Option<&str>) -> Vec<String> {
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_GH_REPO: OnceLock<Regex> = OnceLock::new();
+    let re_url = RE_URL.get_or_init(|| Regex::new(r#"https?://[^\s\)\]>'"`,;]+"#).unwrap());
+    let re_gh = RE_GH_REPO
+        .get_or_init(|| Regex::new(r"(?i)^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)").unwrap());
+
+    let self_ck = self_locator.map(canonicalize_locator);
+    let mut seen = std::collections::HashSet::new();
+    let mut gh_leads = Vec::new();
+    let mut other_leads = Vec::new();
+
+    for m in re_url.find_iter(raw) {
+        let cleaned = m
+            .as_str()
+            .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ')' | ']' | '}' | ':' | '!' | '?'));
+        if !cleaned.starts_with("https://") && !cleaned.starts_with("http://") {
+            continue;
+        }
+        let ck = canonicalize_locator(cleaned);
+        if self_ck.as_deref() == Some(ck.as_str()) {
+            continue;
+        }
+        if re_gh.is_match(cleaned) {
+            if seen.insert(ck) {
+                gh_leads.push(cleaned.to_string());
+            }
+        } else if cleaned.starts_with("https://") {
+            if seen.insert(ck) {
+                other_leads.push(cleaned.to_string());
+            }
+        }
+    }
+
+    gh_leads.extend(other_leads);
+    gh_leads.truncate(24);
+    gh_leads
 }

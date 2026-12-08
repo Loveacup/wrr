@@ -1,8 +1,8 @@
-# WRR Next (`wrr` v0.2.1)
+# WRR Next (`wrr` v0.2.2)
 
 **Multi-backend, decision-driven web & local research router microkernel** written in Rust.
 
-WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linear, optional SAG / Hindsight) alongside external primary vertical sources (GitHub, OpenAlex/arXiv 4D academic citation graphs, crates.io/PyPI/npm, Exa, Context7, OpenCLI, Agent-Reach, TikHub) and model-search scouts—enforcing strict primary-source verification and anti-echo-chamber guarantees.
+WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linear, optional SAG / Hindsight) alongside external primary vertical & web search sources (Tavily, Brave Search, optional Bocha, GitHub, OpenAlex/arXiv 4D academic citation graphs, crates.io/PyPI/npm, Exa, Context7, OpenCLI, Agent-Reach, TikHub) and live model-search scouts—enforcing strict primary-source verification and anti-echo-chamber guarantees.
 
 ---
 
@@ -15,9 +15,16 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
     - `google-decision-1`: Google Generative Language Decisions REST (`gemini-decision-1`, `noul` with `true_description`/`false_description`).
     - `heuristic`: `0ms` deterministic exact-identifier router (DOI, arXiv, OpenAlex `W`-ID, Linear keys, package locators, GitHub URLs, Obsidian notes) and offline fallback.
 - **Equal-Footing Internal + External Primary Sources**:
-  - `obsidian_qmd` (read-only QMD + direct `.md` line-window readback, YAML frontmatter, wikilinks & backlinks), `linear` (GraphQL / `linear` CLI / `orca linear`), `github` (direct authenticated REST via `GITHUB_TOKEN`/`GH_TOKEN` or `gh` CLI for repos, code, issues, and trending discovery), `academic` (OpenAlex + arXiv + Crossref/Semantic Scholar + bidirectional citation trails + retraction down-weighting), `packages` (`crates.io` / `PyPI` / `npm`), `opencli` (public-first + optional SSH fallback), `agent_reach` (`--backend public-web`), `exa`, `context7`, `tikhub-*`, plus optional read-only `sag` and `hindsight` slots.
-- **0-Vote `ScoutLead` Echo-Chamber Defense**:
+  - `obsidian_qmd` (read-only QMD + direct `.md` line-window readback, YAML frontmatter, wikilinks, backlinks, and pre-truncation outbound URL/GitHub repo extraction), `linear` (GraphQL / `linear` CLI / `orca linear` + pre-truncation outbound link extraction), `tavily` (`POST /search`, `TAVILY_API_KEY`), `brave` (`GET /res/v1/web/search`, `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`), optional `bocha` (`POST /v1/web-search`, `BOCHA_API_KEY`, reported as `optional_unconfigured` when unset), `github` (direct authenticated REST via `GITHUB_TOKEN`/`GH_TOKEN` or `gh` CLI for repos, code, issues, and trending discovery), `academic` (OpenAlex + arXiv + Crossref/Semantic Scholar + bidirectional citation trails + retraction down-weighting), `packages` (`crates.io` / `PyPI` / `npm`), `opencli` (public-first + optional SSH fallback), `agent_reach` (verified CLI flags + structured JSON error extraction), `exa`, `context7`, `tikhub-*`, plus optional read-only `sag` and `hindsight` slots.
+- **0-Vote `ScoutLead` Echo-Chamber Defense & Upgraded Model Scouts**:
   - Model-search channels (`model_search:gemini`, `model_search:gpt`, `model_search:deepseek`, `model_search:grok`) are unconditionally pinned to `tier = "scout_lead"` (`0` independent evidence votes) and never receive `[1..N]` primary citations. Their extracted URLs are fetched as primary originals before counting as evidence.
+  - `model_search:deepseek` uses DeepSeek's official Anthropic-compatible Messages endpoint (`POST https://api.deepseek.com/anthropic/v1/messages`) with the native `deepseek_web_search` server tool (`web_search_tool_result` -> `web_search_result` URL/title extraction + inline URL dedup).
+  - `model_search:grok` supports 3-tier adaptive routing: (1) official xAI Responses API (`XAI_API_KEY`, `web_search` + `x_search`), (2) OpenAI-compatible relay failover (`GROK_RELAY_API_KEY` + `grok_relay_urls` in `profile.json` or `GROK_RELAY_BASE_URL`, extracting links from both `reasoning_content` and `content`), and (3) local `opencli grok` (configurable via `grok_prefer_opencli` / `grok_allow_opencli_fallback`).
+- **Verification Precision & Anti-Noise Guarantees (v0.2.2)**:
+  - **Corroboration Noise Filter**: Primary items with `relevance_score < 0.25` are excluded from `corroborating_primary_families` counts.
+  - **Judge Sufficiency Fidelity**: `judgment.sufficient` faithfully reflects the active judge (`local`, `jev`, `google-decision-1`) without outer `|| primary_families >= 1` overrides; heuristic sufficiency fallback applies only when `heuristic` is active.
+  - **Comparative `PremiseContradicted` Guard**: Comparative, trade-off, and multi-entity prompts (`vs`, `versus`, `compare`, `trade-off`, `对比`, `比较`, `区别`, `权衡`, etc.) require `hop >= 2` and explicit refutation from at least 2 independent primary families before pausing on `PremiseContradicted`.
+  - **Pre-Truncation Outbound Link Discovery**: `obsidian_qmd` and `linear` scan full raw note/issue text before `PartialWindow` truncation so linked `https://github.com/<owner>/<repo>` and external `https://...` URLs past line 80 feed follow-up hops.
 - **Marginal-Gain Early-Stop Circuit Breaker**:
   - Starting at hop 2, if a hop yields `0` new independent primary `source_family` entries and resolves `0` open gaps, the loop halts immediately.
 - **Three `HostCheckpoint` Gates**:
@@ -84,7 +91,15 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
   "remote_serve_urls": [
     "http://hub.lan.example:18991",
     "http://hub.vpn.example:18991"
-  ]
+  ],
+  "deepseek_anthropic_url": null,
+  "grok_relay_urls": [
+    "https://relay-primary.example/v1",
+    "https://relay-backup.example/v1"
+  ],
+  "grok_relay_model": "grok-4.2",
+  "grok_prefer_opencli": false,
+  "grok_allow_opencli_fallback": true
 }
 ```
 
@@ -97,7 +112,7 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
 ### Zero-Plaintext Secret Resolution
 
 `SecretStore` resolves credentials strictly in memory without writing decrypted secrets to disk:
-1. Process environment variables (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
+1. Process environment variables (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `BRAVE_SEARCH_API_KEY`, `BOCHA_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GROK_RELAY_API_KEY`, `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
 2. Optional local `.env` file (`WRR_ENV_FILE` or `env_file_path` in `profile.json`)
 3. Optional SOPS + age encrypted JSON bundle (`WRR_SOPS_BUNDLE` or `sops_bundle_path`, decrypted in memory via `sops --decrypt`)
 4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries)

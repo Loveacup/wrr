@@ -9,8 +9,14 @@ use wrr::decision::google_decision::{
 use wrr::decision::heuristic_judge::HeuristicJudge;
 use wrr::decision::jev_judge::JevJudge;
 use wrr::decision::local_judge::LocalOpenAiJudge;
-use wrr::decision::{DecisionJudge, HopDecisionState, JudgeMode, QueryPlanner, SourceDescriptor};
-use wrr::doctor::{probe_github_with_base, probe_linear, probe_obsidian_qmd_with_local};
+use wrr::decision::{
+    DecisionJudge, DecisionRouter, HopDecisionState, JudgeMode, QueryPlanner, SourceDescriptor,
+};
+use wrr::doctor::{
+    probe_bocha_with_base, probe_brave_with_base, probe_deepseek_with_models_url,
+    probe_github_with_base, probe_grok_with_config, probe_linear, probe_obsidian_qmd_with_local,
+    probe_tavily_with_base,
+};
 use wrr::feedback::{aggregate_feedback_events, render_issue_draft_markdown};
 use wrr::profile::{
     load_profile_from, parse_op_secret_ref, resolve_binary_in_dirs,
@@ -26,11 +32,18 @@ use wrr::session::{count_independent_primary_families, SessionLedger};
 use wrr::sources::academic::{AcademicAdapter, CitationEdge};
 use wrr::sources::github::GitHubAdapter;
 use wrr::sources::linear::LinearAdapter;
-use wrr::sources::model_search::build_scout_lead_item;
+use wrr::sources::model_search::{
+    build_scout_lead_item, extract_markdown_and_bare_links, parse_opencli_grok_status,
+    DeepSeekScout, GrokConfig, GrokScout,
+};
 use wrr::sources::obsidian_qmd::{extract_wikilinks, parse_yaml_frontmatter, ObsidianQmdAdapter};
-use wrr::sources::opencli::{is_login_or_bridge_error, parse_first_json_value};
+use wrr::sources::opencli::{
+    build_agent_reach_search_args, extract_cli_error_detail, is_login_or_bridge_error,
+    parse_first_json_value, AgentReachAdapter,
+};
 use wrr::sources::optional_local::SagAdapter;
 use wrr::sources::packages::PackagesAdapter;
+use wrr::sources::web_apis::{BochaAdapter, BraveAdapter, TavilyAdapter};
 use wrr::sources::{SourceAdapter, SourceRegistry};
 use wrr::telemetry::{
     classify_error, read_operations_from, record_operation_to, sanitize_feedback_text,
@@ -42,9 +55,10 @@ use wrr::types::{
     EvidenceTier, FaultClass, HealthStatus, HostCheckpoint, ReadDepth, VaultStatus, VaultZone,
 };
 use wrr::verify::{
-    build_staged_scout_event, build_verified_citations, evaluate_checkpoints,
-    is_structured_vertical_locator, should_trigger_marginal_gain_breaker, QueryOptions,
-    ResearchEngine,
+    build_staged_scout_event, build_verified_citations, corroborating_primary_families,
+    evaluate_checkpoints, evaluate_checkpoints_for_hop, is_comparative_or_open_query,
+    is_structured_vertical_locator, resolve_final_sufficiency,
+    should_trigger_marginal_gain_breaker, QueryOptions, ResearchEngine,
 };
 
 async fn spawn_mock_json_server(response_body: String) -> String {
@@ -630,12 +644,9 @@ async fn test_staged_ndjson_event_sequence_and_delivery_modes() {
     assert_eq!(scout_ev["preliminary_unverified"], json!(true));
     assert!(scout_ev["warning"].as_str().unwrap().contains("0 votes"));
 
-    // Run an offline heuristic staged query (heavy gate triggers checkpoint + final_report cleanly with 0 network!)
+    // Run an offline heuristic staged query with isolated cache_dir (0 network, 0 global cache writes)
     let tmp = tempfile::tempdir().unwrap();
-    let prev_cache = std::env::var("WRR_CACHE_DIR").ok();
-    std::env::set_var("WRR_CACHE_DIR", tmp.path());
-
-    let engine = ResearchEngine::new(JudgeMode::Heuristic);
+    let engine = ResearchEngine::new(JudgeMode::Heuristic).with_cache_dir(tmp.path());
     let mut events = Vec::new();
     let resp = engine
         .run_query_with_emitter(
@@ -653,12 +664,6 @@ async fn test_staged_ndjson_event_sequence_and_delivery_modes() {
         )
         .await
         .unwrap();
-
-    if let Some(prev) = prev_cache {
-        std::env::set_var("WRR_CACHE_DIR", prev);
-    } else {
-        std::env::remove_var("WRR_CACHE_DIR");
-    }
 
     assert_eq!(resp.delivery_mode, "staged");
     assert_eq!(events.first().unwrap()["event"], json!("plan_ready"));
@@ -737,10 +742,14 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     let loopback: SocketAddr = "127.0.0.1:18991".parse().unwrap();
     assert!(validate_serve_bind(loopback, None).is_ok());
 
-    // 2. Real loopback TCP server with Bearer auth enabled
+    // 2. Real loopback TCP server with Bearer auth enabled and isolated cache_dir
+    let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServeState::new(Some("unit-test-bearer-secret".to_string())));
+    let state = Arc::new(ServeState::with_engine(
+        ResearchEngine::new_local_only(JudgeMode::Auto).with_cache_dir(tmp.path()),
+        Some("unit-test-bearer-secret".to_string()),
+    ));
     let server = tokio::spawn(async move {
         let _ = serve_listener(listener, state).await;
     });
@@ -753,7 +762,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     .await;
     assert_eq!(st_unauth, 401);
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.2.1
+    // Valid Bearer token => 200 OK on /v1/health with version 0.2.2
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -762,10 +771,9 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.2.1"));
+    assert_eq!(health_json["version"], json!("0.2.2"));
 
     // POST /v1/open on a temporary local .md file
-    let tmp = tempfile::tempdir().unwrap();
     let note = tmp.path().join("serve_open_test.md");
     std::fs::write(&note, "# Serve Open Test\nLine two content\n").unwrap();
     let payload = json!({ "locator": note.to_string_lossy(), "lines": [1, 2] }).to_string();
@@ -855,10 +863,7 @@ fn test_feedback_desensitization_scrubber_and_dedup_aggregation() {
 #[tokio::test]
 async fn test_fast_mode_caps_single_hop_and_records_delivery_mode() {
     let tmp = tempfile::tempdir().unwrap();
-    let prev_cache = std::env::var("WRR_CACHE_DIR").ok();
-    std::env::set_var("WRR_CACHE_DIR", tmp.path());
-
-    let engine = ResearchEngine::new(JudgeMode::Heuristic);
+    let engine = ResearchEngine::new(JudgeMode::Heuristic).with_cache_dir(tmp.path());
     let resp = engine
         .run_query(QueryOptions {
             question: "Compare Rust vs Go architecture benchmark".into(),
@@ -872,12 +877,6 @@ async fn test_fast_mode_caps_single_hop_and_records_delivery_mode() {
         })
         .await
         .unwrap();
-
-    if let Some(prev) = prev_cache {
-        std::env::set_var("WRR_CACHE_DIR", prev);
-    } else {
-        std::env::remove_var("WRR_CACHE_DIR");
-    }
 
     assert_eq!(resp.delivery_mode, "fast");
     assert_eq!(resp.max_hops, 1);
@@ -1066,7 +1065,7 @@ async fn spawn_mock_github_rest_server(expected_token: String) -> String {
                 let lower = req.to_ascii_lowercase();
                 let auth_ok = req.contains(&format!("Bearer {}", tok))
                     || lower.contains(&format!("authorization: bearer {}", tok.to_ascii_lowercase()));
-                let ua_ok = lower.contains("user-agent: wrr/0.2.1");
+                let ua_ok = lower.contains(&format!("user-agent: wrr/{}", env!("CARGO_PKG_VERSION")));
 
                 let (status, content_type, body) = if !auth_ok || !ua_ok {
                     (
@@ -1279,7 +1278,9 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
         RemoteHubClient::disabled(hub_secrets.clone()),
         hub_obs,
     );
-    let hub_engine = ResearchEngine::with_components(JudgeMode::Heuristic, hub_secrets, hub_sources);
+    let hub_cache = tempfile::tempdir().unwrap();
+    let hub_engine = ResearchEngine::with_components(JudgeMode::Heuristic, hub_secrets, hub_sources)
+        .with_cache_dir(hub_cache.path());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub_addr = listener.local_addr().unwrap();
@@ -1403,6 +1404,7 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
     let cli_open = tokio::process::Command::new(env!("CARGO_BIN_EXE_wrr"))
         .env_remove("WRR_SERVE_TOKEN")
         .env("WRR_PROFILE_PATH", &cli_profile)
+        .env("WRR_CACHE_DIR", cli_tmp.path())
         .args([
             "open",
             "20-Areas/Architecture/WRR_Hub_Note.md",
@@ -1442,11 +1444,13 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
         offline_hub.clone(),
         ObsidianQmdAdapter::with_vault_root_and_remote(None, offline_hub.clone()),
     );
+    let offline_cache = tempfile::tempdir().unwrap();
     let offline_engine = ResearchEngine::with_components(
         JudgeMode::Heuristic,
         client_secrets.clone(),
         offline_sources,
-    );
+    )
+    .with_cache_dir(offline_cache.path());
     let offline_resp = offline_engine
         .run_query(QueryOptions {
             question: "offline laptop fallback check".to_string(),
@@ -1548,7 +1552,7 @@ async fn test_linear_remote_hub_fallback_preserves_canonical_source_family() {
                 let (status, body) = if !auth_ok {
                     ("401 Unauthorized", json!({"error": "unauthorized"}).to_string())
                 } else if target == "/v1/health" {
-                    ("200 OK", json!({"status": "ok", "version": "0.2.1"}).to_string())
+                    ("200 OK", json!({"status": "ok", "version": "0.2.2"}).to_string())
                 } else if target == "/v1/query" {
                     ("200 OK", qbody)
                 } else {
@@ -1578,4 +1582,861 @@ async fn test_linear_remote_hub_fallback_preserves_canonical_source_family() {
     assert_eq!(items[0].metadata["via_remote_hub"], json!(true));
 
     server.abort();
+}
+
+
+// === v0.2.2 Contract Tests: Web APIs, DeepSeek Native, Grok 3-Tier, P2 Hotfixes ===
+
+#[tokio::test]
+async fn test_v022_web_apis_tavily_brave_bocha_parsing_and_doctor_status() {
+    // 1. Mock HTTP server validating Tavily POST /search, Brave GET /res/v1/web/search, Bocha POST /v1/web-search
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+
+                let (status, body) = if method == "POST" && target == "/search" {
+                    if !req.contains("Bearer mock-tavily-key") {
+                        ("401 Unauthorized", json!({"error": "bad key"}).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "results": [
+                                    {
+                                        "title": "Rust Async Book",
+                                        "url": "https://rust-lang.github.io/async-book/",
+                                        "content": "Asynchronous programming in Rust using tokio and futures.",
+                                        "published_date": "2026-05-10",
+                                        "score": 0.91
+                                    },
+                                    {
+                                        "title": "Undated Reference",
+                                        "url": "https://docs.rs/futures/latest/futures/",
+                                        "content": "Futures crate docs",
+                                        "published_date": "unknown",
+                                        "score": 0.72
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "GET" && target.starts_with("/res/v1/web/search") {
+                    if !lower.contains("x-subscription-token: mock-brave-key")
+                        || !lower.contains("accept: application/json")
+                    {
+                        ("401 Unauthorized", json!({"error": "bad token"}).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "web": {
+                                    "results": [
+                                        {
+                                            "title": "Tokio Official Site",
+                                            "url": "https://tokio.rs/",
+                                            "description": "An asynchronous Rust runtime for reliable network applications.",
+                                            "page_age": "2026-09-01T12:00:00Z"
+                                        },
+                                        {
+                                            "title": "Relative Age Page",
+                                            "url": "https://crates.io/crates/tokio",
+                                            "description": "Tokio crate page",
+                                            "page_age": "3 days ago"
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "POST" && target == "/v1/web-search" {
+                    if !req.contains("Bearer mock-bocha-key") {
+                        ("401 Unauthorized", json!({"error": "bad key"}).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "data": {
+                                    "webPages": {
+                                        "value": [
+                                            {
+                                                "name": "Rust 异步运行时详解",
+                                                "url": "https://example.org/rust-async-zh",
+                                                "summary": "深入解析 Tokio 工作窃取调度器设计与性能对比。",
+                                                "datePublished": "2026-10-15T08:00:00Z"
+                                            }
+                                        ]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Unconfigured status contract:
+    // - tavily & brave => MissingConfig
+    // - bocha => OptionalUnconfigured (NEVER MissingConfig!)
+    assert_eq!(
+        probe_tavily_with_base(true, &empty_secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::MissingConfig
+    );
+    assert_eq!(
+        probe_brave_with_base(true, &empty_secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::MissingConfig
+    );
+    assert_eq!(
+        probe_bocha_with_base(true, &empty_secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::OptionalUnconfigured
+    );
+
+    // Configured keys (including BRAVE_SEARCH_API_KEY fallback)
+    let mut secret_map = std::collections::HashMap::new();
+    secret_map.insert("TAVILY_API_KEY".to_string(), "mock-tavily-key".to_string());
+    secret_map.insert(
+        "BRAVE_SEARCH_API_KEY".to_string(),
+        "mock-brave-key".to_string(),
+    );
+    secret_map.insert("BOCHA_API_KEY".to_string(), "mock-bocha-key".to_string());
+    let secrets = SecretStore::from_in_memory(secret_map);
+
+    let tavily = TavilyAdapter::with_api_base(secrets.clone(), &base);
+    let t_items = tavily.search("rust async", 4).await.unwrap();
+    assert_eq!(t_items.len(), 2);
+    assert_eq!(t_items[0].tier, EvidenceTier::Primary);
+    assert_eq!(t_items[0].source, "tavily");
+    assert_eq!(t_items[0].published_at.as_deref(), Some("2026-05-10"));
+    assert!(t_items[1].published_at.is_none(), "never fabricate published_at");
+    assert!((t_items[0].relevance_score - 0.91).abs() < 1e-6);
+
+    let brave = BraveAdapter::with_api_base(secrets.clone(), &base);
+    let b_items = brave.search("tokio runtime", 4).await.unwrap();
+    assert_eq!(b_items.len(), 2);
+    assert_eq!(b_items[0].tier, EvidenceTier::Primary);
+    assert_eq!(b_items[0].source, "brave");
+    assert_eq!(
+        b_items[0].published_at.as_deref(),
+        Some("2026-09-01T12:00:00Z")
+    );
+    assert!(
+        b_items[1].published_at.is_none(),
+        "relative age must not fabricate published_at"
+    );
+
+    let bocha = BochaAdapter::with_api_base(secrets.clone(), &base);
+    let c_items = bocha.search("Rust 异步", 4).await.unwrap();
+    assert_eq!(c_items.len(), 1);
+    assert_eq!(c_items[0].tier, EvidenceTier::Primary);
+    assert_eq!(c_items[0].source, "bocha");
+    assert_eq!(
+        c_items[0].published_at.as_deref(),
+        Some("2026-10-15T08:00:00Z")
+    );
+
+    // Live doctor probes all report Ok when keys are valid
+    assert_eq!(
+        probe_tavily_with_base(true, &secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::Ok
+    );
+    assert_eq!(
+        probe_brave_with_base(true, &secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::Ok
+    );
+    assert_eq!(
+        probe_bocha_with_base(true, &secrets, &client, &base)
+            .await
+            .status,
+        HealthStatus::Ok
+    );
+
+    // Heuristic routing selects tavily/brave/bocha ONLY when healthy
+    let h = HeuristicJudge::new();
+    let avail_ok = vec![
+        SourceDescriptor { id: "tavily".into(), display_name: "Tavily".into(), dialect_hint: "".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "brave".into(), display_name: "Brave".into(), dialect_hint: "".into(), is_scout: false, health: HealthStatus::Ok },
+        SourceDescriptor { id: "bocha".into(), display_name: "Bocha".into(), dialect_hint: "".into(), is_scout: false, health: HealthStatus::OptionalUnconfigured },
+    ];
+    let sel = h.select_sources("latest rust web frameworks", None, &avail_ok).await.unwrap();
+    assert!(sel.selected_sources.contains(&"tavily".to_string()));
+    assert!(sel.selected_sources.contains(&"brave".to_string()));
+    assert!(!sel.selected_sources.contains(&"bocha".to_string()));
+
+    let avail_with_bocha = vec![
+        SourceDescriptor { id: "bocha".into(), display_name: "Bocha".into(), dialect_hint: "".into(), is_scout: false, health: HealthStatus::Ok },
+    ];
+    let sel2 = h.select_sources("latest rust web frameworks", None, &avail_with_bocha).await.unwrap();
+    assert!(sel2.selected_sources.contains(&"bocha".to_string()));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_v022_deepseek_native_web_search_extraction_and_scout_zero_votes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+
+                let (status, body) = if target == "/anthropic/v1/messages" {
+                    let has_key = lower.contains("x-api-key: mock-deepseek-key");
+                    let has_ver = lower.contains("anthropic-version: 2023-06-01");
+                    let has_tool = req.contains("deepseek_web_search");
+                    if !has_key || !has_ver || !has_tool {
+                        ("400 Bad Request", json!({"error": "missing headers/tool"}).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "id": "msg_ds_1",
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "web_search_tool_result",
+                                        "content": [
+                                            {
+                                                "type": "web_search_result",
+                                                "url": "https://blog.rust-lang.org/2026/release/",
+                                                "title": "Rust Official Release Blog",
+                                                "encrypted_content": "SUPER_OPAQUE_ENCRYPTED_BLOB_DO_NOT_STORE"
+                                            },
+                                            {
+                                                "type": "web_search_result",
+                                                "url": "https://github.com/rust-lang/rust",
+                                                "title": "Rust Compiler Repository",
+                                                "encrypted_content": "ANOTHER_ENCRYPTED_BLOB"
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": "Rust released key updates per https://blog.rust-lang.org/2026/release/?utm_source=deepseek and docs at https://doc.rust-lang.org/stable/."
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if target == "/models" {
+                    (
+                        "200 OK",
+                        json!({"data": [{"id": "deepseek-chat"}, {"id": "deepseek-reasoner"}]})
+                            .to_string(),
+                    )
+                } else if target == "/custom/anthropic/v1/messages" {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                } else if target == "/custom/v1/chat/completions" {
+                    (
+                        "200 OK",
+                        json!({
+                            "choices": [{"message": {"content": "Fallback custom chat completion hint."}}]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut secret_map = std::collections::HashMap::new();
+    secret_map.insert("DEEPSEEK_API_KEY".to_string(), "mock-deepseek-key".to_string());
+    let secrets = SecretStore::from_in_memory(secret_map);
+
+    let ds = DeepSeekScout::with_endpoints(
+        secrets.clone(),
+        format!("{}/anthropic/v1/messages", base),
+        None,
+    );
+    let mut items = ds.search("Rust release notes", 5).await.unwrap();
+    // 2 web_search_result entries + 1 canonically distinct inline URL (UTM duplicate skipped!)
+    assert_eq!(items.len(), 3);
+    for it in &items {
+        assert_eq!(it.tier, EvidenceTier::ScoutLead);
+        assert_eq!(it.source, "model_search:deepseek");
+        assert!(!it.snippet.contains("SUPER_OPAQUE_ENCRYPTED_BLOB"));
+        assert!(!it.metadata.to_string().contains("SUPER_OPAQUE_ENCRYPTED_BLOB"));
+        assert!(it.snippet.contains("Rust released key updates"));
+    }
+    assert!(items.iter().any(|it| it.locator == "https://blog.rust-lang.org/2026/release/"));
+    assert!(items.iter().any(|it| it.locator == "https://github.com/rust-lang/rust"));
+    assert!(items.iter().any(|it| it.locator == "https://doc.rust-lang.org/stable/"));
+
+    // STRICT 0-vote ScoutLead echo-chamber invariant
+    assert_eq!(corroborating_primary_families(&items), 0);
+    assert!(build_verified_citations(&mut items, 10).is_empty());
+
+    // doctor --live returns HealthStatus::Ok (NOT Degraded!)
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let health = probe_deepseek_with_models_url(
+        true,
+        &secrets,
+        &client,
+        &format!("{}/models", base),
+        &format!("{}/anthropic/v1/messages", base),
+    )
+    .await;
+    assert_eq!(health.status, HealthStatus::Ok);
+    assert!(health.detail.contains("deepseek_web_search"));
+
+    // Custom non-official base URL HTTP 404 falls back cleanly to /v1/chat/completions
+    let custom_ds = DeepSeekScout::with_endpoints(
+        secrets,
+        format!("{}/custom/anthropic/v1/messages", base),
+        Some(format!("{}/custom/v1/chat/completions", base)),
+    );
+    let fb_items = custom_ds.search("fallback test", 3).await.unwrap();
+    assert_eq!(fb_items.len(), 1);
+    assert_eq!(fb_items[0].tier, EvidenceTier::ScoutLead);
+    assert!(fb_items[0].snippet.contains("Fallback custom chat completion"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_v022_grok_3tier_relay_parsing_failover_opencli_status_and_doctor() {
+    // 1. ProfileConfig defaults check
+    let def = ProfileConfig::default();
+    assert!(!def.grok_prefer_opencli);
+    assert!(def.grok_allow_opencli_fallback);
+    assert!(def.grok_relay_urls.is_empty());
+
+    // 2. opencli grok status JSON parser
+    assert!(parse_opencli_grok_status(r#"{"Status": "Connected", "Login": "Yes"}"#));
+    assert!(parse_opencli_grok_status(
+        "{\"ok\":true,\"data\":{\"Status\":\"Connected\",\"Login\":\"Yes\"}}\nUpdate available\n"
+    ));
+    assert!(!parse_opencli_grok_status(r#"{"Status": "Disconnected", "Login": "Yes"}"#));
+    assert!(!parse_opencli_grok_status(r#"{"Status": "Connected", "Login": "No"}"#));
+
+    // 3. Markdown + reasoning_content + content link extraction & canonical dedup
+    let relay_body = json!({
+        "choices": [{
+            "message": {
+                "reasoning_content": "Searching sources:\n- [🔗 \"Tokio Runtime Docs\" docs.rs](https://docs.rs/tokio/latest/tokio/)\n- [🔗 \"Rust Async Release\" blog.rust-lang.org](https://blog.rust-lang.org/2026/async/)",
+                "content": "Tokio is the leading async runtime [[1]](https://docs.rs/tokio/latest/tokio/?utm_source=grok) and see also https://github.com/tokio-rs/tokio."
+            }
+        }]
+    });
+    let links = extract_markdown_and_bare_links(&format!(
+        "{}\n{}",
+        relay_body["choices"][0]["message"]["reasoning_content"].as_str().unwrap(),
+        relay_body["choices"][0]["message"]["content"].as_str().unwrap()
+    ));
+    assert_eq!(links.len(), 3);
+    assert_eq!(links[0].0.as_deref(), Some("Tokio Runtime Docs"));
+    assert_eq!(links[0].1, "https://docs.rs/tokio/latest/tokio/");
+    assert_eq!(links[1].0.as_deref(), Some("Rust Async Release"));
+    assert_eq!(links[2].1, "https://github.com/tokio-rs/tokio");
+
+    let mut parsed_items = GrokScout::parse_relay_response("tokio async", "grok-4.2", &relay_body, 5);
+    assert_eq!(parsed_items.len(), 3);
+    assert!(parsed_items.iter().all(|i| i.tier == EvidenceTier::ScoutLead));
+    assert!(parsed_items[0].title.contains("Tokio Runtime Docs"));
+    assert!(parsed_items[0].snippet.contains("leading async runtime"));
+    assert_eq!(corroborating_primary_families(&parsed_items), 0);
+    assert!(build_verified_citations(&mut parsed_items, 10).is_empty());
+
+    // 4. Relay failover HTTP mock: relay #1 returns 502, relay #2 returns 200 (and verifies no low max_tokens!)
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let relay1 = format!("http://{}/v1", addr1);
+    let srv1 = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener1.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":"upstream 502"}"#;
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let relay2 = format!("http://{}/v1", addr2);
+    let relay_body_clone = relay_body.clone();
+    let srv2 = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener2.accept().await else {
+                break;
+            };
+            let rb = relay_body_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let target = first.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if target == "/v1/models" {
+                    (
+                        "200 OK",
+                        json!({"data": [{"id": "grok-4.2"}, {"id": "grok-3"}]}).to_string(),
+                    )
+                } else if target == "/v1/chat/completions" {
+                    // Must NOT send a low max_tokens like 400
+                    assert!(!req.contains("\"max_tokens\":400"));
+                    ("200 OK", rb.to_string())
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut secret_map = std::collections::HashMap::new();
+    secret_map.insert("GROK_RELAY_API_KEY".to_string(), "mock-relay-key".to_string());
+    let secrets = SecretStore::from_in_memory(secret_map);
+    let scout = GrokScout::with_config(
+        secrets.clone(),
+        GrokConfig {
+            xai_responses_url: "http://127.0.0.1:1/unused".to_string(),
+            relay_urls: vec![relay1.clone(), relay2.clone()],
+            relay_model: "grok-4.2".to_string(),
+            prefer_opencli: false,
+            allow_opencli_fallback: false,
+            opencli_bin: None,
+        },
+    );
+    let res = scout.search("tokio async runtime", 5).await.unwrap();
+    assert_eq!(res.len(), 3);
+    assert!(res.iter().all(|i| i.tier == EvidenceTier::ScoutLead));
+
+    // doctor --live for Grok reports Ok when relay /models lists grok*
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let doc_ok = probe_grok_with_config(
+        true,
+        &secrets,
+        &client,
+        "http://127.0.0.1:1/models",
+        &[relay1, relay2],
+        "grok-4.2",
+        false,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(doc_ok.status, HealthStatus::Ok);
+    assert!(doc_ok.detail.contains("active_relays=1/2"));
+    assert!(doc_ok.models.contains(&"grok-4.2".to_string()));
+
+    // MissingConfig when none of the 3 tiers is configured/available
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let doc_missing = probe_grok_with_config(
+        true,
+        &empty_secrets,
+        &client,
+        "http://127.0.0.1:1/models",
+        &[],
+        "grok-4.2",
+        false,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(doc_missing.status, HealthStatus::MissingConfig);
+
+    srv1.abort();
+    srv2.abort();
+}
+
+#[tokio::test]
+async fn test_v022_agent_reach_flags_stdout_json_error_and_single_telemetry_write() {
+    // 1. Supported flags check: NEVER emits invalid `--backend public-web`
+    for q in ["rust async", "v2ex hot", "youtube rust", "bilibili rust"] {
+        let args = build_agent_reach_search_args(q, 3);
+        assert!(
+            !args.iter().any(|a| a == "--backend" || a == "public-web"),
+            "invalid --backend public-web found for query '{}': {:?}",
+            q,
+            args
+        );
+    }
+    assert_eq!(
+        build_agent_reach_search_args("rust async", 3),
+        vec!["web", "search", "rust async", "--limit", "3"]
+    );
+
+    // 2. Stdout JSON error.message parsed when stderr is empty
+    let json_err_stdout = r#"{"schema_version":1,"ok":false,"error":{"code":"BAD_INPUT","message":"the following arguments are required: query"}}"#;
+    let extracted = extract_cli_error_detail(json_err_stdout, "");
+    assert!(extracted.contains("BAD_INPUT"));
+    assert!(extracted.contains("the following arguments are required: query"));
+
+    // 3. Single telemetry record verification + real subprocess error extraction on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("fake-agent-reach");
+        std::fs::write(
+            &fake_bin,
+            "#!/bin/sh\necho '{\"ok\":false,\"error\":{\"code\":\"EXA_DOWN\",\"message\":\"synthetic stdout json failure\"}}'\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let adapter = AgentReachAdapter::with_bin(fake_bin.to_string_lossy().to_string());
+        let err = adapter.search("rust", 2).await.unwrap_err();
+        let err_s = err.to_string();
+        assert!(
+            err_s.contains("synthetic stdout json failure"),
+            "expected stdout JSON error.message, got: {}",
+            err_s
+        );
+        // AgentReachAdapter itself must NOT write operations.jsonl directly (verify.rs writes once!)
+        assert!(!tmp.path().join("operations.jsonl").exists());
+    }
+
+    // 4. Verify ResearchEngine records EXACTLY 1 operations.jsonl row for an explicit source invocation
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let sources = SourceRegistry::new_local_only(empty_secrets.clone(), std::collections::HashMap::new());
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, empty_secrets, sources)
+        .with_cache_dir(tmp.path());
+    let _ = engine
+        .run_query(QueryOptions {
+            question: "single telemetry check".into(),
+            context: None,
+            session_id: Some("single_telemetry_1".into()),
+            steering: None,
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["tavily".into()]),
+            max_hops: 1,
+        })
+        .await
+        .unwrap();
+    let ops = read_operations_from(&tmp.path().join("operations.jsonl"));
+    assert_eq!(
+        ops.iter().filter(|e| e.channel == "tavily").count(),
+        1,
+        "expected exactly 1 operations.jsonl event per source invocation"
+    );
+}
+
+#[tokio::test]
+async fn test_v022_verify_premise_guard_sufficiency_fidelity_outbound_leads_noise_filter_and_isolation() {
+    // 1. Comparative / multi-entity PremiseContradicted protection
+    assert!(is_comparative_or_open_query("Rust vs Go concurrency"));
+    assert!(is_comparative_or_open_query("Tokio versus async-std"));
+    assert!(is_comparative_or_open_query("Redis 对比 Dragonfly 性能"));
+    assert!(is_comparative_or_open_query("PostgreSQL or MySQL trade-off"));
+    assert!(is_comparative_or_open_query("Qdrant、Milvus、Weaviate 区别"));
+    assert!(!is_comparative_or_open_query("Why did feature X get removed?"));
+
+    let judge_pc = Some(HostCheckpoint::PremiseContradicted {
+        premise: "Rust vs Go".into(),
+        counter_evidence_ids: vec!["ev_1".into()],
+        explanation: "partial hop-1 counter".into(),
+    });
+    // Hop 1 on comparative prompt MUST NOT stop on PremiseContradicted
+    assert!(evaluate_checkpoints_for_hop(
+        "Rust vs Go performance",
+        None,
+        1,
+        3,
+        4,
+        &["ev_1".into(), "ev_2".into()],
+        2,
+        judge_pc.clone(),
+    )
+    .is_none());
+    // Hop 2 on comparative prompt with only 1 corroborating family MUST NOT stop
+    assert!(evaluate_checkpoints_for_hop(
+        "Rust vs Go performance",
+        None,
+        2,
+        3,
+        4,
+        &["ev_1".into()],
+        1,
+        judge_pc.clone(),
+    )
+    .is_none());
+    // Hop 2 on comparative prompt with >= 2 corroborating families IS allowed
+    assert!(matches!(
+        evaluate_checkpoints_for_hop(
+            "Rust vs Go performance",
+            None,
+            2,
+            3,
+            4,
+            &["ev_1".into(), "ev_2".into()],
+            2,
+            None,
+        ),
+        Some(HostCheckpoint::PremiseContradicted { .. })
+    ));
+
+    // 2. Judge sufficiency fidelity (outer override removed for active non-heuristic judges)
+    assert!(!resolve_final_sufficiency("local:Qwen3.5-27B", false, 3, 0.95));
+    assert!(!resolve_final_sufficiency("jev", false, 2, 0.90));
+    assert!(!resolve_final_sufficiency("google-decision-1", false, 2, 0.90));
+    assert!(resolve_final_sufficiency("local:Qwen3.5-27B", true, 1, 0.80));
+    assert!(resolve_final_sufficiency("heuristic", false, 1, 0.80));
+    assert!(!resolve_final_sufficiency("heuristic", false, 1, 0.30));
+
+    // End-to-end ResearchEngine check: mock LocalOpenAiJudge says sufficient=false with 1 primary family
+    let judge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let judge_addr = judge_listener.local_addr().unwrap();
+    let judge_base = format!("http://{}", judge_addr);
+    let judge_srv = tokio::spawn(async move {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = judge_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let content = if req.contains("research depth controller") {
+                    r#"{"should_continue":false,"sufficient":false,"sufficiency":0.32,"answerable":0.4,"next_queries":[],"next_sources":[],"open_gaps":[],"checkpoint":null,"rationale":"mock judge says insufficient"}"#
+                } else if req.contains("evidence reranker") {
+                    r#"{"scores":{},"dropped_injection_ids":[],"answerable":0.7}"#
+                } else if req.contains("fact-verification judge") {
+                    r#"{"supported":true,"contradicted":false,"confidence":0.8,"rationale":"ok"}"#
+                } else if req.contains("multi-source QueryPlanner") {
+                    r#"{"queries":{"obsidian_qmd":["WRR fidelity"]}}"#
+                } else if req.contains("Extract up to 3 core factual claims") {
+                    r#"{"claims":["WRR fidelity check"],"leads":[],"gaps":[]}"#
+                } else {
+                    r#"{"selected_sources":["obsidian_qmd"],"rationale":"local mock"}"#
+                };
+                let body = json!({"choices": [{"message": {"content": content}}]}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let vault_tmp = tempfile::tempdir().unwrap();
+    let cache_tmp = tempfile::tempdir().unwrap();
+    let mut long_note = String::from("---\ntitle: WRR Fidelity Long Note\nstatus: active\n---\n# WRR Fidelity\n");
+    for i in 1..=95 {
+        long_note.push_str(&format!("Line {} WRR fidelity content padding.\n", i));
+    }
+    long_note.push_str("Linked repo past line 80: https://github.com/tokio-rs/tokio\n");
+    long_note.push_str("External spec past line 80: https://docs.rs/tokio/latest/tokio/\n");
+    let note_path = vault_tmp.path().join("20-Areas/WRR_Fidelity.md");
+    std::fs::create_dir_all(note_path.parent().unwrap()).unwrap();
+    std::fs::write(&note_path, &long_note).unwrap();
+
+    // 3. Pre-truncation outbound URL/repo extraction past line 80 (Obsidian + Linear)
+    let obs_adapter = ObsidianQmdAdapter::with_vault_root_and_remote(
+        Some(vault_tmp.path().to_path_buf()),
+        RemoteHubClient::disabled(SecretStore::from_in_memory(std::collections::HashMap::new())),
+    );
+    let opened_note = obs_adapter.read_note_window(&note_path, Some((1, 40)), false).unwrap();
+    assert_eq!(opened_note.read_depth, ReadDepth::PartialWindow);
+    assert!(!opened_note.content.contains("github.com/tokio-rs/tokio"));
+    assert_eq!(
+        opened_note.extracted_leads.first().map(String::as_str),
+        Some("https://github.com/tokio-rs/tokio")
+    );
+    assert!(opened_note
+        .extracted_leads
+        .contains(&"https://docs.rs/tokio/latest/tokio".to_string())
+        || opened_note
+            .extracted_leads
+            .contains(&"https://docs.rs/tokio/latest/tokio/".to_string()));
+
+    let mut long_linear_desc = String::new();
+    for i in 1..=95 {
+        long_linear_desc.push_str(&format!("Issue line {} details.\n", i));
+    }
+    long_linear_desc.push_str("See implementation at https://github.com/rust-lang/cargo and https://doc.rust-lang.org/cargo/.\n");
+    let linear_issue = json!({
+        "identifier": "ENG-900",
+        "title": "Long Linear Issue",
+        "url": "https://linear.app/example-org/issue/ENG-900/long-issue",
+        "state": {"name": "In Progress", "type": "started"},
+        "description": long_linear_desc
+    });
+    let lin_item = LinearAdapter::format_issue_evidence(&linear_issue, "linear_graphql").unwrap();
+    assert!(lin_item
+        .extracted_leads
+        .contains(&"https://github.com/rust-lang/cargo".to_string()));
+    assert!(lin_item
+        .extracted_leads
+        .contains(&"https://doc.rust-lang.org/cargo/".to_string()));
+    assert!(
+        !lin_item
+            .extracted_leads
+            .iter()
+            .any(|u| u.contains("linear.app/example-org/issue/ENG-900")),
+        "self linear URL must not be emitted as outbound lead"
+    );
+
+    // Use a dedicated offline vault note without external links for the deterministic mock-judge query
+    let offline_vault_tmp = tempfile::tempdir().unwrap();
+    let offline_note_path = offline_vault_tmp.path().join("20-Areas/WRR_Offline_Fidelity.md");
+    std::fs::create_dir_all(offline_note_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &offline_note_path,
+        "---\ntitle: WRR Fidelity Check\nstatus: active\n---\n# WRR Fidelity\nOffline local note for verifying judge sufficiency fidelity.\n",
+    )
+    .unwrap();
+    let offline_obs = ObsidianQmdAdapter::with_vault_root_and_remote(
+        Some(offline_vault_tmp.path().to_path_buf()),
+        RemoteHubClient::disabled(SecretStore::from_in_memory(std::collections::HashMap::new())),
+    );
+
+    // Run end-to-end query with mock local judge returning sufficient=false despite 1 primary family
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let sources = SourceRegistry::with_custom_obsidian(
+        empty_secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(empty_secrets.clone()),
+        offline_obs,
+    );
+    let mut router = DecisionRouter::new(JudgeMode::Local, empty_secrets.clone());
+    let mock_local = Arc::new(LocalOpenAiJudge::with_endpoint(
+        &judge_base,
+        "MockJudge-27B",
+        Some("mock-key".into()),
+        empty_secrets.clone(),
+    ));
+    router.local = mock_local.clone();
+    router.planner = mock_local;
+    let engine = ResearchEngine::with_components(JudgeMode::Local, empty_secrets, sources)
+        .with_router(router)
+        .with_cache_dir(cache_tmp.path());
+
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "WRR fidelity".into(),
+            context: None,
+            session_id: Some("fidelity_check_1".into()),
+            steering: None,
+            judge_mode: JudgeMode::Local,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["obsidian_qmd".into()]),
+            max_hops: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.judgment.independent_primary_families, 1);
+    assert!(
+        !resp.judgment.sufficient,
+        "local judge sufficient=false MUST NOT be overridden to true by primary_families >= 1"
+    );
+    // Telemetry stayed strictly inside isolated cache_tmp
+    assert!(cache_tmp.path().join("operations.jsonl").is_file());
+    assert!(resp.ledger_path.starts_with(&cache_tmp.path().to_string_lossy().to_string()));
+
+    // 4. Low-score (< 0.25) noise exclusion in corroborating_primary_families
+    let mut good = EvidenceItem::new(
+        "tavily",
+        "https://docs.rs/tokio",
+        "Tokio Docs",
+        "Authoritative docs",
+        EvidenceTier::Primary,
+        ReadDepth::PartialWindow,
+    );
+    good.relevance_score = 0.82;
+    let mut noise1 = EvidenceItem::new(
+        "brave",
+        "https://noise-site-one.example/page",
+        "Noise 1",
+        "Irrelevant hit",
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    );
+    noise1.relevance_score = 0.24;
+    let mut noise2 = EvidenceItem::new(
+        "exa",
+        "https://noise-site-two.example/page",
+        "Noise 2",
+        "Off-topic hit",
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    );
+    noise2.relevance_score = 0.10;
+    assert_eq!(corroborating_primary_families(&[good, noise1, noise2]), 1);
+
+    judge_srv.abort();
 }

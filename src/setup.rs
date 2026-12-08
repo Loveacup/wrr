@@ -118,19 +118,39 @@ pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
 
 fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
     match id {
-        "model_search:grok" => (
+        "tavily" => (
             vec![
-                "Add XAI_API_KEY to your configured SOPS+age bundle (`sops_bundle_path` in `~/.config/wrr/profile.json`) or export `XAI_API_KEY`.".into(),
+                "Add `TAVILY_API_KEY` to your environment, `.env`, or configured SOPS+age bundle.".into(),
                 "Verify with `wrr doctor --live --json`.".into(),
             ],
-            vec!["XAI_API_KEY".into()],
+            vec!["TAVILY_API_KEY".into()],
+        ),
+        "brave" => (
+            vec![
+                "Add `BRAVE_API_KEY` (or `BRAVE_SEARCH_API_KEY`) to your environment, `.env`, or configured SOPS+age bundle.".into(),
+                "Verify with `wrr doctor --live --json`.".into(),
+            ],
+            vec!["BRAVE_API_KEY".into(), "BRAVE_SEARCH_API_KEY".into()],
+        ),
+        "bocha" => (
+            vec![
+                "Optional slot (non-blocking): add `BOCHA_API_KEY` to your environment, `.env`, or SOPS+age bundle to enable Bocha web search.".into(),
+            ],
+            vec!["BOCHA_API_KEY".into()],
+        ),
+        "model_search:grok" => (
+            vec![
+                "Configure any of 3 adaptive Grok tiers: (1) `XAI_API_KEY` for official xAI Responses (`web_search` + `x_search`), (2) `GROK_RELAY_API_KEY` + `grok_relay_urls` in `~/.config/wrr/profile.json` (or `GROK_RELAY_BASE_URL`), or (3) authenticated local `opencli grok`.".into(),
+                "Verify with `wrr doctor --live --json`.".into(),
+            ],
+            vec!["XAI_API_KEY".into(), "GROK_RELAY_API_KEY".into(), "GROK_RELAY_BASE_URL".into()],
         ),
         "model_search:deepseek" => (
             vec![
-                "DeepSeek official API lacks native live web_search citation chunks; WRR keeps it as a degraded non-citation ScoutLead (0 votes).".into(),
-                "Ensure DEEPSEEK_API_KEY (env, SOPS bundle, or `op_secret_refs` in `~/.config/wrr/profile.json`) is valid for terminology expansion.".into(),
+                "Add `DEEPSEEK_API_KEY` via env, SOPS+age bundle, or `op_secret_refs` in `~/.config/wrr/profile.json` to enable official `deepseek_web_search` native server tool (`ScoutLead`, 0 votes).".into(),
+                "Verify with `wrr doctor --live --json`.".into(),
             ],
-            vec!["DEEPSEEK_API_KEY".into()],
+            vec!["DEEPSEEK_API_KEY".into(), "DEEPSEEK_ANTHROPIC_URL".into()],
         ),
         "model_search:gemini" | "judge:google-decision-1" => (
             vec![
@@ -168,7 +188,7 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         ),
         "agent_reach" => (
             vec![
-                "Run `agent-reach doctor` to verify public-web channels; WRR always passes `--backend public-web`.".into(),
+                "Run `agent-reach doctor` or `agent-reach channels` to verify available CLI search/read channels.".into(),
             ],
             vec![],
         ),

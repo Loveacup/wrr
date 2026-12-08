@@ -336,6 +336,23 @@ impl LinearAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
+        // Scan FULL raw description + full comments BEFORE snippet/line-window truncation
+        // so outbound GitHub repos and external HTTPS URLs past line 80 are discovered!
+        let mut lead_scan_buf = String::from(desc);
+        if let Some(arr) = issue
+            .pointer("/comments/nodes")
+            .or_else(|| issue.get("comments"))
+            .and_then(|v| v.as_array())
+        {
+            for c in arr {
+                if let Some(cb) = c.get("body").and_then(|v| v.as_str()) {
+                    lead_scan_buf.push('\n');
+                    lead_scan_buf.push_str(cb);
+                }
+            }
+        }
+        let extracted_leads = super::extract_outbound_leads(&lead_scan_buf, Some(&url));
+
         let comments_summary = extract_comments_excerpt(issue, 3);
         let mut full_body = format!(
             "[{}] {} | State: {} ({}) | Priority: {} | Project: {} | Assignee: {}\nURL: {}\n\n{}",
@@ -364,6 +381,7 @@ impl LinearAdapter {
         // Guarantee canonical source_family = "linear:<issue_key>"
         item.source_family = format!("linear:{}", identifier);
         item.excerpt = Some(full_body);
+        item.extracted_leads = extracted_leads;
         item.published_at =
             normalize_partial_timestamp(issue.get("createdAt").and_then(|v| v.as_str()));
         item.updated_at =

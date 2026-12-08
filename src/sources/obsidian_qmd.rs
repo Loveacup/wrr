@@ -202,6 +202,7 @@ impl ObsidianQmdAdapter {
                 item.vault_status = opened.vault_status;
                 item.wikilinks = opened.wikilinks;
                 item.backlinks = opened.backlinks;
+                item.extracted_leads = opened.extracted_leads;
                 item.published_at = opened.published_at;
                 item.updated_at = opened.updated_at;
                 item.metadata = serde_json::json!({
@@ -277,6 +278,9 @@ impl ObsidianQmdAdapter {
         let zone = VaultZone::from_vault_rel_path(&rel);
         let fm = parse_yaml_frontmatter(&raw);
         let wikilinks = extract_wikilinks(&raw);
+        // Scan FULL raw note BEFORE line-window truncation so outbound GitHub repos & HTTPS URLs
+        // past line 80 are always preserved for follow-up hops!
+        let extracted_leads = super::extract_outbound_leads(&raw, None);
 
         let title = fm
             .title
@@ -312,7 +316,7 @@ impl ObsidianQmdAdapter {
             vault_status: Some(fm.status),
             wikilinks,
             backlinks,
-            extracted_leads: Vec::new(),
+            extracted_leads,
             metadata: serde_json::json!({ "vault_rel_path": rel }),
             published_at: fm.published_at,
             updated_at: fm.updated_at,
@@ -558,6 +562,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
                     item.vault_status = opened.vault_status;
                     item.wikilinks = opened.wikilinks;
                     item.backlinks = opened.backlinks;
+                    item.extracted_leads = opened.extracted_leads;
                     item.published_at = opened.published_at;
                     item.updated_at = opened.updated_at;
                     item.metadata = serde_json::json!({
