@@ -1,4 +1,4 @@
-# WRR Next (`wrr` v0.2.2)
+# WRR Next (`wrr` v0.2.4)
 
 **Multi-backend, decision-driven web & local research router microkernel** written in Rust.
 
@@ -20,6 +20,12 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
   - Model-search channels (`model_search:gemini`, `model_search:gpt`, `model_search:deepseek`, `model_search:grok`) are unconditionally pinned to `tier = "scout_lead"` (`0` independent evidence votes) and never receive `[1..N]` primary citations. Their extracted URLs are fetched as primary originals before counting as evidence.
   - `model_search:deepseek` uses DeepSeek's official Anthropic-compatible Messages endpoint (`POST https://api.deepseek.com/anthropic/v1/messages`) with the native `deepseek_web_search` server tool (`web_search_tool_result` -> `web_search_result` URL/title extraction + inline URL dedup).
   - `model_search:grok` supports 3-tier adaptive routing: (1) official xAI Responses API (`XAI_API_KEY`, `web_search` + `x_search`), (2) OpenAI-compatible relay failover (`GROK_RELAY_API_KEY` + `grok_relay_urls` in `profile.json` or `GROK_RELAY_BASE_URL`, extracting links from both `reasoning_content` and `content`), and (3) local `opencli grok` (configurable via `grok_prefer_opencli` / `grok_allow_opencli_fallback`).
+- **Primary Locator & Social Reliability Upgrades (v0.2.4)**:
+  - **Remote `.md` Guard & `raw.githubusercontent.com` Support**: `wrr open` never hijacks `http(s)://.../*.md` URLs into Obsidian vault lookup; `github` directly parses `raw.githubusercontent.com/<owner>/<repo>/(refs/(heads|tags)/)?<ref>/<path>` (returning `metadata.kind = "raw_file"`).
+  - **Plain-Text / Markdown Preservation**: Direct HTTP Stage 1 preserves plain-text and Markdown responses untouched (`<tag>` placeholders, indentation, blank lines, `# ` title extraction) and returns immediately whenever non-empty (even under 180 chars).
+  - **Reddit Thread Open & Search Resilience**: `open_locator` cascades `composio:reddit` -> `tikhub-reddit` -> HTTP/Exa/Firecrawl while surfacing upstream errors; Composio Reddit parses `post_listing` (`t3` + `created_utc` -> `published_at`) and `comments_listing` (`t1`, skipping `more`), passes `restrict_sr: false`, and applies a `900ms` HTTP `429` retry without invalidating discovery cache.
+  - **TikHub Schema & Strict MCP Error Interception**: `tikhub-reddit` uses uppercase `"RELEVANCE"` and adds `open()` (`t3_<id>` details + comments), `tikhub-youtube` switches to non-time-locked `youtube_web_v2_get_general_search_v2`, MCP validation rejects `isError`, `"error"`, Pydantic `"detail"`, and `"code" >= 400`, and empty searches never fabricate `?q=` primary items.
+  - **Backward-Compatible JSON Ergonomics**: `EvidenceItem.url` mirrors `http(s)://` locators (`None` otherwise), and `QueryResponse` exposes `status` (`"ok"` | `"checkpoint"`) and ordered deduplicated `sources_used`.
 - **Verification Precision & Anti-Noise Guarantees (v0.2.2)**:
   - **Corroboration Noise Filter**: Primary items with `relevance_score < 0.25` are excluded from `corroborating_primary_families` counts.
   - **Judge Sufficiency Fidelity**: `judgment.sufficient` faithfully reflects the active judge (`local`, `jev`, `google-decision-1`) without outer `|| primary_families >= 1` overrides; heuristic sufficiency fallback applies only when `heuristic` is active.

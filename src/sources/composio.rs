@@ -670,8 +670,9 @@ impl ComposioClient {
     }
 
     /// Executes a Composio v3 tool with dynamic `user_id`, `connected_account_id`, and `version`,
-    /// browser-like `User-Agent: Mozilla/5.0`, outer+inner error inspection, and 1x self-healing
-    /// cache-invalidation retry on version drift / auth / missing-account errors.
+    /// browser-like `User-Agent: Mozilla/5.0`, outer+inner error inspection, 1x 429 rate-limit
+    /// backoff retry (without invalidating discovery cache), and 1x self-healing cache-invalidation
+    /// retry on version drift / auth / missing-account errors.
     pub async fn execute_tool(
         &self,
         toolkit: &str,
@@ -685,8 +686,13 @@ impl ComposioClient {
             .ok_or_else(|| anyhow!("optional_unconfigured: COMPOSIO_API_KEY not configured"))?;
         let tk = toolkit.to_ascii_lowercase();
 
+        let mut cached_snap: Option<ComposioDiscoverySnapshot> = None;
+        let mut force_refresh = false;
         for attempt in 0..2 {
-            let snap = self.discover(attempt > 0).await?;
+            let snap = match cached_snap.take() {
+                Some(s) if !force_refresh => s,
+                _ => self.discover(force_refresh).await?,
+            };
             let profile = self.effective_profile();
             if profile
                 .composio_disabled_toolkits
@@ -718,6 +724,7 @@ impl ComposioClient {
                     None => {
                         if attempt == 0 {
                             self.invalidate_cache();
+                            force_refresh = true;
                             continue;
                         }
                         return Err(anyhow!(
@@ -753,10 +760,23 @@ impl ComposioClient {
 
             match inspect_composio_execute_response(status, &body) {
                 Ok(()) => return Ok(body),
-                Err((retryable, msg)) => {
-                    if attempt == 0 && retryable {
-                        self.invalidate_cache();
-                        continue;
+                Err((retry_kind, msg)) => {
+                    if attempt == 0 {
+                        match retry_kind {
+                            ComposioRetryKind::RateLimitBackoff => {
+                                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                                cached_snap = Some(snap);
+                                force_refresh = false;
+                                continue;
+                            }
+                            ComposioRetryKind::RefreshDiscovery => {
+                                self.invalidate_cache();
+                                cached_snap = None;
+                                force_refresh = true;
+                                continue;
+                            }
+                            ComposioRetryKind::None => {}
+                        }
                     }
                     let safe = self.secrets.redact(&msg).await;
                     return Err(anyhow!("Composio {} failed: {}", tool_slug, safe));
@@ -1215,33 +1235,56 @@ fn build_custom_dynamic_tool(
     }
 }
 
-/// Inspects BOTH HTTP status AND Composio's outer/inner JSON payload for silent auth/tool/quota errors.
-/// Returns `Ok(())` when execution truly succeeded, or `Err((retryable_via_discovery_refresh, message))`.
-pub fn inspect_composio_execute_response(status: u16, body: &Value) -> std::result::Result<(), (bool, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposioRetryKind {
+    None,
+    RefreshDiscovery,
+    RateLimitBackoff,
+}
+
+/// Inspects BOTH HTTP status AND Composio's outer/inner JSON payload for silent auth/tool/quota/rate-limit errors.
+/// Returns `Ok(())` when execution truly succeeded, or `Err((retry_kind, message))`.
+pub fn inspect_composio_execute_response(
+    status: u16,
+    body: &Value,
+) -> std::result::Result<(), (ComposioRetryKind, String)> {
+    fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    let inner_status = body
+        .pointer("/data/status_code")
+        .or_else(|| body.get("status_code"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok());
+
     if !(200..300).contains(&status) {
-        let body_msg = body
-            .get("message")
-            .or_else(|| body.get("error"))
-            .or_else(|| body.pointer("/error/message"))
-            .and_then(|v| v.as_str())
+        let body_msg = non_empty_str(body.get("message"))
+            .or_else(|| non_empty_str(body.get("error")))
+            .or_else(|| non_empty_str(body.pointer("/error/message")))
+            .or_else(|| non_empty_str(body.pointer("/data/error")))
+            .or_else(|| non_empty_str(body.pointer("/data/http_error")))
+            .or_else(|| non_empty_str(body.pointer("/data/message")))
             .unwrap_or("");
         let msg = if body_msg.is_empty() {
             format!("HTTP {}", status)
         } else {
             format!("HTTP {}: {}", status, body_msg)
         };
-        let retryable = matches!(status, 401 | 403 | 404)
-            || is_retryable_composio_error_text(&msg);
-        return Err((retryable, msg));
+        let retry_kind = if status == 429 || is_rate_limit_composio_error_text(&msg) {
+            ComposioRetryKind::RateLimitBackoff
+        } else if matches!(status, 401 | 403 | 404) || is_retryable_composio_error_text(&msg) {
+            ComposioRetryKind::RefreshDiscovery
+        } else {
+            ComposioRetryKind::None
+        };
+        return Err((retry_kind, msg));
     }
 
     if let Some(succ) = body.get("successful") {
         if succ == &Value::Bool(false) || succ.is_null() {
-            fn non_empty_str<'a>(v: Option<&'a Value>) -> Option<&'a str> {
-                v.and_then(|x| x.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            }
             let err_detail = non_empty_str(body.get("error"))
                 .or_else(|| non_empty_str(body.pointer("/error/message")))
                 .or_else(|| non_empty_str(body.pointer("/data/error")))
@@ -1250,8 +1293,8 @@ pub fn inspect_composio_execute_response(status: u16, body: &Value) -> std::resu
                 .or_else(|| non_empty_str(body.pointer("/data/message")))
                 .or_else(|| non_empty_str(body.get("message")))
                 .unwrap_or("successful=false/null");
-            let retryable = is_retryable_composio_error_text(err_detail);
-            return Err((retryable, format!("Composio unsuccessful: {}", err_detail)));
+            let retry_kind = classify_composio_error_text(err_detail, inner_status);
+            return Err((retry_kind, format!("Composio unsuccessful: {}", err_detail)));
         }
     }
 
@@ -1261,7 +1304,7 @@ pub fn inspect_composio_execute_response(status: u16, body: &Value) -> std::resu
                 .as_str()
                 .map(String::from)
                 .unwrap_or_else(|| err_val.to_string());
-            return Err((is_retryable_composio_error_text(&msg), msg));
+            return Err((classify_composio_error_text(&msg, inner_status), msg));
         }
     }
 
@@ -1271,8 +1314,15 @@ pub fn inspect_composio_execute_response(status: u16, body: &Value) -> std::resu
                 .as_str()
                 .map(String::from)
                 .unwrap_or_else(|| inner_err.to_string());
-            return Err((is_retryable_composio_error_text(&msg), msg));
+            return Err((classify_composio_error_text(&msg, inner_status), msg));
         }
+    }
+
+    if let Some(http_err) = non_empty_str(body.pointer("/data/http_error")) {
+        return Err((
+            classify_composio_error_text(http_err, inner_status),
+            http_err.to_string(),
+        ));
     }
 
     for ptr in ["/data/results/message", "/data/message", "/results/message"] {
@@ -1283,15 +1333,39 @@ pub fn inspect_composio_execute_response(status: u16, body: &Value) -> std::resu
                 || low.contains("toolnotfound")
                 || low.contains("connectedaccountnotfound")
                 || low.contains("quota")
-                || low.contains("rate limit")
                 || low.contains("invalid api key")
+                || is_rate_limit_composio_error_text(msg)
             {
-                return Err((is_retryable_composio_error_text(msg), msg.to_string()));
+                return Err((
+                    classify_composio_error_text(msg, inner_status),
+                    msg.to_string(),
+                ));
             }
         }
     }
 
     Ok(())
+}
+
+fn is_rate_limit_composio_error_text(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("too many requests")
+        || low.contains("rate limit")
+        || low.contains("ratelimit")
+        || low.contains("rate_limit")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "429")
+}
+
+fn classify_composio_error_text(msg: &str, inner_status: Option<u16>) -> ComposioRetryKind {
+    if inner_status == Some(429) || is_rate_limit_composio_error_text(msg) {
+        return ComposioRetryKind::RateLimitBackoff;
+    }
+    if matches!(inner_status, Some(401 | 403 | 404)) || is_retryable_composio_error_text(msg) {
+        return ComposioRetryKind::RefreshDiscovery;
+    }
+    ComposioRetryKind::None
 }
 
 fn is_retryable_composio_error_text(msg: &str) -> bool {
@@ -1588,11 +1662,9 @@ impl ComposioRedditAdapter {
                 depth,
             );
             item.excerpt = Some(full_text.chars().take(2400).collect());
-            if let Some(ts) = p.get("created_utc").and_then(|v| v.as_f64()) {
-                if let Some(dt) = DateTime::<Utc>::from_timestamp(ts as i64, 0) {
-                    item.published_at = Some(dt.to_rfc3339());
-                }
-            }
+            item.published_at = p
+                .get("created_utc")
+                .and_then(reddit_unix_timestamp_to_rfc3339);
             item.metadata = json!({
                 "provider": "composio:reddit",
                 "subreddit": subreddit,
@@ -1609,48 +1681,214 @@ impl ComposioRedditAdapter {
         body: &Value,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
-        let mut lines_buf: Vec<String> = Vec::new();
-        let mut title = locator.to_string();
+        struct RedditThreadCollector {
+            lines: Vec<String>,
+            title: String,
+            post_emitted: bool,
+            published_at: Option<String>,
+            post_subreddit: Option<String>,
+            post_author: Option<String>,
+            post_score: Option<i64>,
+            post_num_comments: Option<u64>,
+        }
 
-        fn collect_reddit_comments(val: &Value, out: &mut Vec<String>, title_out: &mut String, depth: usize) {
-            if out.len() >= 120 || depth > 8 {
+        fn emit_reddit_post(
+            map: &serde_json::Map<String, Value>,
+            state: &mut RedditThreadCollector,
+        ) {
+            if state.post_emitted {
+                return;
+            }
+            let title = map
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selftext = map
+                .get("selftext")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let subreddit_display = map
+                .get("subreddit_name_prefixed")
+                .or_else(|| map.get("subreddit"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.starts_with("r/") {
+                        s.to_string()
+                    } else {
+                        format!("r/{}", s)
+                    }
+                });
+            let author_raw = map
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let author_display = author_raw.map(|s| {
+                if s.starts_with("u/") {
+                    s.to_string()
+                } else {
+                    format!("u/{}", s)
+                }
+            });
+            let score = map
+                .get("score")
+                .or_else(|| map.get("ups"))
+                .and_then(|v| v.as_i64());
+            let num_comments = map.get("num_comments").and_then(|v| v.as_u64());
+
+            if title.is_none()
+                && selftext.is_none()
+                && subreddit_display.is_none()
+                && author_display.is_none()
+                && score.is_none()
+                && num_comments.is_none()
+            {
+                return;
+            }
+
+            if let Some(t) = title {
+                state.title = t.to_string();
+                state.lines.push(format!("# {}", t));
+            }
+            let mut meta_parts = Vec::new();
+            if let Some(ref sub) = subreddit_display {
+                meta_parts.push(sub.clone());
+            }
+            if let Some(ref author) = author_display {
+                meta_parts.push(author.clone());
+            }
+            if let Some(s) = score {
+                meta_parts.push(format!("score={}", s));
+            }
+            if let Some(c) = num_comments {
+                meta_parts.push(format!("comments={}", c));
+            }
+            if !meta_parts.is_empty() {
+                state.lines.push(meta_parts.join(" | "));
+            }
+            if let Some(st) = selftext {
+                state.lines.push(st.to_string());
+            }
+            if state.published_at.is_none() {
+                state.published_at = map
+                    .get("created_utc")
+                    .and_then(reddit_unix_timestamp_to_rfc3339);
+            }
+            state.post_subreddit = subreddit_display;
+            state.post_author = author_raw.map(String::from);
+            state.post_score = score;
+            state.post_num_comments = num_comments;
+            state.post_emitted = true;
+        }
+
+        fn collect_reddit_comments(
+            val: &Value,
+            state: &mut RedditThreadCollector,
+            depth: usize,
+            comment_depth: usize,
+            kind_hint: Option<&str>,
+        ) {
+            if state.lines.len() >= 120 || depth > 32 {
                 return;
             }
             match val {
                 Value::Array(arr) => {
                     for el in arr {
-                        collect_reddit_comments(el, out, title_out, depth + 1);
+                        collect_reddit_comments(el, state, depth + 1, comment_depth, None);
                     }
                 }
                 Value::Object(map) => {
-                    if let Some(t) = map.get("title").and_then(|v| v.as_str()).map(str::trim) {
-                        if !t.is_empty() && title_out.starts_with("http") {
-                            *title_out = t.to_string();
-                            out.push(format!("# {}", t));
+                    let kind = map.get("kind").and_then(|v| v.as_str()).map(str::trim);
+                    if kind == Some("more") {
+                        return;
+                    }
+
+                    // Unwrap Reddit Thing envelopes (`t3` posts and `t1` comments) cleanly
+                    if let Some(k @ ("t3" | "t1")) = kind {
+                        if let Some(inner) = map.get("data") {
+                            collect_reddit_comments(inner, state, depth + 1, comment_depth, Some(k));
+                            return;
                         }
                     }
-                    if let Some(st) = map.get("selftext").and_then(|v| v.as_str()).map(str::trim) {
-                        if !st.is_empty() {
-                            out.push(st.to_string());
+
+                    let is_post = kind_hint == Some("t3")
+                        || (kind_hint.is_none()
+                            && map
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty())
+                            && !map.contains_key("body"));
+
+                    if is_post {
+                        emit_reddit_post(map, state);
+                    } else if kind_hint != Some("t1") {
+                        if let Some(st) = map
+                            .get("selftext")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            state.lines.push(st.to_string());
+                            if state.published_at.is_none() {
+                                state.published_at = map
+                                    .get("created_utc")
+                                    .and_then(reddit_unix_timestamp_to_rfc3339);
+                            }
                         }
                     }
-                    if let Some(b) = map.get("body").and_then(|v| v.as_str()).map(str::trim) {
-                        if !b.is_empty() {
+
+                    let mut emitted_comment = false;
+                    if !is_post {
+                        if let Some(b) = map
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             let author = map
                                 .get("author")
                                 .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .unwrap_or("redditor");
-                            let score = map.get("score").and_then(|v| v.as_i64());
-                            let prefix = match score {
-                                Some(s) => format!("- u/{} (score={}): {}", author, s, b),
-                                None => format!("- u/{}: {}", author, b),
+                            let score = map
+                                .get("score")
+                                .or_else(|| map.get("ups"))
+                                .and_then(|v| v.as_i64());
+                            let indent = "  ".repeat(comment_depth.min(4));
+                            let line = match score {
+                                Some(s) => format!("{}- u/{} (score={}): {}", indent, author, s, b),
+                                None => format!("{}- u/{}: {}", indent, author, b),
                             };
-                            out.push(prefix);
+                            state.lines.push(line);
+                            emitted_comment = true;
                         }
                     }
-                    for key in ["data", "children", "comments", "replies", "post", "listing"] {
+
+                    for key in [
+                        "data",
+                        "post_listing",
+                        "post",
+                        "comments_listing",
+                        "listing",
+                        "children",
+                        "comments",
+                        "replies",
+                    ] {
                         if let Some(sub) = map.get(key) {
-                            collect_reddit_comments(sub, out, title_out, depth + 1);
+                            let next_comment_depth = if key == "replies"
+                                || (emitted_comment && key == "comments")
+                            {
+                                comment_depth + 1
+                            } else {
+                                comment_depth
+                            };
+                            collect_reddit_comments(sub, state, depth + 1, next_comment_depth, None);
                         }
                     }
                 }
@@ -1658,8 +1896,19 @@ impl ComposioRedditAdapter {
             }
         }
 
-        collect_reddit_comments(body, &mut lines_buf, &mut title, 0);
-        let full = lines_buf.join("\n\n");
+        let mut state = RedditThreadCollector {
+            lines: Vec::new(),
+            title: locator.to_string(),
+            post_emitted: false,
+            published_at: None,
+            post_subreddit: None,
+            post_author: None,
+            post_score: None,
+            post_num_comments: None,
+        };
+
+        collect_reddit_comments(body, &mut state, 0, 0, None);
+        let full = state.lines.join("\n\n");
         if full.trim().is_empty() {
             return Err(anyhow!(
                 "composio:reddit returned empty comments for {}",
@@ -1667,11 +1916,26 @@ impl ComposioRedditAdapter {
             ));
         }
         let (sliced, range, total, read_depth) = slice_lines(&full, line_range, 160);
+        let mut meta = serde_json::Map::new();
+        meta.insert("provider".to_string(), json!("composio:reddit"));
+        meta.insert("tool".to_string(), json!("REDDIT_RETRIEVE_POST_COMMENTS"));
+        if let Some(sub) = state.post_subreddit {
+            meta.insert("subreddit".to_string(), json!(sub));
+        }
+        if let Some(author) = state.post_author {
+            meta.insert("author".to_string(), json!(author));
+        }
+        if let Some(score) = state.post_score {
+            meta.insert("score".to_string(), json!(score));
+        }
+        if let Some(num_comments) = state.post_num_comments {
+            meta.insert("num_comments".to_string(), json!(num_comments));
+        }
         Ok(OpenResponse {
             locator: locator.to_string(),
             canonical_key: canonicalize_locator(locator),
             source: "composio:reddit".to_string(),
-            title,
+            title: state.title,
             tier: EvidenceTier::Primary,
             read_depth,
             line_range: Some(range),
@@ -1682,12 +1946,37 @@ impl ComposioRedditAdapter {
             wikilinks: Vec::new(),
             backlinks: Vec::new(),
             extracted_leads: Vec::new(),
-            metadata: json!({ "provider": "composio:reddit", "tool": "REDDIT_RETRIEVE_POST_COMMENTS" }),
-            published_at: None,
+            metadata: Value::Object(meta),
+            published_at: state.published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
         })
     }
+}
+
+fn reddit_unix_timestamp_to_rfc3339(val: &Value) -> Option<String> {
+    let secs = if let Some(i) = val.as_i64() {
+        i
+    } else if let Some(f) = val.as_f64() {
+        if !f.is_finite() {
+            return None;
+        }
+        f as i64
+    } else if let Some(s) = val.as_str() {
+        if let Some(norm) = normalize_partial_timestamp(Some(s)) {
+            return Some(norm);
+        }
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())? as i64
+    } else {
+        return None;
+    };
+    if secs <= 0 {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339())
 }
 
 #[async_trait]
@@ -1713,7 +2002,8 @@ impl SourceAdapter for ComposioRedditAdapter {
                 json!({
                     "search_query": query,
                     "limit": max_results.clamp(1, 10),
-                    "sort": "relevance"
+                    "sort": "relevance",
+                    "restrict_sr": false
                 }),
             )
             .await?;
@@ -2347,4 +2637,343 @@ pub fn parse_firecrawl_open_response(
         updated_at: None,
         observed_at: now_rfc3339(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_parse_reddit_comments_post_listing_and_comments_listing() {
+        let locator = "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro_suspend/";
+        let payload = json!({
+            "successful": true,
+            "data": {
+                "post_listing": {
+                    "kind": "Listing",
+                    "data": {
+                        "children": [
+                            {
+                                "kind": "t3",
+                                "data": {
+                                    "title": "MacBookPro14,2 on Linux suspend notes",
+                                    "subreddit": "linux_on_mac",
+                                    "subreddit_name_prefixed": "r/linux_on_mac",
+                                    "author": "op_dev",
+                                    "score": 87,
+                                    "num_comments": 24,
+                                    "selftext": "Suspend works reliably with deep sleep enabled.",
+                                    "created_utc": 1733688000.0
+                                }
+                            }
+                        ]
+                    }
+                },
+                "comments_listing": {
+                    "kind": "Listing",
+                    "data": {
+                        "children": [
+                            {
+                                "kind": "t1",
+                                "data": {
+                                    "author": "helper_one",
+                                    "score": 19,
+                                    "body": "Set mem_sleep_default=deep in GRUB.",
+                                    "created_utc": 1733690000,
+                                    "replies": {
+                                        "kind": "Listing",
+                                        "data": {
+                                            "children": [
+                                                {
+                                                    "kind": "t1",
+                                                    "data": {
+                                                        "author": "op_dev",
+                                                        "score": 5,
+                                                        "body": "Confirmed, resume works cleanly now!",
+                                                        "replies": ""
+                                                    }
+                                                },
+                                                {
+                                                    "kind": "more",
+                                                    "data": {
+                                                        "count": 3,
+                                                        "children": ["stub1", "stub2"]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "kind": "more",
+                                "data": {
+                                    "count": 10,
+                                    "children": ["stub3", "stub4"]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let resp =
+            ComposioRedditAdapter::parse_comments_open_response(locator, &payload, None).unwrap();
+        assert_eq!(resp.source, "composio:reddit");
+        assert_eq!(resp.title, "MacBookPro14,2 on Linux suspend notes");
+        assert_eq!(
+            resp.published_at.as_deref(),
+            Some("2024-12-08T20:00:00+00:00")
+        );
+        assert!(resp.content.contains("# MacBookPro14,2 on Linux suspend notes"));
+        assert!(resp
+            .content
+            .contains("r/linux_on_mac | u/op_dev | score=87 | comments=24"));
+        assert!(resp
+            .content
+            .contains("Suspend works reliably with deep sleep enabled."));
+        assert!(resp
+            .content
+            .contains("- u/helper_one (score=19): Set mem_sleep_default=deep in GRUB."));
+        assert!(resp
+            .content
+            .contains("  - u/op_dev (score=5): Confirmed, resume works cleanly now!"));
+        assert!(!resp.content.contains("stub1"));
+        assert!(!resp.content.contains("stub3"));
+    }
+
+    #[test]
+    fn test_parse_reddit_comments_backward_compatible_mock_payload() {
+        let locator = "https://www.reddit.com/r/rust/comments/abc123/tokio/";
+        let payload = json!({
+            "successful": true,
+            "data": {
+                "comments": [{
+                    "author": "rustacean_mock",
+                    "score": 55,
+                    "body": "Use CancellationToken with TaskTracker."
+                }]
+            }
+        });
+
+        let resp =
+            ComposioRedditAdapter::parse_comments_open_response(locator, &payload, None).unwrap();
+        assert_eq!(resp.title, locator);
+        assert!(resp.published_at.is_none());
+        assert!(resp
+            .content
+            .contains("- u/rustacean_mock (score=55): Use CancellationToken with TaskTracker."));
+    }
+
+    #[test]
+    fn test_inspect_composio_execute_response_classifies_rate_limit_vs_refresh() {
+        assert_eq!(
+            inspect_composio_execute_response(429, &json!({"message": "Too Many Requests"}))
+                .unwrap_err()
+                .0,
+            ComposioRetryKind::RateLimitBackoff
+        );
+        assert_eq!(
+            inspect_composio_execute_response(
+                200,
+                &json!({"successful": false, "error": "429 Client Error: Too Many Requests"})
+            )
+            .unwrap_err()
+            .0,
+            ComposioRetryKind::RateLimitBackoff
+        );
+        assert_eq!(
+            inspect_composio_execute_response(
+                200,
+                &json!({"successful": true, "data": {"message": "Rate limit exceeded"}})
+            )
+            .unwrap_err()
+            .0,
+            ComposioRetryKind::RateLimitBackoff
+        );
+        assert_eq!(
+            inspect_composio_execute_response(
+                200,
+                &json!({"successful": true, "data": {"results": {"message": "Forbidden"}}})
+            )
+            .unwrap_err()
+            .0,
+            ComposioRetryKind::RefreshDiscovery
+        );
+        assert_eq!(
+            inspect_composio_execute_response(
+                200,
+                &json!({"successful": false, "error": "Invalid tool version"})
+            )
+            .unwrap_err()
+            .0,
+            ComposioRetryKind::RefreshDiscovery
+        );
+        assert_eq!(
+            inspect_composio_execute_response(
+                200,
+                &json!({"successful": false, "error": "boom"})
+            )
+            .unwrap_err()
+            .0,
+            ComposioRetryKind::None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reddit_search_passes_restrict_sr_false_and_429_backoff_preserves_cache() {
+        let connected_accounts_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+
+        let ca_cnt = connected_accounts_calls.clone();
+        let ex_cnt = execute_calls.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..20 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ca = ca_cnt.clone();
+                let ex = ex_cnt.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let target = first.split_whitespace().nth(1).unwrap_or("/");
+                    let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                    let (status, resp_body) = if target.starts_with("/connected_accounts") {
+                        ca.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "items": [
+                                    {
+                                        "id": "acct_mock_reddit_1",
+                                        "user_id": "user_mock_1",
+                                        "status": "ACTIVE",
+                                        "created_at": "2026-12-08T01:00:00Z",
+                                        "toolkit": { "slug": "reddit" }
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if target == "/tools/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                        (
+                            "200 OK",
+                            json!({
+                                "slug": "REDDIT_SEARCH_ACROSS_SUBREDDITS",
+                                "version": "20261201_01"
+                            })
+                            .to_string(),
+                        )
+                    } else if target == "/tools/REDDIT_RETRIEVE_POST_COMMENTS" {
+                        (
+                            "200 OK",
+                            json!({
+                                "slug": "REDDIT_RETRIEVE_POST_COMMENTS",
+                                "version": "20261201_01"
+                            })
+                            .to_string(),
+                        )
+                    } else if target == "/tools/execute/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                        let parsed: Value = serde_json::from_str(body_part).unwrap_or_default();
+                        assert_eq!(parsed["arguments"]["restrict_sr"], json!(false));
+                        let attempt_idx = ex.fetch_add(1, Ordering::SeqCst);
+                        if attempt_idx == 0 {
+                            (
+                                "429 Too Many Requests",
+                                json!({ "error": "Too Many Requests" }).to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                json!({
+                                    "successful": true,
+                                    "data": {
+                                        "search_results": {
+                                            "data": {
+                                                "children": [{
+                                                    "data": {
+                                                        "title": "MacBookPro14,2 Linux suspend",
+                                                        "permalink": "/r/linux_on_mac/comments/xyz789/suspend/",
+                                                        "subreddit": "linux_on_mac",
+                                                        "selftext": "Works with deep sleep.",
+                                                        "score": 42,
+                                                        "num_comments": 7,
+                                                        "created_utc": 1733688000
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else {
+                        ("404 Not Found", json!({"error": "not found"}).to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut map = std::collections::HashMap::new();
+        map.insert("COMPOSIO_API_KEY".to_string(), "mock-composio-key".to_string());
+        let secrets = SecretStore::from_in_memory(map);
+
+        let composio = Arc::new(ComposioClient::with_config(
+            secrets,
+            &base,
+            tmp.path().to_path_buf(),
+            ProfileConfig::default(),
+        ));
+        let adapter = ComposioRedditAdapter::new(composio.clone());
+
+        let t0 = Instant::now();
+        let hits = adapter.search("MacBookPro14,2 Linux suspend", 3).await.unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].locator,
+            "https://www.reddit.com/r/linux_on_mac/comments/xyz789/suspend/"
+        );
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            connected_accounts_calls.load(Ordering::SeqCst),
+            1,
+            "429 backoff retry must NOT invalidate discovery cache or re-call /connected_accounts"
+        );
+        assert!(
+            elapsed_ms >= 800,
+            "429 backoff retry should sleep ~900ms, got {}ms",
+            elapsed_ms
+        );
+        assert!(
+            tmp.path().join("composio_discovery.json").is_file(),
+            "discovery cache file must remain intact after 429 retry"
+        );
+
+        srv.abort();
+    }
 }

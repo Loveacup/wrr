@@ -397,6 +397,9 @@ pub struct EvidenceItem {
     pub source_family: String,
     /// Full original locator (URL or file path) with all business query parameters preserved.
     pub locator: String,
+    /// Convenience URL mirror populated when `locator` is an HTTP(S) URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Deduplication key with ONLY pure tracking parameters stripped.
     pub canonical_key: String,
     pub title: String,
@@ -438,6 +441,11 @@ impl EvidenceItem {
     ) -> Self {
         let source_s = source.into();
         let locator_s = locator.into();
+        let url = if locator_s.starts_with("http://") || locator_s.starts_with("https://") {
+            Some(locator_s.clone())
+        } else {
+            None
+        };
         let canonical_key = canonicalize_locator(&locator_s);
         let source_family = derive_source_family(&source_s, &locator_s, tier);
         let id = format!("ev_{:016x}", fnv1a_64(format!("{}|{}", source_s, canonical_key).as_bytes()));
@@ -447,6 +455,7 @@ impl EvidenceItem {
             source: source_s,
             source_family,
             locator: locator_s,
+            url,
             canonical_key,
             title: title.into(),
             snippet: snippet.into(),
@@ -566,6 +575,8 @@ pub struct HopTrace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResponse {
     pub session_id: String,
+    #[serde(default = "default_query_status_str")]
+    pub status: String,
     pub question: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
@@ -574,6 +585,8 @@ pub struct QueryResponse {
     pub judge_mode: String,
     #[serde(default = "default_delivery_mode_str")]
     pub delivery_mode: String,
+    #[serde(default)]
+    pub sources_used: Vec<String>,
     pub hops_executed: usize,
     pub max_hops: usize,
     pub summary: String,
@@ -586,6 +599,28 @@ pub struct QueryResponse {
     pub checkpoint: Option<HostCheckpoint>,
     pub hop_trace: Vec<HopTrace>,
     pub ledger_path: String,
+}
+
+impl QueryResponse {
+    pub fn collect_sources_used(hop_trace: &[HopTrace]) -> Vec<String> {
+        let mut out = Vec::new();
+        for hop in hop_trace {
+            for src in &hop.selected_sources {
+                if !out.contains(src) {
+                    out.push(src.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn status_for_checkpoint(checkpoint: &Option<HostCheckpoint>) -> String {
+        if checkpoint.is_some() {
+            "checkpoint".to_string()
+        } else {
+            "ok".to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,6 +655,10 @@ fn default_delivery_mode_str() -> String {
     "auto".to_string()
 }
 
+fn default_query_status_str() -> String {
+    "ok".to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
@@ -648,4 +687,100 @@ pub struct DoctorReport {
     pub live_probed: bool,
     pub cache_path: String,
     pub channels: Vec<ChannelHealth>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evidence_item_url_field_for_http_and_non_http() {
+        let web = EvidenceItem::new(
+            "exa",
+            "https://example.com/docs?ref=1",
+            "Docs",
+            "Snippet",
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        );
+        assert_eq!(web.locator, "https://example.com/docs?ref=1");
+        assert_eq!(web.url.as_deref(), Some("https://example.com/docs?ref=1"));
+        let web_json = serde_json::to_value(&web).unwrap();
+        assert_eq!(web_json["url"], "https://example.com/docs?ref=1");
+
+        let http_item = EvidenceItem::new(
+            "exa",
+            "http://example.org/plain",
+            "Plain",
+            "Snippet",
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        );
+        assert_eq!(http_item.url.as_deref(), Some("http://example.org/plain"));
+
+        let local = EvidenceItem::new(
+            "obsidian_qmd",
+            "obsidian://30-Wiki/Note.md",
+            "Note",
+            "Snippet",
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        );
+        assert_eq!(local.locator, "obsidian://30-Wiki/Note.md");
+        assert_eq!(local.url, None);
+        let local_json = serde_json::to_value(&local).unwrap();
+        assert!(local_json.get("url").is_none());
+    }
+
+    #[test]
+    fn test_query_response_status_and_sources_used_helpers() {
+        let trace = vec![
+            HopTrace {
+                hop: 1,
+                judge_backend: "heuristic".into(),
+                planner_backend: "heuristic".into(),
+                selected_sources: vec!["tikhub-reddit".into(), "composio:reddit".into()],
+                dialect_queries: BTreeMap::new(),
+                raw_candidates: 2,
+                scout_leads_extracted: 0,
+                primary_fetches: 2,
+                new_primary_families: 2,
+                total_primary_families: 2,
+                open_gaps_remaining: 0,
+                decision: "continue".into(),
+                reason: "ok".into(),
+                latency_ms: 10,
+            },
+            HopTrace {
+                hop: 2,
+                judge_backend: "heuristic".into(),
+                planner_backend: "heuristic".into(),
+                selected_sources: vec!["composio:reddit".into(), "github".into()],
+                dialect_queries: BTreeMap::new(),
+                raw_candidates: 1,
+                scout_leads_extracted: 0,
+                primary_fetches: 1,
+                new_primary_families: 1,
+                total_primary_families: 3,
+                open_gaps_remaining: 0,
+                decision: "stop".into(),
+                reason: "sufficient".into(),
+                latency_ms: 12,
+            },
+        ];
+
+        assert_eq!(
+            QueryResponse::collect_sources_used(&trace),
+            vec!["tikhub-reddit", "composio:reddit", "github"]
+        );
+        assert_eq!(QueryResponse::status_for_checkpoint(&None), "ok");
+        assert_eq!(
+            QueryResponse::status_for_checkpoint(&Some(HostCheckpoint::HeavyActionGate {
+                action: "deep".into(),
+                estimated_scope: "10".into(),
+                rationale: "gate".into(),
+            })),
+            "checkpoint"
+        );
+    }
 }

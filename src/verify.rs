@@ -516,13 +516,16 @@ impl ResearchEngine {
                 .save_session_ledger(&mut ledger)?
                 .to_string_lossy()
                 .to_string();
+            let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
             let resp = QueryResponse {
                 session_id,
+                status: "checkpoint".to_string(),
                 question: opts.question,
                 context: opts.context,
                 steering: opts.steering,
                 judge_mode: opts.judge_mode.as_str().to_string(),
                 delivery_mode: opts.delivery_mode.as_str().to_string(),
+                sources_used,
                 hops_executed: 0,
                 max_hops: effective_max_hops,
                 summary: "Paused at HostCheckpoint (HeavyActionGate) before executing heavy multi-hop research.".to_string(),
@@ -1199,13 +1202,17 @@ impl ResearchEngine {
             .to_string_lossy()
             .to_string();
 
+        let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
+        let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
         let resp = QueryResponse {
             session_id,
+            status,
             question: opts.question,
             context: opts.context,
             steering: opts.steering,
             judge_mode: opts.judge_mode.as_str().to_string(),
             delivery_mode: opts.delivery_mode.as_str().to_string(),
+            sources_used,
             hops_executed: ledger.hop_trace.len(),
             max_hops: effective_max_hops,
             summary: safe_summary,

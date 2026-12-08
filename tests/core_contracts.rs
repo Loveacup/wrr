@@ -33,12 +33,13 @@ use wrr::session::{count_independent_primary_families, SessionLedger};
 use wrr::sources::academic::{AcademicAdapter, CitationEdge};
 use wrr::sources::composio::{
     extract_tool_version, inspect_composio_execute_response, ComposioClient, ComposioKaggleAdapter,
-    ComposioRedditAdapter, ComposioTwitterAdapter, ComposioYouSearchAdapter,
+    ComposioRedditAdapter, ComposioRetryKind, ComposioTwitterAdapter, ComposioYouSearchAdapter,
     ComposioYouTubeAdapter,
 };
 use wrr::sources::exa::ExaDirectAdapter;
-use wrr::sources::github::GitHubAdapter;
+use wrr::sources::github::{parse_raw_github_locator, GitHubAdapter, RawGitHubLocator};
 use wrr::sources::linear::LinearAdapter;
+use wrr::sources::mcporter::{validate_mcporter_response, TikHubAdapter};
 use wrr::sources::model_search::{
     build_scout_lead_item, extract_markdown_and_bare_links, parse_opencli_grok_status,
     DeepSeekScout, GrokConfig, GrokScout, GROK_RELAY_TIMEOUT_SECS,
@@ -59,7 +60,8 @@ use wrr::telemetry::{
 use wrr::types::{
     canonicalize_locator, canonicalize_obsidian_source_family, derive_source_family,
     extract_linear_issue_key, normalize_partial_timestamp, DeliveryMode, EvidenceGap, EvidenceItem,
-    EvidenceTier, FaultClass, HealthStatus, HostCheckpoint, ReadDepth, VaultStatus, VaultZone,
+    EvidenceTier, FaultClass, HealthStatus, HopTrace, HostCheckpoint, QueryResponse, ReadDepth,
+    VaultStatus, VaultZone,
 };
 use wrr::verify::{
     build_staged_scout_event, build_verified_citations, corroborating_primary_families,
@@ -769,7 +771,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     .await;
     assert_eq!(st_unauth, 401);
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.2.3
+    // Valid Bearer token => 200 OK on /v1/health with version 0.2.4
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -778,7 +780,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.2.3"));
+    assert_eq!(health_json["version"], json!("0.2.4"));
 
     // POST /v1/open on a temporary local .md file
     let note = tmp.path().join("serve_open_test.md");
@@ -3347,4 +3349,876 @@ async fn test_v023_composio_dynamic_discovery_denylist_twitter_activation_and_se
     assert_eq!(tw_hits[0].locator, "https://x.com/i/web/status/1900000000000000001");
 
     srv.abort();
+}
+
+// === v0.2.4 Contract Tests: Open Guard, Raw GitHub, Plain-Text Stage 1, Reddit, TikHub, JSON Ergonomics ===
+
+#[tokio::test]
+async fn test_v024_open_locator_md_guard_and_stage1_plain_text_preservation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let firecrawl_calls = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let exa_srv = exa_calls.clone();
+    let fc_srv = firecrawl_calls.clone();
+    let srv = tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let exa_c = exa_srv.clone();
+            let fc_c = fc_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, ct, body) = if target == "/docs/note.md" {
+                    // Intentionally < 180 chars with <tag> placeholders, indentation, blank lines, and CRLF
+                    (
+                        "200 OK",
+                        "text/markdown; charset=utf-8",
+                        "# Sleep Checklist\r\n\r\nPass <device> to helper:\r\n    fn wake<T>(x: T) {}\r\n"
+                            .to_string(),
+                    )
+                } else if target == "/files/settings.toml" {
+                    (
+                        "200 OK",
+                        "application/octet-stream",
+                        "[power]\r\nsleep_mode = \"deep\"\r\n".to_string(),
+                    )
+                } else if target == "/disguised.md" {
+                    let long = "Rendered HTML body paragraph with enough text for Stage 1. ".repeat(6);
+                    (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        format!(
+                            "<!DOCTYPE html><html><head><title>Not Markdown</title></head><body><p>{}</p></body></html>",
+                            long
+                        ),
+                    )
+                } else if target.starts_with("/exa/") {
+                    exa_c.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else if target.starts_with("/composio/") {
+                    fc_c.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    ct,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. Remote http://.../*.md MUST NOT be hijacked by Obsidian and MUST preserve plain Markdown (< 180 chars, 0 Exa/Firecrawl calls)
+    let tmp = tempfile::tempdir().unwrap();
+    let mut secret_map = std::collections::HashMap::new();
+    secret_map.insert("EXA_API_KEY".to_string(), "mock-exa-key".to_string());
+    secret_map.insert("COMPOSIO_API_KEY".to_string(), "mock-composio-key".to_string());
+    let secrets = SecretStore::from_in_memory(secret_map);
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        format!("{}/composio", base),
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(
+        ExaDirectAdapter::with_api_base(secrets.clone(), format!("{}/exa", base))
+            .with_mcporter_fallback(false),
+    );
+    let registry = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets.clone()),
+        composio,
+        exa,
+    );
+
+    let md_url = format!("{}/docs/note.md", base);
+    let opened_md = registry.open_locator(&md_url, None).await.unwrap();
+    assert_eq!(opened_md.source, "http_fetch");
+    assert_eq!(opened_md.title, "Sleep Checklist");
+    assert!(opened_md.content.contains("Pass <device> to helper:"));
+    assert!(opened_md.content.contains("    fn wake<T>(x: T) {}"));
+    assert!(opened_md.content.contains("\n\n"));
+    assert!(!opened_md.content.contains("\r\n"));
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
+
+    // Extension-matched plain-text (.toml) with no `# ` heading falls back title to final_url
+    let toml_url = format!("{}/files/settings.toml", base);
+    let opened_toml = registry.open_locator(&toml_url, None).await.unwrap();
+    assert_eq!(opened_toml.source, "http_fetch");
+    assert_eq!(opened_toml.title, toml_url);
+    assert_eq!(opened_toml.content, "[power]\nsleep_mode = \"deep\"");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+
+    // HTML payload served at a .md path still goes through HTML cleanup
+    let html_url = format!("{}/disguised.md", base);
+    let opened_html = registry.open_locator(&html_url, None).await.unwrap();
+    assert_eq!(opened_html.source, "http_fetch");
+    assert_eq!(opened_html.title, "Not Markdown");
+    assert!(!opened_html.content.contains("<p>"));
+
+    // 2. Local .md file still dispatches to obsidian_qmd, while remote .md with identical basename still fetches over HTTP
+    let vault_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        vault_tmp.path().join("note.md"),
+        "# Vault Note\nLocal vault body.\n",
+    )
+    .unwrap();
+    let obs = ObsidianQmdAdapter::with_vault_root_and_remote(
+        Some(vault_tmp.path().to_path_buf()),
+        RemoteHubClient::disabled(secrets.clone()),
+    );
+    let obs_registry = SourceRegistry::with_custom_obsidian(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets),
+        obs,
+    );
+    let local_opened = obs_registry.open_locator("note.md", None).await.unwrap();
+    assert_eq!(local_opened.source, "obsidian_qmd");
+    assert!(local_opened.content.contains("Local vault body."));
+
+    let remote_opened = obs_registry.open_locator(&md_url, None).await.unwrap();
+    assert_eq!(remote_opened.source, "http_fetch");
+    assert_eq!(remote_opened.title, "Sleep Checklist");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v024_raw_githubusercontent_parsing_and_rest_open() {
+    // Both /refs/(heads|tags)/<ref>/<path> and /<ref>/<path> with optional ?query & #fragment
+    assert_eq!(
+        parse_raw_github_locator(
+            "https://raw.githubusercontent.com/olofd/omarchy-macbookpro-a1706/refs/heads/main/docs/05-sleep.md?raw=1#top"
+        ),
+        Some(RawGitHubLocator {
+            owner: "olofd".into(),
+            repo: "omarchy-macbookpro-a1706".into(),
+            git_ref: "main".into(),
+            path: "docs/05-sleep.md".into(),
+        })
+    );
+    assert_eq!(
+        parse_raw_github_locator(
+            "https://raw.githubusercontent.com/acme/wrr/refs/tags/v0.2.4/README.md#install"
+        ),
+        Some(RawGitHubLocator {
+            owner: "acme".into(),
+            repo: "wrr".into(),
+            git_ref: "v0.2.4".into(),
+            path: "README.md".into(),
+        })
+    );
+    assert_eq!(
+        parse_raw_github_locator(
+            "https://raw.githubusercontent.com/olofd/omarchy-macbookpro-a1706/main/docs/05-sleep.md?token=mock#L5"
+        ),
+        Some(RawGitHubLocator {
+            owner: "olofd".into(),
+            repo: "omarchy-macbookpro-a1706".into(),
+            git_ref: "main".into(),
+            path: "docs/05-sleep.md".into(),
+        })
+    );
+    assert!(parse_raw_github_locator(
+        "https://raw.githubusercontent.com/acme/wrr/refs/heads/main/"
+    )
+    .is_none());
+    assert!(parse_raw_github_locator("https://github.com/acme/wrr/blob/main/README.md").is_none());
+
+    // Mock GitHub REST Contents raw endpoint verifies Accept header & metadata.kind = "raw_file"
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_base = format!("http://{}", addr);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let low = req.to_ascii_lowercase();
+                let ok = low.contains("accept: application/vnd.github.raw+json")
+                    && low.contains("authorization: bearer mock-gh-token")
+                    && target == "/repos/acme/wrr/contents/docs/05-sleep.md?ref=main";
+                let (status, body) = if ok {
+                    (
+                        "200 OK",
+                        "# Sleep Notes\r\n\r\nUse <kernel_param> in GRUB:\r\n    mem_sleep_default=deep\r\n",
+                    )
+                } else {
+                    ("404 Not Found", "unexpected request")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut map = std::collections::HashMap::new();
+    map.insert("GITHUB_TOKEN".to_string(), "mock-gh-token".to_string());
+    let secrets = SecretStore::from_in_memory(map);
+    let gh = GitHubAdapter::with_api_base(secrets, &api_base, None);
+
+    let opened = gh
+        .open(
+            "https://raw.githubusercontent.com/acme/wrr/main/docs/05-sleep.md?raw=1#L1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.source, "github");
+    assert_eq!(opened.metadata["kind"], json!("raw_file"));
+    assert_eq!(opened.metadata["owner"], json!("acme"));
+    assert_eq!(opened.metadata["repo"], json!("wrr"));
+    assert_eq!(opened.metadata["git_ref"], json!("main"));
+    assert_eq!(opened.metadata["path"], json!("docs/05-sleep.md"));
+    assert!(opened.content.contains("<kernel_param>"));
+    assert!(opened.content.contains("    mem_sleep_default=deep"));
+    assert!(!opened.content.contains("\r\n"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v024_composio_reddit_listings_restrict_sr_and_429_cache_preserving_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Composio v3 post_listing + comments_listing parsing (t3 + created_utc, t1 + nested replies, skip "more")
+    let post_url = "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro142_suspend/";
+    let listing_payload = json!({
+        "successful": true,
+        "data": {
+            "post_listing": {
+                "kind": "Listing",
+                "data": {
+                    "children": [{
+                        "kind": "t3",
+                        "data": {
+                            "title": "MacBookPro14,2 Kubuntu 26.04 suspend",
+                            "subreddit": "linux_on_mac",
+                            "subreddit_name_prefixed": "r/linux_on_mac",
+                            "author": "mac_dev",
+                            "score": 64,
+                            "num_comments": 12,
+                            "selftext": "Deep sleep works after disabling wake triggers.",
+                            "created_utc": 1733688000.0
+                        }
+                    }]
+                }
+            },
+            "comments_listing": {
+                "kind": "Listing",
+                "data": {
+                    "children": [
+                        {
+                            "kind": "t1",
+                            "data": {
+                                "author": "kernel_hacker",
+                                "score": 21,
+                                "body": "Verify /proc/acpi/wakeup for XHC1.",
+                                "replies": {
+                                    "kind": "Listing",
+                                    "data": {
+                                        "children": [
+                                            {
+                                                "kind": "t1",
+                                                "data": {
+                                                    "author": "mac_dev",
+                                                    "score": 8,
+                                                    "body": "Disabling XHC1 fixed instant wake!",
+                                                    "replies": ""
+                                                }
+                                            },
+                                            {
+                                                "kind": "more",
+                                                "data": { "count": 4, "children": ["ignored_more_1"] }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "kind": "more",
+                            "data": { "count": 9, "children": ["ignored_more_2"] }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let parsed =
+        ComposioRedditAdapter::parse_comments_open_response(post_url, &listing_payload, None)
+            .unwrap();
+    assert_eq!(parsed.source, "composio:reddit");
+    assert_eq!(parsed.title, "MacBookPro14,2 Kubuntu 26.04 suspend");
+    assert_eq!(
+        parsed.published_at.as_deref(),
+        Some("2024-12-08T20:00:00+00:00")
+    );
+    assert!(parsed.content.contains("# MacBookPro14,2 Kubuntu 26.04 suspend"));
+    assert!(parsed
+        .content
+        .contains("r/linux_on_mac | u/mac_dev | score=64 | comments=12"));
+    assert!(parsed
+        .content
+        .contains("Deep sleep works after disabling wake triggers."));
+    assert!(parsed
+        .content
+        .contains("- u/kernel_hacker (score=21): Verify /proc/acpi/wakeup for XHC1."));
+    assert!(parsed
+        .content
+        .contains("  - u/mac_dev (score=8): Disabling XHC1 fixed instant wake!"));
+    assert!(!parsed.content.contains("ignored_more_1"));
+    assert!(!parsed.content.contains("ignored_more_2"));
+
+    // Backward compatibility with legacy flat mock payload
+    let legacy_payload = json!({
+        "successful": true,
+        "data": {
+            "comments": [{
+                "author": "legacy_user",
+                "score": 7,
+                "body": "Legacy mock format still works."
+            }]
+        }
+    });
+    let parsed_legacy =
+        ComposioRedditAdapter::parse_comments_open_response(post_url, &legacy_payload, None)
+            .unwrap();
+    assert_eq!(parsed_legacy.title, post_url);
+    assert!(parsed_legacy
+        .content
+        .contains("- u/legacy_user (score=7): Legacy mock format still works."));
+
+    // 2. Retry classification distinguishes 429 rate-limit from discovery refresh & fatal errors
+    assert_eq!(
+        inspect_composio_execute_response(429, &json!({"error": "Too Many Requests"}))
+            .unwrap_err()
+            .0,
+        ComposioRetryKind::RateLimitBackoff
+    );
+    assert_eq!(
+        inspect_composio_execute_response(
+            200,
+            &json!({"successful": false, "error": "rate limit exceeded"})
+        )
+        .unwrap_err()
+        .0,
+        ComposioRetryKind::RateLimitBackoff
+    );
+    assert_eq!(
+        inspect_composio_execute_response(
+            200,
+            &json!({"successful": true, "data": {"results": {"message": "Forbidden"}}})
+        )
+        .unwrap_err()
+        .0,
+        ComposioRetryKind::RefreshDiscovery
+    );
+    assert_eq!(
+        inspect_composio_execute_response(200, &json!({"successful": false, "error": "fatal"}))
+            .unwrap_err()
+            .0,
+        ComposioRetryKind::None
+    );
+
+    // 3. End-to-end mock server: search sends restrict_sr: false, retries once on 429 WITHOUT invalidating discovery cache,
+    //    and open_locator dispatches Reddit URL directly to composio:reddit
+    let connected_accounts_calls = Arc::new(AtomicUsize::new(0));
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+
+    let ca_srv = connected_accounts_calls.clone();
+    let s_srv = search_calls.clone();
+    let open_payload_srv = listing_payload.to_string();
+    let srv = tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ca = ca_srv.clone();
+            let sc = s_srv.clone();
+            let open_body = open_payload_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let (status, resp_body) = if target.starts_with("/connected_accounts") {
+                    ca.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        json!({
+                            "items": [{
+                                "id": "acct_mock_reddit_v024",
+                                "user_id": "user_mock_v024",
+                                "status": "ACTIVE",
+                                "created_at": "2026-12-08T01:00:00Z",
+                                "toolkit": { "slug": "reddit" }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                    (
+                        "200 OK",
+                        json!({ "slug": "REDDIT_SEARCH_ACROSS_SUBREDDITS", "version": "20261201_01" })
+                            .to_string(),
+                    )
+                } else if target == "/tools/REDDIT_RETRIEVE_POST_COMMENTS" {
+                    (
+                        "200 OK",
+                        json!({
+                            "slug": "REDDIT_RETRIEVE_POST_COMMENTS",
+                            "version": "20261201_01",
+                            "input_parameters": {
+                                "properties": { "article": { "type": "string" } },
+                                "required": ["article"]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_part).unwrap_or_default();
+                    assert_eq!(parsed["arguments"]["restrict_sr"], json!(false));
+                    if sc.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            "429 Too Many Requests",
+                            json!({ "error": "Too Many Requests" }).to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "successful": true,
+                                "data": {
+                                    "search_results": {
+                                        "data": {
+                                            "children": [{
+                                                "data": {
+                                                    "title": "MacBookPro14,2 Linux suspend",
+                                                    "permalink": "/r/linux_on_mac/comments/1uvc8w4/macbookpro142_suspend/",
+                                                    "subreddit": "linux_on_mac",
+                                                    "selftext": "Deep sleep guide.",
+                                                    "score": 64,
+                                                    "num_comments": 12,
+                                                    "created_utc": 1733688000
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if target == "/tools/execute/REDDIT_RETRIEVE_POST_COMMENTS" {
+                    ("200 OK", open_body)
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = std::collections::HashMap::new();
+    map.insert("COMPOSIO_API_KEY".to_string(), "mock-composio-key".to_string());
+    let secrets = SecretStore::from_in_memory(map);
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        &base,
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(ExaDirectAdapter::new(secrets.clone()).with_mcporter_fallback(false));
+    let registry = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets),
+        composio.clone(),
+        exa,
+    );
+
+    let reddit = ComposioRedditAdapter::new(composio);
+    let hits = reddit
+        .search("MacBookPro14,2 Linux suspend", 3)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].locator, post_url);
+    assert_eq!(hits[0].url.as_deref(), Some(post_url));
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        connected_accounts_calls.load(Ordering::SeqCst),
+        1,
+        "429 backoff must NOT invalidate discovery cache"
+    );
+
+    let opened_via_registry = registry.open_locator(post_url, None).await.unwrap();
+    assert_eq!(opened_via_registry.source, "composio:reddit");
+    assert_eq!(
+        opened_via_registry.published_at.as_deref(),
+        Some("2024-12-08T20:00:00+00:00")
+    );
+    assert!(opened_via_registry
+        .content
+        .contains("Disabling XHC1 fixed instant wake!"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v024_tikhub_schemas_strict_mcp_errors_no_fake_primary_and_reddit_open() {
+    // 1. TikHub Reddit uppercase RELEVANCE + non-time-locked TikHub YouTube
+    let reddit = TikHubAdapter::reddit();
+    assert_eq!(reddit.tool_ref(), "tikhub-reddit.reddit_app_fetch_dynamic_search");
+    let r_args = reddit.build_args("MacBookPro14,2 Linux suspend");
+    assert_eq!(r_args["sort"], json!("RELEVANCE"));
+    assert_eq!(r_args["query"], json!("MacBookPro14,2 Linux suspend"));
+
+    let youtube = TikHubAdapter::youtube();
+    assert_eq!(
+        youtube.tool_ref(),
+        "tikhub-youtube.youtube_web_v2_get_general_search_v2"
+    );
+    let y_args = youtube.build_args("Linux suspend MacBookPro");
+    assert_eq!(y_args["keyword"], json!("Linux suspend MacBookPro"));
+    assert!(y_args.get("order_by").is_none());
+
+    // 2. Strict MCP error interception (isError, "error", Pydantic "detail", "code" >= 400)
+    assert!(validate_mcporter_response(
+        "tikhub-reddit.reddit_app_fetch_dynamic_search",
+        json!({"isError": true, "content": [{"type": "text", "text": "upstream failure"}]})
+    )
+    .is_err());
+    assert!(validate_mcporter_response(
+        "tikhub-reddit.reddit_app_fetch_dynamic_search",
+        json!({"error": "invalid_arguments", "message": "bad sort"})
+    )
+    .is_err());
+    assert!(validate_mcporter_response(
+        "tikhub-reddit.reddit_app_fetch_dynamic_search",
+        json!({
+            "detail": {
+                "detail": [{
+                    "type": "literal_error",
+                    "loc": ["query", "sort"],
+                    "msg": "Input should be 'RELEVANCE'"
+                }]
+            }
+        })
+    )
+    .is_err());
+    assert!(validate_mcporter_response(
+        "tikhub-reddit.reddit_app_fetch_post_details",
+        json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"detail\":[{\"type\":\"validation_error\",\"loc\":[\"query\",\"post_id\"],\"msg\":\"invalid\"}]}"
+            }]
+        })
+    )
+    .is_err());
+    assert!(validate_mcporter_response(
+        "tikhub-youtube.youtube_web_v2_get_general_search_v2",
+        json!({"code": 422, "message": "Unprocessable Entity", "data": null})
+    )
+    .is_err());
+    assert!(validate_mcporter_response(
+        "tikhub-youtube.youtube_web_v2_get_general_search_v2",
+        json!({"code": 200, "data": {"videos": []}})
+    )
+    .is_ok());
+
+    // 3. Search payload extraction & NO fabricated ?q= Primary item on empty results
+    let search_payload = json!({
+        "code": 200,
+        "data": {
+            "edges": [{
+                "node": {
+                    "post": {
+                        "postTitle": "MacBookPro14,2 suspend tips",
+                        "permalink": "/r/linux_on_mac/comments/1uvc8w4/macbookpro142/",
+                        "createdAt": "2026-07-13T13:54:22.617000+0000",
+                        "content": { "markdown": "Disable XHC1 wakeup before s2idle." }
+                    }
+                }
+            }]
+        }
+    });
+    let items = reddit.parse_search_payload(&search_payload, 5);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].locator,
+        "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro142/"
+    );
+    assert_eq!(items[0].url.as_deref(), Some(items[0].locator.as_str()));
+    assert_eq!(items[0].title, "MacBookPro14,2 suspend tips");
+    assert!(items[0].snippet.contains("Disable XHC1 wakeup"));
+
+    let empty_items = reddit.parse_search_payload(&json!({"code": 200, "data": {"edges": []}}), 5);
+    assert!(
+        empty_items.is_empty(),
+        "empty search must NEVER fabricate ?q= Primary evidence"
+    );
+
+    // 4. tikhub-reddit::open parsing + adapter guards
+    assert!(youtube
+        .open("https://www.reddit.com/r/rust/comments/abc123/test/", None)
+        .await
+        .is_err());
+    assert!(reddit.open("https://example.com/not-a-reddit-post", None).await.is_err());
+
+    let details = json!({
+        "code": 200,
+        "data": {
+            "postsInfoByIds": [{
+                "id": "t3_1uvc8w4",
+                "postTitle": "MacBookPro14,2 on Kubuntu 26.04",
+                "subreddit": { "prefixedName": "r/linux_on_mac" },
+                "authorInfo": { "name": "alice" },
+                "score": 14,
+                "commentCount": 2,
+                "createdAt": "2026-07-13T13:54:22.617000+0000",
+                "content": { "markdown": "Wi-Fi and suspend verified on Linux 7.x." }
+            }]
+        }
+    });
+    let comments = json!({
+        "code": 200,
+        "data": {
+            "postInfoById": {
+                "commentForest": {
+                    "trees": [
+                        {
+                            "depth": 0,
+                            "node": {
+                                "authorInfo": { "name": "bob" },
+                                "score": 6,
+                                "content": { "markdown": "Confirmed working on 14,2." }
+                            }
+                        },
+                        { "depth": 0, "node": null, "more": { "count": 3 } }
+                    ]
+                }
+            }
+        }
+    });
+    let opened = TikHubAdapter::parse_reddit_open_response(
+        "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro142/",
+        "t3_1uvc8w4",
+        Some("linux_on_mac"),
+        Some(&details),
+        Some(&comments),
+        None,
+    )
+    .unwrap();
+    assert_eq!(opened.source, "tikhub-reddit");
+    assert_eq!(opened.title, "MacBookPro14,2 on Kubuntu 26.04");
+    assert_eq!(opened.metadata["post_id"], json!("t3_1uvc8w4"));
+    assert!(opened.content.contains("Wi-Fi and suspend verified on Linux 7.x."));
+    assert!(opened.content.contains("- u/bob (score=6): Confirmed working on 14,2."));
+    assert!(opened.published_at.is_some());
+}
+
+#[tokio::test]
+async fn test_v024_evidence_item_url_and_query_response_status_and_sources_used() {
+    // 1. EvidenceItem.url is Some for http(s):// and None (omitted in JSON) otherwise, keeping locator untouched
+    let https_item = EvidenceItem::new(
+        "exa",
+        "https://example.org/spec?v=2",
+        "Spec",
+        "Snippet",
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    );
+    assert_eq!(https_item.locator, "https://example.org/spec?v=2");
+    assert_eq!(https_item.url.as_deref(), Some("https://example.org/spec?v=2"));
+    assert_eq!(
+        serde_json::to_value(&https_item).unwrap()["url"],
+        json!("https://example.org/spec?v=2")
+    );
+
+    let http_item = EvidenceItem::new(
+        "http_fetch",
+        "http://example.org/plain.md",
+        "Plain",
+        "Snippet",
+        EvidenceTier::Primary,
+        ReadDepth::FullText,
+    );
+    assert_eq!(http_item.url.as_deref(), Some("http://example.org/plain.md"));
+
+    let obs_item = EvidenceItem::new(
+        "obsidian_qmd",
+        "obsidian://20-Areas/note.md",
+        "Note",
+        "Snippet",
+        EvidenceTier::Primary,
+        ReadDepth::PartialWindow,
+    );
+    assert_eq!(obs_item.locator, "obsidian://20-Areas/note.md");
+    assert_eq!(obs_item.url, None);
+    assert!(serde_json::to_value(&obs_item).unwrap().get("url").is_none());
+
+    let linear_item = EvidenceItem::new(
+        "linear",
+        "ENG-123",
+        "Issue",
+        "Snippet",
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    );
+    assert_eq!(linear_item.url, None);
+
+    // 2. QueryResponse.sources_used ordered dedup union + status helpers
+    let trace = vec![
+        HopTrace {
+            hop: 1,
+            judge_backend: "heuristic".into(),
+            planner_backend: "heuristic".into(),
+            selected_sources: vec!["tikhub-reddit".into(), "composio:reddit".into()],
+            dialect_queries: std::collections::BTreeMap::new(),
+            raw_candidates: 2,
+            scout_leads_extracted: 0,
+            primary_fetches: 2,
+            new_primary_families: 2,
+            total_primary_families: 2,
+            open_gaps_remaining: 0,
+            decision: "continue".into(),
+            reason: "ok".into(),
+            latency_ms: 5,
+        },
+        HopTrace {
+            hop: 2,
+            judge_backend: "heuristic".into(),
+            planner_backend: "heuristic".into(),
+            selected_sources: vec!["composio:reddit".into(), "github".into(), "tikhub-reddit".into()],
+            dialect_queries: std::collections::BTreeMap::new(),
+            raw_candidates: 1,
+            scout_leads_extracted: 0,
+            primary_fetches: 1,
+            new_primary_families: 1,
+            total_primary_families: 3,
+            open_gaps_remaining: 0,
+            decision: "stop".into(),
+            reason: "sufficient".into(),
+            latency_ms: 6,
+        },
+    ];
+    assert_eq!(
+        QueryResponse::collect_sources_used(&trace),
+        vec!["tikhub-reddit", "composio:reddit", "github"]
+    );
+    assert_eq!(QueryResponse::status_for_checkpoint(&None), "ok");
+    assert_eq!(
+        QueryResponse::status_for_checkpoint(&Some(HostCheckpoint::HeavyActionGate {
+            action: "deep".into(),
+            estimated_scope: "8 hops".into(),
+            rationale: "gate".into(),
+        })),
+        "checkpoint"
+    );
+
+    // 3. End-to-end offline ResearchEngine verifies serialized status ("ok" vs "checkpoint") and sources_used
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = ResearchEngine::new(JudgeMode::Heuristic).with_cache_dir(tmp.path());
+
+    let ok_resp = engine
+        .run_query_with_emitter(
+            QueryOptions {
+                question: "offline v024 ok test".into(),
+                context: None,
+                session_id: Some("v024_ok_session".into()),
+                steering: None,
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Batch,
+                explicit_sources: Some(vec![]),
+                max_hops: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status, "ok");
+    assert!(ok_resp.checkpoint.is_none());
+    assert!(ok_resp.sources_used.is_empty());
+
+    let cp_resp = engine
+        .run_query_with_emitter(
+            QueryOptions {
+                question: "offline v024 heavy checkpoint test".into(),
+                context: None,
+                session_id: Some("v024_cp_session".into()),
+                steering: None,
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Batch,
+                explicit_sources: Some(vec![]),
+                max_hops: 8,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_resp.status, "checkpoint");
+    assert!(matches!(
+        cp_resp.checkpoint,
+        Some(HostCheckpoint::HeavyActionGate { .. })
+    ));
 }

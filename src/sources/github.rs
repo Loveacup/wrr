@@ -144,6 +144,70 @@ impl GitHubAdapter {
             .with_context(|| format!("failed to read text from GitHub REST {}", path))
     }
 
+    async fn http_get_raw(&self, url: &str) -> Result<String> {
+        let resp = self
+            .client
+            .get(url)
+            .header("User-Agent", GITHUB_USER_AGENT)
+            .send()
+            .await
+            .with_context(|| format!("GitHub raw HTTP GET {} failed", url))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "GitHub raw HTTP {} returned HTTP {}: {}",
+                url,
+                status.as_u16(),
+                body.chars().take(180).collect::<String>()
+            ));
+        }
+        resp.text()
+            .await
+            .with_context(|| format!("failed to read text from GitHub raw HTTP {}", url))
+    }
+
+    fn build_raw_file_response(
+        locator: &str,
+        parsed: &RawGitHubLocator,
+        raw: &str,
+        line_range: Option<(usize, usize)>,
+        provider: &str,
+    ) -> OpenResponse {
+        let normalized = raw.replace("\r\n", "\n");
+        let (sliced, range, total, depth) = slice_lines(&normalized, line_range, 160);
+        OpenResponse {
+            locator: locator.to_string(),
+            canonical_key: canonicalize_locator(locator),
+            source: "github".to_string(),
+            title: format!(
+                "{}/{}@{} ({})",
+                parsed.owner, parsed.repo, parsed.git_ref, parsed.path
+            ),
+            tier: EvidenceTier::Primary,
+            read_depth: depth,
+            line_range: Some(range),
+            total_lines: total,
+            content: sliced,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: serde_json::json!({
+                "provider": provider,
+                "kind": "raw_file",
+                "owner": parsed.owner,
+                "repo": parsed.repo,
+                "git_ref": parsed.git_ref,
+                "path": parsed.path
+            }),
+            published_at: None,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+        }
+    }
+
     fn repo_json_to_evidence(r: &Value, is_trending: bool, provider: &str) -> Option<EvidenceItem> {
         let url = r
             .get("html_url")
@@ -472,13 +536,43 @@ impl GitHubAdapter {
         line_range: Option<(usize, usize)>,
         token: &str,
     ) -> Result<OpenResponse> {
+        if let Some(parsed) = parse_raw_github_locator(locator) {
+            let api_path = format!(
+                "repos/{}/{}/contents/{}?ref={}",
+                parsed.owner,
+                parsed.repo,
+                parsed.path.replace(' ', "%20"),
+                parsed.git_ref.replace(' ', "%20")
+            );
+            let raw = self.rest_get_raw(&api_path, token).await?;
+            return Ok(Self::build_raw_file_response(
+                locator,
+                &parsed,
+                &raw,
+                line_range,
+                "github_rest",
+            ));
+        }
+
         let (re_blob, re_issue, re_repo) = github_locator_regexes();
 
         if let Some(cap) = re_blob.captures(locator) {
-            let (owner, repo, git_ref, path) = (&cap[1], &cap[2], &cap[3], &cap[4]);
-            let api_path = format!("repos/{}/{}/contents/{}?ref={}", owner, repo, path, git_ref);
+            let (owner, repo, git_ref, path) = (
+                &cap[1],
+                &cap[2],
+                &cap[3],
+                cap[4].trim_start_matches('/'),
+            );
+            let api_path = format!(
+                "repos/{}/{}/contents/{}?ref={}",
+                owner,
+                repo,
+                path.replace(' ', "%20"),
+                git_ref.replace(' ', "%20")
+            );
             let raw = self.rest_get_raw(&api_path, token).await?;
-            let (sliced, range, total, depth) = slice_lines(&raw, line_range, 160);
+            let normalized = raw.replace("\r\n", "\n");
+            let (sliced, range, total, depth) = slice_lines(&normalized, line_range, 160);
             return Ok(OpenResponse {
                 locator: locator.to_string(),
                 canonical_key: canonicalize_locator(locator),
@@ -747,19 +841,76 @@ impl GitHubAdapter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawGitHubLocator {
+    pub owner: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub path: String,
+}
+
+pub fn parse_raw_github_locator(locator: &str) -> Option<RawGitHubLocator> {
+    static RE_RAW_REFS: OnceLock<Regex> = OnceLock::new();
+    static RE_RAW_DIRECT: OnceLock<Regex> = OnceLock::new();
+
+    let re_refs = RE_RAW_REFS.get_or_init(|| {
+        Regex::new(
+            r"^(?i:https?://raw\.githubusercontent\.com)/([^/]+)/([^/]+)/refs/(?:heads|tags)/([^/]+)/([^?#]+)(?:\?[^#]*)?(?:#.*)?$",
+        )
+        .unwrap()
+    });
+    let re_direct = RE_RAW_DIRECT.get_or_init(|| {
+        Regex::new(
+            r"^(?i:https?://raw\.githubusercontent\.com)/([^/]+)/([^/]+)/([^/]+)/([^?#]+)(?:\?[^#]*)?(?:#.*)?$",
+        )
+        .unwrap()
+    });
+
+    if let Some(cap) = re_refs.captures(locator) {
+        let path = cap[4].trim_start_matches('/');
+        if path.is_empty() {
+            return None;
+        }
+        return Some(RawGitHubLocator {
+            owner: cap[1].to_string(),
+            repo: cap[2].to_string(),
+            git_ref: cap[3].to_string(),
+            path: path.to_string(),
+        });
+    }
+    if locator.contains("/refs/heads/") || locator.contains("/refs/tags/") {
+        return None;
+    }
+    let cap = re_direct.captures(locator)?;
+    let path = cap[4].trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(RawGitHubLocator {
+        owner: cap[1].to_string(),
+        repo: cap[2].to_string(),
+        git_ref: cap[3].to_string(),
+        path: path.to_string(),
+    })
+}
+
 fn github_locator_regexes() -> (&'static Regex, &'static Regex, &'static Regex) {
     static RE_BLOB: OnceLock<Regex> = OnceLock::new();
     static RE_ISSUE: OnceLock<Regex> = OnceLock::new();
     static RE_REPO: OnceLock<Regex> = OnceLock::new();
 
     let re_blob = RE_BLOB.get_or_init(|| {
-        Regex::new(r"^https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+?)(?:#.*)?$").unwrap()
+        Regex::new(
+            r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/]+)/blob/([^/]+)/([^?#]+)(?:\?[^#]*)?(?:#.*)?$",
+        )
+        .unwrap()
     });
     let re_issue = RE_ISSUE.get_or_init(|| {
-        Regex::new(r"^https?://github\.com/([^/]+)/([^/]+)/(?:issues|pull)/(\d+)").unwrap()
+        Regex::new(r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/]+)/(?:issues|pull)/(\d+)")
+            .unwrap()
     });
     let re_repo = RE_REPO.get_or_init(|| {
-        Regex::new(r"^https?://github\.com/([^/]+)/([^/?#]+)/?$").unwrap()
+        Regex::new(r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/?#]+)/?$").unwrap()
     });
     (re_blob, re_issue, re_repo)
 }
@@ -892,27 +1043,96 @@ impl SourceAdapter for GitHubAdapter {
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
+        let raw_parsed = parse_raw_github_locator(locator);
+
         // Direct authenticated GitHub REST when token is resolved in SecretStore
+        let mut rest_err_saved: Option<anyhow::Error> = None;
         if let Some(token) = self.secrets.get_github_token().await {
             match self.open_via_rest(locator, line_range, &token).await {
                 Ok(opened) => return Ok(opened),
                 Err(rest_err) => {
-                    if self.gh_bin.is_none() {
+                    if self.gh_bin.is_none() && raw_parsed.is_none() {
                         return Err(rest_err);
                     }
+                    rest_err_saved = Some(rest_err);
                 }
             }
+        }
+
+        if let Some(parsed) = raw_parsed {
+            let mut errs: Vec<String> = Vec::new();
+            if let Some(e) = rest_err_saved {
+                errs.push(format!("rest: {}", e));
+            }
+            if self.gh_bin.is_some() {
+                let api_path = format!(
+                    "repos/{}/{}/contents/{}?ref={}",
+                    parsed.owner,
+                    parsed.repo,
+                    parsed.path.replace(' ', "%20"),
+                    parsed.git_ref.replace(' ', "%20")
+                );
+                match self
+                    .run_gh(&[
+                        "api",
+                        "-H",
+                        "Accept: application/vnd.github.raw+json",
+                        &api_path,
+                    ])
+                    .await
+                {
+                    Ok(raw) => {
+                        return Ok(Self::build_raw_file_response(
+                            locator,
+                            &parsed,
+                            &raw,
+                            line_range,
+                            "gh_cli",
+                        ));
+                    }
+                    Err(e) => errs.push(format!("gh_cli: {}", e)),
+                }
+            }
+            match self.http_get_raw(locator).await {
+                Ok(raw) => {
+                    return Ok(Self::build_raw_file_response(
+                        locator,
+                        &parsed,
+                        &raw,
+                        line_range,
+                        "raw_http",
+                    ));
+                }
+                Err(e) => errs.push(format!("raw_http: {}", e)),
+            }
+            return Err(anyhow!(
+                "failed to fetch raw GitHub file {}: {}",
+                locator,
+                errs.join(" | ")
+            ));
         }
 
         let (re_blob, re_issue, re_repo) = github_locator_regexes();
 
         if let Some(cap) = re_blob.captures(locator) {
-            let (owner, repo, git_ref, path) = (&cap[1], &cap[2], &cap[3], &cap[4]);
-            let api_path = format!("repos/{}/{}/contents/{}?ref={}", owner, repo, path, git_ref);
+            let (owner, repo, git_ref, path) = (
+                &cap[1],
+                &cap[2],
+                &cap[3],
+                cap[4].trim_start_matches('/'),
+            );
+            let api_path = format!(
+                "repos/{}/{}/contents/{}?ref={}",
+                owner,
+                repo,
+                path.replace(' ', "%20"),
+                git_ref.replace(' ', "%20")
+            );
             let raw = self
                 .run_gh(&["api", "-H", "Accept: application/vnd.github.raw+json", &api_path])
                 .await?;
-            let (sliced, range, total, depth) = slice_lines(&raw, line_range, 160);
+            let normalized = raw.replace("\r\n", "\n");
+            let (sliced, range, total, depth) = slice_lines(&normalized, line_range, 160);
             return Ok(OpenResponse {
                 locator: locator.to_string(),
                 canonical_key: canonicalize_locator(locator),
@@ -1018,5 +1238,201 @@ impl SourceAdapter for GitHubAdapter {
         }
 
         Err(anyhow!("unrecognized GitHub locator: {}", locator))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_parse_raw_github_locator_variants() {
+        let p1 = parse_raw_github_locator(
+            "https://raw.githubusercontent.com/acme/wrr/refs/heads/main/docs/05-sleep.md",
+        )
+        .expect("refs/heads raw URL");
+        assert_eq!(
+            p1,
+            RawGitHubLocator {
+                owner: "acme".into(),
+                repo: "wrr".into(),
+                git_ref: "main".into(),
+                path: "docs/05-sleep.md".into(),
+            }
+        );
+
+        let p2 = parse_raw_github_locator(
+            "https://raw.githubusercontent.com/acme/wrr/refs/tags/v0.2.4/README.md?token=abc#L10",
+        )
+        .expect("refs/tags raw URL with query & fragment");
+        assert_eq!(
+            p2,
+            RawGitHubLocator {
+                owner: "acme".into(),
+                repo: "wrr".into(),
+                git_ref: "v0.2.4".into(),
+                path: "README.md".into(),
+            }
+        );
+
+        let p3 = parse_raw_github_locator(
+            "https://raw.githubusercontent.com/acme/wrr/main/docs/my%20note.md?raw=1#section",
+        )
+        .expect("direct ref raw URL with percent-encoding");
+        assert_eq!(
+            p3,
+            RawGitHubLocator {
+                owner: "acme".into(),
+                repo: "wrr".into(),
+                git_ref: "main".into(),
+                path: "docs/my%20note.md".into(),
+            }
+        );
+
+        assert!(parse_raw_github_locator(
+            "https://raw.githubusercontent.com/acme/wrr/refs/heads/main/"
+        )
+        .is_none());
+        assert!(parse_raw_github_locator("https://github.com/acme/wrr").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_open_raw_github_via_rest_and_blob_with_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api_base = format!("http://{}", addr);
+
+        let md_body = "# Sleep Protocol\r\n\r\nUse `<owner>/<repo>` carefully:\r\n\r\n    fn sleep_ms<T>(v: T) {}\r\n";
+        let md_clone = md_body.to_string();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = md_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let req_low = req.to_ascii_lowercase();
+                    let has_raw_accept =
+                        req_low.contains("accept: application/vnd.github.raw+json");
+                    let has_auth = req_low.contains("authorization: bearer mock-gh-token");
+
+                    let (status, resp_body) = if has_auth
+                        && has_raw_accept
+                        && (target == "/repos/acme/wrr/contents/docs/05-sleep.md?ref=main"
+                            || target
+                                == "/repos/acme/wrr/contents/docs/my%20note.md?ref=v0.2.4")
+                    {
+                        ("200 OK", body)
+                    } else {
+                        (
+                            "404 Not Found",
+                            format!("unexpected target={} raw={} auth={}", target, has_raw_accept, has_auth),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut map = HashMap::new();
+        map.insert("GITHUB_TOKEN".to_string(), "mock-gh-token".to_string());
+        let secrets = SecretStore::from_in_memory(map);
+        let adapter = GitHubAdapter::with_api_base(secrets, &api_base, None);
+
+        let raw1 = adapter
+            .open(
+                "https://raw.githubusercontent.com/acme/wrr/refs/heads/main/docs/05-sleep.md?token=xyz#top",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw1.source, "github");
+        assert_eq!(raw1.metadata["kind"], serde_json::json!("raw_file"));
+        assert_eq!(raw1.metadata["provider"], serde_json::json!("github_rest"));
+        assert!(raw1.content.contains("<owner>/<repo>"));
+        assert!(raw1.content.contains("    fn sleep_ms<T>(v: T) {}"));
+        assert!(raw1.content.contains("\n\n"));
+
+        let raw2 = adapter
+            .open(
+                "https://raw.githubusercontent.com/acme/wrr/refs/tags/v0.2.4/docs/my%20note.md",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw2.source, "github");
+        assert_eq!(raw2.metadata["kind"], serde_json::json!("raw_file"));
+
+        let blob = adapter
+            .open(
+                "https://github.com/acme/wrr/blob/main/docs/05-sleep.md?plain=1#L1-L4",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(blob.source, "github");
+        assert_eq!(blob.metadata["kind"], serde_json::json!("blob"));
+        assert!(blob.content.contains("Sleep Protocol"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_http_get_raw_fallback_helper() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{}/raw.md", addr);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = "# Direct Raw\r\n\r\n    let x: Option<u8> = None;\r\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+        let adapter = GitHubAdapter::with_api_base(secrets, "http://127.0.0.1:1", None);
+        let raw = adapter.http_get_raw(&url).await.unwrap();
+        let parsed = RawGitHubLocator {
+            owner: "acme".into(),
+            repo: "wrr".into(),
+            git_ref: "main".into(),
+            path: "docs/05-sleep.md".into(),
+        };
+        let resp = GitHubAdapter::build_raw_file_response(
+            "https://raw.githubusercontent.com/acme/wrr/main/docs/05-sleep.md",
+            &parsed,
+            &raw,
+            None,
+            "raw_http",
+        );
+        assert_eq!(resp.source, "github");
+        assert_eq!(resp.metadata["kind"], serde_json::json!("raw_file"));
+        assert_eq!(resp.metadata["provider"], serde_json::json!("raw_http"));
+        assert!(resp.content.contains("    let x: Option<u8> = None;"));
+
+        srv.abort();
     }
 }

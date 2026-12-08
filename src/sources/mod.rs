@@ -453,17 +453,19 @@ impl SourceRegistry {
     }
 
     /// Universal locator opener: dispatches structured vertical adapters FIRST
-    /// (Obsidian, Linear, Packages, Academic 4D, GitHub, Composio Reddit) before falling back
-    /// to the 3-stage HTTP -> Exa `/contents` -> Composio Firecrawl waterfall.
+    /// (Obsidian, Linear, Packages, GitHub, Academic 4D, Composio Reddit / TikHub Reddit)
+    /// before falling back to the 3-stage HTTP -> Exa `/contents` -> Composio Firecrawl waterfall.
     pub async fn open_locator(
         &self,
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
         let loc = locator.trim();
-        if std::path::Path::new(loc).is_absolute()
-            || loc.starts_with("obsidian://")
-            || loc.ends_with(".md")
+        let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
+        if !is_http_url
+            && (std::path::Path::new(loc).is_absolute()
+                || loc.starts_with("obsidian://")
+                || loc.ends_with(".md"))
         {
             if let Some(obs) = self.get("obsidian_qmd") {
                 return obs.open(loc, line_range).await;
@@ -479,10 +481,12 @@ impl SourceRegistry {
                 return pkg.open(loc, line_range).await;
             }
         }
-        if loc.contains("github.com/") {
+        let mut upstream_errors: Vec<String> = Vec::new();
+        if loc.contains("github.com/") || loc.contains("raw.githubusercontent.com/") {
             if let Some(gh) = self.get("github") {
-                if let Ok(res) = gh.open(loc, line_range).await {
-                    return Ok(res);
+                match gh.open(loc, line_range).await {
+                    Ok(res) => return Ok(res),
+                    Err(e) => upstream_errors.push(format!("github: {}", e)),
                 }
             }
         }
@@ -495,13 +499,40 @@ impl SourceRegistry {
         }
         if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
             if let Some(reddit) = self.get("composio:reddit") {
-                if let Ok(res) = reddit.open(loc, line_range).await {
-                    return Ok(res);
+                match reddit.open(loc, line_range).await {
+                    Ok(res) => return Ok(res),
+                    Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
+                }
+            }
+            if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
+                match tikhub_reddit.open(loc, line_range).await {
+                    Ok(res) => return Ok(res),
+                    Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
                 }
             }
         }
-        if loc.starts_with("http://") || loc.starts_with("https://") {
-            return self.open_http_or_exa(loc, line_range).await;
+        if is_http_url {
+            return match self.open_http_or_exa(loc, line_range).await {
+                Ok(res) => Ok(res),
+                Err(http_err) => {
+                    if upstream_errors.is_empty() {
+                        Err(http_err)
+                    } else {
+                        Err(anyhow!(
+                            "{}; upstream errors: {}",
+                            http_err,
+                            upstream_errors.join(" | ")
+                        ))
+                    }
+                }
+            };
+        }
+        if !upstream_errors.is_empty() {
+            return Err(anyhow!(
+                "failed to open '{}'; upstream errors: {}",
+                locator,
+                upstream_errors.join(" | ")
+            ));
         }
         // Fallback: try obsidian relative path
         if let Some(obs) = self.get("obsidian_qmd") {
@@ -511,7 +542,8 @@ impl SourceRegistry {
     }
 
     /// 3-stage web page reader waterfall:
-    ///   - Stage 1: direct HTTP fetch (immediate success if cleaned text >= 240 chars; keep fallback if >= 180 chars)
+    ///   - Stage 1: direct HTTP fetch (plain-text/Markdown returned untouched whenever non-empty;
+    ///     HTML immediate success if cleaned text >= 240 chars, keep fallback if >= 180 chars)
     ///   - Stage 2: paid `exa` `/contents` (`ExaDirectAdapter::open()`)
     ///   - Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
     ///     Stages 1 & 2 failed or yielded insufficient content (< 180 chars)
@@ -526,36 +558,82 @@ impl SourceRegistry {
         if let Ok(resp) = self.http.get(url).send().await {
             if resp.status().is_success() {
                 let final_url = resp.url().to_string();
+                let content_type_header = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let mime = content_type_header
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 let raw = resp.text().await.unwrap_or_default();
-                let title = extract_html_title(&raw).unwrap_or_else(|| final_url.clone());
-                let text = html_to_clean_text(&raw);
-                if text.len() >= 180 {
-                    let (sliced, actual_range, total_lines, depth) =
-                        slice_lines(&text, line_range, 160);
-                    let opened = OpenResponse {
-                        locator: url.to_string(),
-                        canonical_key: canonicalize_locator(url),
-                        source: "http_fetch".to_string(),
-                        title,
-                        tier: EvidenceTier::Primary,
-                        read_depth: depth,
-                        line_range: Some(actual_range),
-                        total_lines,
-                        content: sliced,
-                        vault_zone: None,
-                        vault_status: None,
-                        wikilinks: Vec::new(),
-                        backlinks: Vec::new(),
-                        extracted_leads: Vec::new(),
-                        metadata: serde_json::Value::Null,
-                        published_at: None,
-                        updated_at: None,
-                        observed_at: now_rfc3339(),
-                    };
-                    if text.len() >= 240 {
-                        return Ok(opened);
+
+                if is_plain_text_or_markdown_response(&mime, url, &final_url, &raw) {
+                    let text = raw.replace("\r\n", "\n");
+                    if !text.trim().is_empty() {
+                        let title = extract_markdown_heading_title(&text)
+                            .unwrap_or_else(|| final_url.clone());
+                        let (sliced, actual_range, total_lines, depth) =
+                            slice_lines(&text, line_range, 160);
+                        return Ok(OpenResponse {
+                            locator: url.to_string(),
+                            canonical_key: canonicalize_locator(url),
+                            source: "http_fetch".to_string(),
+                            title,
+                            tier: EvidenceTier::Primary,
+                            read_depth: depth,
+                            line_range: Some(actual_range),
+                            total_lines,
+                            content: sliced,
+                            vault_zone: None,
+                            vault_status: None,
+                            wikilinks: Vec::new(),
+                            backlinks: Vec::new(),
+                            extracted_leads: Vec::new(),
+                            metadata: serde_json::json!({
+                                "content_type": if mime.is_empty() { "text/plain" } else { mime.as_str() },
+                                "plain_text": true
+                            }),
+                            published_at: None,
+                            updated_at: None,
+                            observed_at: now_rfc3339(),
+                        });
                     }
-                    http_fallback = Some(opened);
+                } else {
+                    let title = extract_html_title(&raw).unwrap_or_else(|| final_url.clone());
+                    let text = html_to_clean_text(&raw);
+                    if text.len() >= 180 {
+                        let (sliced, actual_range, total_lines, depth) =
+                            slice_lines(&text, line_range, 160);
+                        let opened = OpenResponse {
+                            locator: url.to_string(),
+                            canonical_key: canonicalize_locator(url),
+                            source: "http_fetch".to_string(),
+                            title,
+                            tier: EvidenceTier::Primary,
+                            read_depth: depth,
+                            line_range: Some(actual_range),
+                            total_lines,
+                            content: sliced,
+                            vault_zone: None,
+                            vault_status: None,
+                            wikilinks: Vec::new(),
+                            backlinks: Vec::new(),
+                            extracted_leads: Vec::new(),
+                            metadata: serde_json::Value::Null,
+                            published_at: None,
+                            updated_at: None,
+                            observed_at: now_rfc3339(),
+                        };
+                        if text.len() >= 240 {
+                            return Ok(opened);
+                        }
+                        http_fallback = Some(opened);
+                    }
                 }
             }
         }
@@ -623,6 +701,77 @@ pub fn extract_html_title(html: &str) -> Option<String> {
         .and_then(|c| c.get(1))
         .map(|m| collapse_ws(m.as_str()))
         .filter(|s| !s.is_empty())
+}
+
+fn looks_like_html_document(raw: &str) -> bool {
+    let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let prefix: String = trimmed
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
+}
+
+fn has_plain_text_url_extension(url: &str) -> bool {
+    const PLAIN_EXTS: &[&str] = &[
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".rs",
+        ".py",
+        ".sh",
+        ".patch",
+    ];
+    let path = url::Url::parse(url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| {
+            url.split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        });
+    PLAIN_EXTS.iter().any(|ext| path.ends_with(ext))
+}
+
+fn is_plain_text_or_markdown_response(
+    mime: &str,
+    requested_url: &str,
+    final_url: &str,
+    raw: &str,
+) -> bool {
+    if looks_like_html_document(raw) {
+        return false;
+    }
+    let is_plain_mime = matches!(mime, "text/plain" | "text/markdown" | "text/x-markdown");
+    is_plain_mime
+        || has_plain_text_url_extension(final_url)
+        || has_plain_text_url_extension(requested_url)
+}
+
+fn extract_markdown_heading_title(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            if let Some(rest) = trimmed.strip_prefix("# ") {
+                let title = rest.trim();
+                if !title.is_empty() {
+                    return Some(title.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn html_to_clean_text(html: &str) -> String {
@@ -700,4 +849,303 @@ pub fn extract_outbound_leads(raw: &str, self_locator: Option<&str>) -> Vec<Stri
     gh_leads.extend(other_leads);
     gh_leads.truncate(24);
     gh_leads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct StubAdapter {
+        id: &'static str,
+        open_result: std::sync::Mutex<Option<Result<OpenResponse>>>,
+    }
+
+    impl StubAdapter {
+        fn ok(id: &'static str, title: &str, content: &str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                open_result: std::sync::Mutex::new(Some(Ok(OpenResponse {
+                    locator: "stub".to_string(),
+                    canonical_key: "stub".to_string(),
+                    source: id.to_string(),
+                    title: title.to_string(),
+                    tier: EvidenceTier::Primary,
+                    read_depth: ReadDepth::FullText,
+                    line_range: Some((1, 1)),
+                    total_lines: 1,
+                    content: content.to_string(),
+                    vault_zone: None,
+                    vault_status: None,
+                    wikilinks: Vec::new(),
+                    backlinks: Vec::new(),
+                    extracted_leads: Vec::new(),
+                    metadata: serde_json::Value::Null,
+                    published_at: None,
+                    updated_at: None,
+                    observed_at: now_rfc3339(),
+                }))),
+            })
+        }
+
+        fn err(id: &'static str, msg: &str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                open_result: std::sync::Mutex::new(Some(Err(anyhow!("{}", msg)))),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SourceAdapter for StubAdapter {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn display_name(&self) -> &str {
+            self.id
+        }
+        fn dialect_hint(&self) -> &str {
+            ""
+        }
+        async fn search(&self, _query: &str, _max_results: usize) -> Result<Vec<EvidenceItem>> {
+            Ok(Vec::new())
+        }
+        async fn open(
+            &self,
+            _locator: &str,
+            _line_range: Option<(usize, usize)>,
+        ) -> Result<OpenResponse> {
+            self.open_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(anyhow!("stub exhausted")))
+        }
+    }
+
+    #[test]
+    fn test_plain_text_detection_and_markdown_title() {
+        assert!(is_plain_text_or_markdown_response(
+            "text/markdown",
+            "https://example.com/doc",
+            "https://example.com/doc",
+            "# Hello\nworld"
+        ));
+        assert!(is_plain_text_or_markdown_response(
+            "text/x-markdown",
+            "https://example.com/doc",
+            "https://example.com/doc",
+            "plain body"
+        ));
+        assert!(is_plain_text_or_markdown_response(
+            "application/octet-stream",
+            "https://example.com/Cargo.toml?raw=1#top",
+            "https://example.com/Cargo.toml?raw=1#top",
+            "[package]\nname = \"wrr\""
+        ));
+        assert!(!is_plain_text_or_markdown_response(
+            "text/plain",
+            "https://example.com/README.md",
+            "https://example.com/README.md",
+            "  <!DOCTYPE html><html><body>not markdown</body></html>"
+        ));
+        assert!(!is_plain_text_or_markdown_response(
+            "text/markdown",
+            "https://example.com/README.md",
+            "https://example.com/README.md",
+            "\u{feff}<html><body>html page</body></html>"
+        ));
+
+        assert_eq!(
+            extract_markdown_heading_title("```sh\n# ignored comment\n```\n# Real Title\nbody"),
+            Some("Real Title".to_string())
+        );
+        assert_eq!(extract_markdown_heading_title("## Subheading\nbody"), None);
+    }
+
+    #[tokio::test]
+    async fn test_open_locator_remote_md_not_hijacked_and_preserves_plain_text() {
+        let exa_calls = Arc::new(AtomicUsize::new(0));
+        let exa_c = exa_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let exa_c = exa_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+
+                    let (status, ct, body) = if target == "/docs/short.md" {
+                        (
+                            "200 OK",
+                            "text/markdown; charset=utf-8",
+                            "# Short Guide\r\n\r\nUse <token> here:\r\n    let v: Vec<u8> = vec![];\r\n"
+                                .to_string(),
+                        )
+                    } else if target == "/files/config.toml" {
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            "[server]\r\nport = 8080\r\n".to_string(),
+                        )
+                    } else if target == "/html_disguised.md" {
+                        let long = "Long rendered HTML paragraph text for verification. ".repeat(8);
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            format!(
+                                "<!DOCTYPE html><html><head><title>HTML Page</title></head><body><p>{}</p></body></html>",
+                                long
+                            ),
+                        )
+                    } else if target.starts_with("/exa/") {
+                        exa_c.fetch_add(1, Ordering::SeqCst);
+                        ("500 Internal Server Error", "application/json", "{}".to_string())
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        ct,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_vault = tempfile::tempdir().unwrap();
+        let mut secret_map = HashMap::new();
+        secret_map.insert("EXA_API_KEY".to_string(), "mock-exa-key".to_string());
+        let secrets = SecretStore::from_in_memory(secret_map);
+        let remote = RemoteHubClient::disabled(secrets.clone());
+        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::with_vault_root_and_remote(
+            Some(tmp_vault.path().to_path_buf()),
+            remote.clone(),
+        ));
+        let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
+        let exa = Arc::new(
+            exa::ExaDirectAdapter::with_api_base(secrets.clone(), format!("{}/exa", base))
+                .with_mcporter_fallback(false),
+        );
+        let registry = SourceRegistry::build_with_components(
+            secrets,
+            HashMap::new(),
+            remote,
+            obs,
+            composio,
+            exa,
+        );
+
+        // 1. Remote .md URL (< 180 chars) is NOT hijacked by Obsidian and preserves raw text without Exa call
+        let md_url = format!("{}/docs/short.md", base);
+        let r_md = registry.open_locator(&md_url, None).await.unwrap();
+        assert_eq!(r_md.source, "http_fetch");
+        assert_eq!(r_md.title, "Short Guide");
+        assert!(r_md.content.contains("Use <token> here:"));
+        assert!(r_md.content.contains("    let v: Vec<u8> = vec![];"));
+        assert!(r_md.content.contains("\n\n"));
+        assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Remote .toml URL with generic Content-Type uses extension match & falls back title to final_url
+        let toml_url = format!("{}/files/config.toml", base);
+        let r_toml = registry.open_locator(&toml_url, None).await.unwrap();
+        assert_eq!(r_toml.source, "http_fetch");
+        assert_eq!(r_toml.title, toml_url);
+        assert_eq!(r_toml.content, "[server]\nport = 8080");
+        assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+
+        // 3. HTML document served at a .md path still runs HTML cleaner
+        let html_url = format!("{}/html_disguised.md", base);
+        let r_html = registry.open_locator(&html_url, None).await.unwrap();
+        assert_eq!(r_html.source, "http_fetch");
+        assert_eq!(r_html.title, "HTML Page");
+        assert!(!r_html.content.contains("<p>"));
+
+        // 4. Local relative .md path still routes to obsidian_qmd (not HTTP)
+        let local_err = registry
+            .open_locator("does_not_exist.md", None)
+            .await
+            .unwrap_err();
+        assert!(!local_err.to_string().contains("failed to fetch primary document"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_locator_reddit_fallback_chain() {
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+        let remote = RemoteHubClient::disabled(secrets.clone());
+        let mut reg = SourceRegistry::with_remote_hub(secrets.clone(), HashMap::new(), remote);
+
+        // Case 1: composio:reddit fails -> tikhub-reddit succeeds
+        let c_fail: Arc<dyn SourceAdapter> =
+            StubAdapter::err("composio:reddit", "composio reddit auth expired");
+        let t_ok: Arc<dyn SourceAdapter> =
+            StubAdapter::ok("tikhub-reddit", "TikHub Thread", "Fallback thread body");
+        reg.by_id.insert("composio:reddit".to_string(), c_fail);
+        reg.by_id.insert("tikhub-reddit".to_string(), t_ok);
+
+        let ok_res = reg
+            .open_locator(
+                "https://www.reddit.com/r/rust/comments/abc123/async_patterns/",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.source, "tikhub-reddit");
+        assert_eq!(ok_res.content, "Fallback thread body");
+
+        // Case 2: composio:reddit fails, tikhub-reddit fails, HTTP fallback also fails -> upstream errors surfaced
+        let c_fail2: Arc<dyn SourceAdapter> =
+            StubAdapter::err("composio:reddit", "composio 401 unauthorized");
+        let t_fail2: Arc<dyn SourceAdapter> =
+            StubAdapter::err("tikhub-reddit", "tikhub rate limited");
+        reg.by_id.insert("composio:reddit".to_string(), c_fail2);
+        reg.by_id.insert("tikhub-reddit".to_string(), t_fail2);
+
+        // Bind then drop listener to get a guaranteed closed loopback port (zero external network)
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let err = reg
+            .open_locator(
+                &format!(
+                    "http://127.0.0.1:{}/reddit.com/r/rust/comments/abc123/async_patterns/",
+                    closed_port
+                ),
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("composio:reddit: composio 401 unauthorized"),
+            "missing composio error in: {}",
+            msg
+        );
+        assert!(
+            msg.contains("tikhub-reddit: tikhub rate limited"),
+            "missing tikhub error in: {}",
+            msg
+        );
+    }
 }

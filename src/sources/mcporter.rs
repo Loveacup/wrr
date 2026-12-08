@@ -1,3 +1,4 @@
+use super::composio::ComposioRedditAdapter;
 use super::{slice_lines, SourceAdapter};
 use crate::profile::{resolve_binary_or_name, resolved_mcporter_catalog_path};
 use crate::secrets::sanitize_child_env;
@@ -8,6 +9,7 @@ use crate::types::{
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::process::Command;
 
@@ -49,7 +51,212 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
             stderr.chars().take(200).collect::<String>()
         ));
     }
-    serde_json::from_str(stdout.trim()).or_else(|_| Ok(json!({ "raw_text": stdout.trim() })))
+    let val: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|_| json!({ "raw_text": stdout.trim() }));
+    validate_mcporter_response(tool_ref, val)
+}
+
+fn has_non_empty_result_list(val: &Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match val {
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => {
+            for key in [
+                "results",
+                "items",
+                "videos",
+                "posts",
+                "children",
+                "edges",
+                "postsInfoByIds",
+                "trees",
+                "comments",
+            ] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    if !arr.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            if let Some(data) = map.get("data") {
+                if has_non_empty_result_list(data, depth + 1) {
+                    return true;
+                }
+            }
+            if depth > 0 {
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "detail" | "errors" | "error" | "telemetry" | "events" | "params"
+                    ) {
+                        continue;
+                    }
+                    if has_non_empty_result_list(v, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn detect_pydantic_detail_error(val: &Value) -> Option<String> {
+    let arr = val
+        .get("detail")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.pointer("/detail/detail").and_then(|v| v.as_array()))?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for entry in arr.iter().take(3) {
+        if let Some(obj) = entry.as_object() {
+            let err_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let msg = obj.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+            if !err_type.is_empty() || !msg.is_empty() || obj.contains_key("loc") {
+                let loc = obj
+                    .get("loc")
+                    .and_then(|v| v.as_array())
+                    .map(|l| {
+                        l.iter()
+                            .filter_map(|x| x.as_str().map(String::from).or_else(|| Some(x.to_string())))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .unwrap_or_default();
+                let mut desc = String::new();
+                if !err_type.is_empty() {
+                    desc.push_str(err_type);
+                }
+                if !loc.is_empty() {
+                    if !desc.is_empty() {
+                        desc.push(' ');
+                    }
+                    desc.push_str(&format!("[{}]", loc));
+                }
+                if !msg.is_empty() {
+                    if !desc.is_empty() {
+                        desc.push_str(": ");
+                    }
+                    desc.push_str(msg);
+                }
+                if !desc.is_empty() {
+                    parts.push(desc);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn detect_mcp_json_error(val: &Value) -> Option<String> {
+    let map = val.as_object()?;
+
+    if let Some(err_val) = map.get("error") {
+        let has_err = match err_val {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::String(s) => {
+                let t = s.trim();
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("null")
+                    && !t.eq_ignore_ascii_case("none")
+                    && !t.eq_ignore_ascii_case("false")
+                    && !t.eq_ignore_ascii_case("ok")
+            }
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        };
+        if has_err {
+            let err_str = err_val
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| err_val.to_string());
+            let msg = map
+                .get("message")
+                .or_else(|| map.get("msg"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let detail = detect_pydantic_detail_error(val);
+            let mut summary = err_str;
+            if let Some(m) = msg {
+                summary.push_str(&format!(": {}", m));
+            }
+            if let Some(d) = detail {
+                summary.push_str(&format!(" ({})", d));
+            }
+            return Some(summary.chars().take(280).collect());
+        }
+    }
+
+    if let Some(detail_err) = detect_pydantic_detail_error(val) {
+        return Some(format!("validation detail: {}", detail_err).chars().take(280).collect());
+    }
+
+    if let Some(code) = map.get("code").and_then(|v| v.as_i64()) {
+        if code >= 400 && !has_non_empty_result_list(val, 0) {
+            let msg = map
+                .get("message")
+                .or_else(|| map.get("msg"))
+                .or_else(|| map.get("detail"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("upstream error");
+            return Some(
+                format!("code={}: {}", code, msg)
+                    .chars()
+                    .take(280)
+                    .collect(),
+            );
+        }
+    }
+
+    None
+}
+
+/// Validates an MCP JSON response from `mcporter`, rejecting `isError: true`,
+/// non-empty `"error"` fields, Pydantic validation `"detail"` arrays, or
+/// numeric `"code" >= 400` without result lists.
+pub fn validate_mcporter_response(tool_ref: &str, val: Value) -> Result<Value> {
+    if val.get("isError") == Some(&Value::Bool(true)) {
+        let snippet: String = extract_mcp_text(&val).chars().take(240).collect();
+        return Err(anyhow!(
+            "mcporter {} returned isError=true: {}",
+            tool_ref,
+            snippet
+        ));
+    }
+
+    if let Some(reason) = detect_mcp_json_error(&val) {
+        return Err(anyhow!("mcporter {} failed: {}", tool_ref, reason));
+    }
+
+    if val.get("content").is_some() || val.get("raw_text").is_some() {
+        let text = extract_mcp_text(&val);
+        if let Ok(inner) = serde_json::from_str::<Value>(text.trim()) {
+            if let Some(reason) = detect_mcp_json_error(&inner) {
+                return Err(anyhow!("mcporter {} failed: {}", tool_ref, reason));
+            }
+        }
+    }
+
+    Ok(val)
+}
+
+fn extract_mcp_json(val: &Value) -> Value {
+    let text = extract_mcp_text(val);
+    serde_json::from_str(text.trim()).unwrap_or_else(|_| val.clone())
 }
 
 fn extract_mcp_text(val: &Value) -> String {
@@ -343,21 +550,198 @@ impl TikHubAdapter {
             id: "tikhub-youtube",
             display_name: "TikHub YouTube (Paid Primary Social)",
             dialect_hint: "Paid primary social search workhorse for YouTube talks, conference videos, creator reviews, and engineering demos; prioritize alongside composio:youtube.",
-            tool_ref: "tikhub-youtube.youtube_web_search_video",
+            tool_ref: "tikhub-youtube.youtube_web_v2_get_general_search_v2",
             platform_base: "https://www.youtube.com/watch?v=",
         }
     }
 
-    fn build_args(&self, query: &str) -> Value {
+    pub fn tool_ref(&self) -> &str {
+        self.tool_ref
+    }
+
+    pub fn build_args(&self, query: &str) -> Value {
         match self.id {
             "tikhub-xiaohongshu" => json!({ "keyword": query, "page": 1 }),
             "tikhub-bilibili" => json!({ "keyword": query, "order": "totalrank", "page": 1, "page_size": 5 }),
             "tikhub-zhihu" => json!({ "keyword": query, "limit": "5" }),
-            "tikhub-reddit" => json!({ "query": query, "sort": "relevance" }),
+            "tikhub-reddit" => json!({ "query": query, "sort": "RELEVANCE" }),
             "tikhub-twitter" => json!({ "keyword": query, "search_type": "Top" }),
-            "tikhub-youtube" => json!({ "search_query": query }),
+            "tikhub-youtube" => json!({ "keyword": query }),
             _ => json!({ "keyword": query }),
         }
+    }
+
+    pub fn parse_search_payload(&self, val: &Value, max_results: usize) -> Vec<EvidenceItem> {
+        let parsed = extract_mcp_json(val);
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        collect_social_items(
+            &parsed,
+            self.id,
+            self.platform_base,
+            &mut items,
+            &mut seen,
+            max_results,
+        );
+        items
+    }
+
+    pub fn parse_reddit_open_response(
+        locator: &str,
+        fullname: &str,
+        fallback_subreddit: Option<&str>,
+        details: Option<&Value>,
+        comments: Option<&Value>,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let post_obj = details.and_then(find_tikhub_reddit_post);
+        let comment_post_obj = comments.and_then(|c| {
+            c.pointer("/data/postInfoById")
+                .or_else(|| c.get("postInfoById"))
+        });
+
+        let title = post_obj
+            .and_then(|p| {
+                p.get("postTitle")
+                    .or_else(|| p.get("title"))
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| {
+                comment_post_obj.and_then(|p| {
+                    p.get("postTitle")
+                        .or_else(|| p.get("title"))
+                        .and_then(|v| v.as_str())
+                })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(locator)
+            .to_string();
+
+        let subreddit = post_obj
+            .and_then(extract_reddit_subreddit)
+            .or_else(|| comment_post_obj.and_then(extract_reddit_subreddit))
+            .or_else(|| {
+                fallback_subreddit.map(|s| {
+                    if s.starts_with("r/") {
+                        s.to_string()
+                    } else {
+                        format!("r/{}", s)
+                    }
+                })
+            });
+
+        let author = post_obj.and_then(extract_reddit_author);
+        let score = post_obj
+            .and_then(|p| p.get("score").or_else(|| p.get("ups")).and_then(|v| v.as_i64()));
+        let comment_count = post_obj
+            .and_then(|p| {
+                p.get("commentCount")
+                    .or_else(|| p.get("num_comments"))
+                    .and_then(|v| v.as_u64())
+            })
+            .or_else(|| {
+                comment_post_obj.and_then(|p| {
+                    p.get("commentCount")
+                        .or_else(|| p.get("num_comments"))
+                        .and_then(|v| v.as_u64())
+                })
+            });
+
+        let published_at = post_obj
+            .and_then(|p| {
+                p.get("createdAt")
+                    .or_else(|| p.get("created_at"))
+                    .and_then(|v| v.as_str())
+            })
+            .and_then(|raw| normalize_partial_timestamp(Some(raw)));
+
+        let updated_at = post_obj
+            .and_then(|p| {
+                p.get("editedAt")
+                    .or_else(|| p.get("updated_at"))
+                    .and_then(|v| v.as_str())
+            })
+            .and_then(|raw| normalize_partial_timestamp(Some(raw)));
+
+        let post_body = post_obj.and_then(extract_reddit_body);
+
+        let mut comment_lines: Vec<String> = Vec::new();
+        if let Some(cval) = comments {
+            collect_tikhub_reddit_comments(cval, &mut comment_lines, 80);
+        }
+
+        let mut sections: Vec<String> = Vec::new();
+        let has_real_title = title != locator;
+        if has_real_title {
+            sections.push(format!("# {}", title));
+        }
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(ref sub) = subreddit {
+            meta_parts.push(format!("Subreddit: {}", sub));
+        }
+        if let Some(ref auth) = author {
+            meta_parts.push(format!("Author: u/{}", auth));
+        }
+        if let Some(sc) = score {
+            meta_parts.push(format!("Score: {}", sc));
+        }
+        if let Some(cc) = comment_count {
+            meta_parts.push(format!("Comments: {}", cc));
+        }
+        if !meta_parts.is_empty() && (has_real_title || post_body.is_some() || !comment_lines.is_empty()) {
+            sections.push(meta_parts.join(" | "));
+        }
+
+        if let Some(body) = post_body {
+            sections.push(body);
+        }
+
+        if !comment_lines.is_empty() {
+            sections.push(format!("## Comments ({})", comment_lines.len()));
+            sections.push(comment_lines.join("\n"));
+        }
+
+        let full = sections.join("\n\n");
+        if full.trim().is_empty() {
+            return Err(anyhow!(
+                "tikhub-reddit returned empty post details and comments for {}",
+                locator
+            ));
+        }
+
+        let (sliced, range, total, read_depth) = slice_lines(&full, line_range, 160);
+        Ok(OpenResponse {
+            locator: locator.to_string(),
+            canonical_key: canonicalize_locator(locator),
+            source: "tikhub-reddit".to_string(),
+            title,
+            tier: EvidenceTier::Primary,
+            read_depth,
+            line_range: Some(range),
+            total_lines: total,
+            content: sliced,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: json!({
+                "provider": "tikhub-reddit",
+                "post_id": fullname,
+                "tools": [
+                    "reddit_app_fetch_post_details",
+                    "reddit_app_fetch_post_comments"
+                ],
+                "subreddit": subreddit,
+                "score": score,
+                "comment_count": comment_count,
+            }),
+            published_at,
+            updated_at,
+            observed_at: now_rfc3339(),
+        })
     }
 }
 
@@ -377,31 +761,232 @@ impl SourceAdapter for TikHubAdapter {
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
         let resp = run_mcporter_call(self.tool_ref, self.build_args(query)).await?;
-        let text = extract_mcp_text(&resp);
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(resp);
+        Ok(self.parse_search_payload(&resp, max_results))
+    }
 
-        let mut items = Vec::new();
-        collect_social_items(&parsed, self.id, self.platform_base, &mut items, max_results);
-        if items.is_empty() && !text.trim().is_empty() {
-            let item = EvidenceItem::new(
-                self.id,
-                format!("{}?q={}", self.platform_base, query.replace(' ', "+")),
-                format!("{} search results for {}", self.display_name, query),
-                text.chars().take(480).collect::<String>(),
-                EvidenceTier::Primary,
-                ReadDepth::SnippetOnly,
-            );
-            items.push(item);
+    async fn open(
+        &self,
+        locator: &str,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        if self.id != "tikhub-reddit" {
+            return Err(anyhow!(
+                "source '{}' does not implement direct open()",
+                self.id
+            ));
         }
-        Ok(items)
+        let Some((post_id, subreddit)) = ComposioRedditAdapter::extract_reddit_post_id(locator)
+        else {
+            return Err(anyhow!("not a Reddit post URL: {}", locator));
+        };
+        let normalized_id = post_id.to_ascii_lowercase();
+        let fullname = if normalized_id.starts_with("t3_") {
+            normalized_id
+        } else {
+            format!("t3_{}", normalized_id)
+        };
+
+        let (details_res, comments_res) = tokio::join!(
+            run_mcporter_call(
+                "tikhub-reddit.reddit_app_fetch_post_details",
+                json!({ "post_id": fullname }),
+            ),
+            run_mcporter_call(
+                "tikhub-reddit.reddit_app_fetch_post_comments",
+                json!({ "post_id": fullname }),
+            ),
+        );
+
+        let details_val = details_res.as_ref().ok().map(extract_mcp_json);
+        let comments_val = comments_res.as_ref().ok().map(extract_mcp_json);
+
+        if details_val.is_none() && comments_val.is_none() {
+            let d_err = details_res
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string());
+            let c_err = comments_res
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string());
+            return Err(anyhow!(
+                "tikhub-reddit open failed for {} (details: {}; comments: {})",
+                locator,
+                d_err,
+                c_err
+            ));
+        }
+
+        Self::parse_reddit_open_response(
+            locator,
+            &fullname,
+            subreddit.as_deref(),
+            details_val.as_ref(),
+            comments_val.as_ref(),
+            line_range,
+        )
     }
 }
 
-fn collect_social_items(
+fn extract_content_field_text(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Object(map) => {
+            for key in ["markdown", "preview", "text", "html"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_tikhub_reddit_post(val: &Value) -> Option<&Value> {
+    val.pointer("/data/postsInfoByIds/0")
+        .or_else(|| val.pointer("/postsInfoByIds/0"))
+        .or_else(|| val.pointer("/data/post"))
+        .or_else(|| val.get("post"))
+        .or_else(|| {
+            let d = val.get("data")?;
+            if d.get("postTitle").is_some()
+                || d.get("title").is_some()
+                || d.get("content").is_some()
+                || d.get("selftext").is_some()
+            {
+                Some(d)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if val.get("postTitle").is_some()
+                || val.get("title").is_some()
+                || val.get("content").is_some()
+                || val.get("selftext").is_some()
+            {
+                Some(val)
+            } else {
+                None
+            }
+        })
+}
+
+fn extract_reddit_subreddit(obj: &Value) -> Option<String> {
+    if let Some(sub) = obj.get("subreddit") {
+        if let Some(s) = sub.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(if s.starts_with("r/") {
+                s.to_string()
+            } else {
+                format!("r/{}", s)
+            });
+        }
+        if let Some(prefixed) = sub
+            .get("prefixedName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(prefixed.to_string());
+        }
+        if let Some(name) = sub
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(if name.starts_with("r/") {
+                name.to_string()
+            } else {
+                format!("r/{}", name)
+            });
+        }
+    }
+    None
+}
+
+fn extract_reddit_author(obj: &Value) -> Option<String> {
+    obj.pointer("/authorInfo/name")
+        .or_else(|| obj.get("author"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn extract_reddit_body(obj: &Value) -> Option<String> {
+    if let Some(content) = obj.get("content") {
+        if let Some(txt) = extract_content_field_text(content) {
+            return Some(txt);
+        }
+    }
+    for key in ["selftext", "body", "text", "description"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn collect_tikhub_reddit_comments(val: &Value, out: &mut Vec<String>, max_comments: usize) {
+    let trees = val
+        .pointer("/data/postInfoById/commentForest/trees")
+        .or_else(|| val.pointer("/postInfoById/commentForest/trees"))
+        .or_else(|| val.pointer("/data/commentForest/trees"))
+        .or_else(|| val.pointer("/data/comments"))
+        .or_else(|| val.get("comments"))
+        .and_then(|v| v.as_array());
+
+    if let Some(arr) = trees {
+        for entry in arr {
+            if out.len() >= max_comments {
+                break;
+            }
+            let depth = entry
+                .get("depth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let node = match entry.get("node") {
+                Some(Value::Object(_)) => entry.get("node").unwrap(),
+                Some(Value::Null) => continue,
+                _ => entry,
+            };
+            let Some(body) = extract_reddit_body(node) else {
+                continue;
+            };
+            let author = extract_reddit_author(node).unwrap_or_else(|| "redditor".to_string());
+            let score = node.get("score").and_then(|v| v.as_i64());
+            let indent = "  ".repeat(depth.min(4));
+            let line = match score {
+                Some(sc) => format!("{}- u/{} (score={}): {}", indent, author, sc, body),
+                None => format!("{}- u/{}: {}", indent, author, body),
+            };
+            out.push(line);
+        }
+    }
+}
+
+pub fn collect_social_items(
     val: &Value,
     source_id: &str,
     platform_base: &str,
     out: &mut Vec<EvidenceItem>,
+    seen: &mut HashSet<String>,
     max_results: usize,
 ) {
     if out.len() >= max_results {
@@ -410,7 +995,7 @@ fn collect_social_items(
     match val {
         Value::Array(arr) => {
             for elem in arr {
-                collect_social_items(elem, source_id, platform_base, out, max_results);
+                collect_social_items(elem, source_id, platform_base, out, seen, max_results);
                 if out.len() >= max_results {
                     break;
                 }
@@ -418,57 +1003,334 @@ fn collect_social_items(
         }
         Value::Object(map) => {
             let title = map
-                .get("title")
+                .get("postTitle")
+                .or_else(|| map.get("title"))
                 .or_else(|| map.get("display_title"))
                 .or_else(|| map.get("full_text"))
                 .or_else(|| map.get("text"))
-                .and_then(|v| v.as_str());
-            let url = map
-                .get("url")
-                .or_else(|| map.get("arcurl"))
-                .or_else(|| map.get("permalink"))
                 .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| {
-                    map.get("bvid")
-                        .or_else(|| map.get("video_id"))
-                        .or_else(|| map.get("note_id"))
-                        .or_else(|| map.get("tweet_id"))
-                        .or_else(|| map.get("id_str"))
-                        .and_then(|v| v.as_str())
-                        .map(|id| format!("{}{}", platform_base, id))
-                });
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let url = if source_id == "tikhub-reddit" {
+                map.get("permalink")
+                    .or_else(|| map.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            } else {
+                map.get("url")
+                    .or_else(|| map.get("arcurl"))
+                    .or_else(|| map.get("permalink"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            }
+            .or_else(|| {
+                map.get("bvid")
+                    .or_else(|| map.get("video_id"))
+                    .or_else(|| map.get("note_id"))
+                    .or_else(|| map.get("tweet_id"))
+                    .or_else(|| map.get("id_str"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| format!("{}{}", platform_base, id))
+            });
+
             if let (Some(t), Some(u)) = (title, url) {
                 let final_url = if u.starts_with('/') {
                     format!("{}{}", platform_base.trim_end_matches('/'), u)
+                } else if source_id == "tikhub-reddit" && u.starts_with("r/") {
+                    format!("{}/{}", platform_base.trim_end_matches('/'), u)
                 } else {
                     u
                 };
-                let desc = map
-                    .get("description")
-                    .or_else(|| map.get("desc"))
-                    .or_else(|| map.get("selftext"))
-                    .or_else(|| map.get("excerpt"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(t);
-                let item = EvidenceItem::new(
-                    source_id,
-                    final_url,
-                    t.chars().take(140).collect::<String>(),
-                    desc.chars().take(420).collect::<String>(),
-                    EvidenceTier::Primary,
-                    ReadDepth::SnippetOnly,
-                );
-                out.push(item);
+                let canonical = canonicalize_locator(&final_url);
+                if seen.insert(canonical) {
+                    let body_text = map
+                        .get("description_snippet")
+                        .or_else(|| map.get("description"))
+                        .or_else(|| map.get("desc"))
+                        .or_else(|| map.get("selftext"))
+                        .or_else(|| map.get("excerpt"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| map.get("content").and_then(extract_content_field_text));
+
+                    let desc_str = body_text.as_deref().unwrap_or(t);
+                    let read_depth = if body_text.as_deref().map(|s| s.len() >= 200).unwrap_or(false)
+                    {
+                        ReadDepth::PartialWindow
+                    } else {
+                        ReadDepth::SnippetOnly
+                    };
+                    let mut item = EvidenceItem::new(
+                        source_id,
+                        final_url,
+                        t.chars().take(140).collect::<String>(),
+                        desc_str.chars().take(420).collect::<String>(),
+                        EvidenceTier::Primary,
+                        read_depth,
+                    );
+                    if let Some(body) = body_text {
+                        if body.len() > 200 {
+                            item.excerpt = Some(body.chars().take(2400).collect());
+                        }
+                    }
+                    item.published_at = map
+                        .get("createdAt")
+                        .or_else(|| map.get("created_at"))
+                        .or_else(|| map.get("published_at"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|raw| normalize_partial_timestamp(Some(raw)));
+                    out.push(item);
+                }
                 return;
             }
-            for v in map.values() {
-                collect_social_items(v, source_id, platform_base, out, max_results);
+
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "telemetry"
+                        | "trackingContext"
+                        | "authorInfo"
+                        | "thumbnails"
+                        | "iconSmall"
+                        | "newIcon"
+                        | "media"
+                        | "styles"
+                        | "awardings"
+                ) {
+                    continue;
+                }
+                collect_social_items(v, source_id, platform_base, out, seen, max_results);
                 if out.len() >= max_results {
                     break;
                 }
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tikhub_reddit_and_youtube_schemas() {
+        let reddit = TikHubAdapter::reddit();
+        assert_eq!(reddit.tool_ref(), "tikhub-reddit.reddit_app_fetch_dynamic_search");
+        let r_args = reddit.build_args("MacBookPro Linux suspend");
+        assert_eq!(r_args["query"], "MacBookPro Linux suspend");
+        assert_eq!(r_args["sort"], "RELEVANCE");
+
+        let yt = TikHubAdapter::youtube();
+        assert_eq!(
+            yt.tool_ref(),
+            "tikhub-youtube.youtube_web_v2_get_general_search_v2"
+        );
+        let y_args = yt.build_args("Rust tokio tutorial");
+        assert_eq!(y_args["keyword"], "Rust tokio tutorial");
+        assert!(y_args.get("order_by").is_none());
+    }
+
+    #[test]
+    fn test_validate_mcporter_response_strict_errors() {
+        assert!(validate_mcporter_response(
+            "tikhub-reddit.search",
+            json!({"isError": true, "content": [{"type": "text", "text": "boom"}]})
+        )
+        .is_err());
+
+        assert!(validate_mcporter_response(
+            "tikhub-reddit.search",
+            json!({
+                "error": "invalid_arguments",
+                "message": "TikHub API rejected the arguments",
+                "detail": {
+                    "detail": [{
+                        "type": "literal_error",
+                        "loc": ["query", "sort"],
+                        "msg": "Input should be 'RELEVANCE'"
+                    }]
+                }
+            })
+        )
+        .is_err());
+
+        assert!(validate_mcporter_response(
+            "tikhub-reddit.search",
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": "{\"detail\":[{\"type\":\"validation_error\",\"loc\":[\"query\",\"post_id\"],\"msg\":\"invalid\"}]}"
+                }]
+            })
+        )
+        .is_err());
+
+        assert!(validate_mcporter_response(
+            "tikhub-youtube.search",
+            json!({"code": 422, "message": "Unprocessable Entity", "data": null})
+        )
+        .is_err());
+
+        assert!(validate_mcporter_response(
+            "tikhub-youtube.search",
+            json!({"code": 400, "data": {"videos": [{"video_id": "abc", "title": "ok"}]}})
+        )
+        .is_ok());
+
+        assert!(validate_mcporter_response(
+            "tikhub-youtube.search",
+            json!({"code": 200, "data": {"videos": []}})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_parse_search_payload_reddit_youtube_and_no_fake_primary() {
+        let reddit = TikHubAdapter::reddit();
+        let reddit_payload = json!({
+            "code": 200,
+            "data": {
+                "search": {
+                    "dynamic": {
+                        "components": {
+                            "main": {
+                                "edges": [{
+                                    "node": {
+                                        "children": [{
+                                            "post": {
+                                                "__typename": "SubredditPost",
+                                                "postTitle": "MacBookPro14,2 Linux suspend notes",
+                                                "permalink": "/r/linux_on_mac/comments/1uvc8w4/macbookpro142/",
+                                                "url": "https://example.com/external-link",
+                                                "createdAt": "2026-07-13T13:54:22.617000+0000",
+                                                "content": {
+                                                    "markdown": "Detailed suspend/resume checklist for Linux 7.x on MacBookPro14,2."
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let items = reddit.parse_search_payload(&reddit_payload, 5);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].locator,
+            "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro142/"
+        );
+        assert_eq!(items[0].url.as_deref(), Some(items[0].locator.as_str()));
+        assert_eq!(items[0].title, "MacBookPro14,2 Linux suspend notes");
+        assert!(items[0].snippet.contains("Detailed suspend/resume checklist"));
+        assert!(items[0].published_at.is_some());
+
+        // Empty payload must NOT fabricate a fake ?q= Primary item
+        let empty = reddit.parse_search_payload(&json!({"code": 200, "data": {"children": []}}), 5);
+        assert!(empty.is_empty());
+
+        let yt = TikHubAdapter::youtube();
+        let yt_payload = json!({
+            "code": 200,
+            "data": {
+                "videos": [{
+                    "video_id": "dOzrO40jgbU",
+                    "title": "Getting started with Tokio",
+                    "description_snippet": "Async Rust starter guide with Tokio runtime.",
+                    "url": "https://www.youtube.com/watch?v=dOzrO40jgbU"
+                }]
+            }
+        });
+        let yt_items = yt.parse_search_payload(&yt_payload, 5);
+        assert_eq!(yt_items.len(), 1);
+        assert_eq!(yt_items[0].locator, "https://www.youtube.com/watch?v=dOzrO40jgbU");
+        assert!(yt_items[0].snippet.contains("Async Rust starter guide"));
+    }
+
+    #[test]
+    fn test_parse_reddit_open_response_details_and_comments() {
+        let details = json!({
+            "code": 200,
+            "data": {
+                "postsInfoByIds": [{
+                    "id": "t3_1uvc8w4",
+                    "postTitle": "MacBookPro14,2 on Kubuntu 26.04",
+                    "subreddit": { "name": "linux_on_mac", "prefixedName": "r/linux_on_mac" },
+                    "authorInfo": { "name": "alice" },
+                    "score": 9,
+                    "commentCount": 2,
+                    "createdAt": "2026-07-13T13:54:22.617000+0000",
+                    "editedAt": "2026-08-27T20:35:16.199000+0000",
+                    "content": { "markdown": "Wi-Fi and Touch Bar working cleanly." }
+                }]
+            }
+        });
+        let comments = json!({
+            "code": 200,
+            "data": {
+                "postInfoById": {
+                    "id": "t3_1uvc8w4",
+                    "title": "MacBookPro14,2 on Kubuntu 26.04",
+                    "commentForest": {
+                        "trees": [
+                            {
+                                "depth": 0,
+                                "node": {
+                                    "authorInfo": { "name": "bob" },
+                                    "score": 4,
+                                    "content": { "markdown": "Thanks for sharing!" }
+                                }
+                            },
+                            {
+                                "depth": 1,
+                                "node": {
+                                    "authorInfo": { "name": "alice" },
+                                    "score": 2,
+                                    "content": { "markdown": "Glad it helped!" }
+                                }
+                            },
+                            {
+                                "depth": 0,
+                                "node": null,
+                                "more": { "count": 5 }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let locator = "https://www.reddit.com/r/linux_on_mac/comments/1uvc8w4/macbookpro142/";
+        let resp = TikHubAdapter::parse_reddit_open_response(
+            locator,
+            "t3_1uvc8w4",
+            Some("linux_on_mac"),
+            Some(&details),
+            Some(&comments),
+            None,
+        )
+        .expect("should parse reddit open response");
+
+        assert_eq!(resp.source, "tikhub-reddit");
+        assert_eq!(resp.title, "MacBookPro14,2 on Kubuntu 26.04");
+        assert!(resp.content.contains("# MacBookPro14,2 on Kubuntu 26.04"));
+        assert!(resp.content.contains("Wi-Fi and Touch Bar working cleanly."));
+        assert!(resp.content.contains("- u/bob (score=4): Thanks for sharing!"));
+        assert!(resp.content.contains("  - u/alice (score=2): Glad it helped!"));
+        assert!(resp.published_at.is_some());
+        assert!(resp.updated_at.is_some());
+        assert_eq!(resp.metadata["post_id"], "t3_1uvc8w4");
     }
 }

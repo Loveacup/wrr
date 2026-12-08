@@ -1,6 +1,6 @@
 # WRR Next 现役通道实测矩阵（Channel Matrix）
 
-> **盘点日期**：2026-12-08（本机实测，只读探针，`wrr v0.2.0` 全量通道更新）  
+> **盘点日期**：2026-12-08（本机实测，只读探针，`wrr v0.2.4` 全量通道更新）  
 > **安全边界**：本文档严守零明文凭据与零私有拓扑原则，仅记录抽象端点槽位、模型 ID、凭据引用方式、实测延迟、返回引用字段结构及故障分类（`missing_config` / `local_or_auth_fault` / `upstream_error` / `optional_unconfigured`）。
 
 ---
@@ -48,7 +48,7 @@
 |---|---|---|---|---|
 | `obsidian_qmd` | `qmd` (`search` / `vsearch`) + 直接只读打开 `<HOME>/Documents/Obsidian/<VAULT_NAME>/**/*.md` | **ok** | `status`: 420ms<br>`search` (BM25): **125ms**<br>`vsearch` (语义): **2359ms** | 集合名由 `~/.config/wrr/profile.json`（`obsidian_collections`）或 `WRR_OBSIDIAN_COLLECTIONS` 动态配置（如 `<vault>-core` / `<vault>-streams` / `<vault>-self` / `<vault>-archive`）。规范 `source_family` 为 `obsidian:<relative_path>`（与 `sag` 共享去重）。<br>**只读边界**：仅调用 `qmd search`/`vsearch` 只读查询，正文回读与 `[[双链]]`/反链、YAML `status`、九区识别均直接只读 `.md` 源文件。 |
 | `linear` | 降级链：① Linear GraphQL (`https://api.linear.app/graphql`) -> ② `linear` CLI -> ③ `${ORCA_CLI_COMMAND:-orca} linear`（只读） | **ok** | GraphQL live: **557ms** | 支持工单键（`[A-Z]{2,10}-\d+` 如 `ENG-123`）与 `https://linear.app/...` URL 解析及 `wrr open ENG-123`；返回标题、工作流状态、优先级、项目、指派人、描述与评论节选；`source_family = "linear:<ISSUE_KEY>"`；与 `obsidian_qmd` 同权并查实现实时状态交叉核验。 |
-| `github` | `gh` CLI (`search repos/code/issues/prs`, `api`) | **ok** | auth/search: **668ms** | 支持代码/Issue/PR/指定 Commit SHA 原文定位，以及 **Hot/Trending 新热仓库发现模式**（`--created >YYYY-MM-DD` / `--updated` + `--sort stars`，返回 `stargazers_count`、`created_at`、`pushed_at`、`license`）。 |
+| `github` | 认证 REST (`GITHUB_TOKEN`/`GH_TOKEN`) 或 `gh` CLI (`search`, `api`) + `raw.githubusercontent.com` 原文直读 | **ok** | auth/search: **668ms** | 支持代码/Issue/PR/指定 Commit SHA 原文定位、`raw.githubusercontent.com`（含 `/refs/heads/`、`/refs/tags/` 及直连 `<ref>`，`metadata.kind="raw_file"`）原文保真读取，以及 **Hot/Trending 新热仓库发现模式**（`--created >YYYY-MM-DD` / `--updated` + `--sort stars`）。 |
 | `academic` (4D + 双向引文图) | `https://api.openalex.org/works`<br>`https://export.arxiv.org/api/query`<br>回退：`api.crossref.org` / `api.semanticscholar.org` | **ok** | live probe: **1194ms** | 完整 4D 能力：① 精确 ID 直达（`arXiv:`、`doi:`、`10.xxxx/...`、OpenAlex `W\d{6,}`）；② 主题检索；③ 期刊/年份/被引数与**撤稿检测 `is_retracted`**（标 `[RETRACTED]` 并降权）；④ **双向引文图**——后向参考文献 `referenced_works` + 前向施引文献 `filter=cites:<W_ID>&sort=cited_by_count:desc`，支持 `wrr open` 直接展开抽象与双向引文边，HTTP 429 归类为 `upstream_degraded`。 |
 | `packages` | 官方零密钥 REST API：`crates.io/api/v1/crates`、`pypi.org/pypi/<name>/json`、`registry.npmjs.org` | **ok** | live probe: **888ms** | 支持 `wrr open` 解析 `crate:<name>`、`pypi:<name>`、`npm:<name>` 及对应注册表 URL；`source_family = "pkg:<eco>:<name>"`；自动提取上游 `repository`（如 GitHub URL）汇入 `extracted_leads` 供跳数验证追踪源码仓。 |
 | `opencli` | `opencli`（公开只读优先 + `WRR_OPENCLI_REMOTE_SSH` / `profile.json` 跨端 SSH 登录态回退） | **ok** | `hackernews top`: **3390ms** | 优先非交互式公开站点适配（如 `hackernews top`、`v2ex hot`），忽略更新提示尾行安全解析 JSON；若登录态/浏览器桥缺失，优先走 `WRR_OPENCLI_REMOTE_SSH`（`ssh -o BatchMode=yes`），否则 cleanly 归类 `expired_auth_or_session`。 |
@@ -60,9 +60,10 @@
 | `tikhub-xiaohongshu` (`mcporter`) | `tikhub-xiaohongshu.xiaohongshu_app_v2_search_notes` / `xiaohongshu_web_v3_fetch_note_detail` | **ok** | `list`: 2371ms | 45 个工具可用（SOPS+age 注入），覆盖小红书图文/视频笔记检索与详情回读。 |
 | `tikhub-bilibili` (`mcporter`) | `tikhub-bilibili.bilibili_web_fetch_general_search` / `bilibili_web_fetch_one_video` | **ok** | `list`: 2109ms | 100 个工具可用，覆盖 B 站综合检索与视频详情。 |
 | `tikhub-zhihu` (`mcporter`) | `tikhub-zhihu.zhihu_web_fetch_article_search_v3` / `zhihu_web_fetch_column_article_detail` | **ok** | `list`: 2064ms | 41 个工具可用，覆盖知乎文章/专栏检索与详情。 |
-| `tikhub-reddit` (`mcporter`) | `tikhub-reddit.reddit_app_fetch_dynamic_search` / `reddit_app_fetch_post_details` | **ok** | `list`: 2073ms | 28 个工具可用，覆盖 Reddit 动态检索与帖子/评论详情。 |
+| `tikhub-reddit` (`mcporter`) | `tikhub-reddit.reddit_app_fetch_dynamic_search` (`sort: "RELEVANCE"`) / `reddit_app_fetch_post_details` + `reddit_app_fetch_post_comments` (`t3_<id>`) | **ok** | `list`: 2073ms | 28 个工具可用，覆盖 Reddit 动态检索（自动补全 `https://www.reddit.com/r/...` 链接与 `postTitle`）及 `wrr open` 帖子/评论回退读取（位于 `composio:reddit` 之后）；严格拦截 MCP/Pydantic 校验错误，零结果绝不伪造 `?q=` 一手证据。 |
 | `tikhub-twitter` (`mcporter`) | `tikhub-twitter.twitter_web_fetch_search_timeline` / `twitter_web_fetch_tweet_detail` | **ok** | `list`: 1994ms | 29 个工具可用，覆盖 X/Twitter 时间线搜索与推文详情。 |
-| `tikhub-youtube` (`mcporter`) | `tikhub-youtube.youtube_web_search_video` / `youtube_web_v2_get_general_search` | **ok** | `list`: 2065ms | 34 个工具可用，覆盖 YouTube 视频与频道检索。 |
+| `tikhub-youtube` (`mcporter`) | `tikhub-youtube.youtube_web_v2_get_general_search_v2` (`{"keyword": query}`) | **ok** | `list`: 2065ms | 34 个工具可用，覆盖无默认时间窗锁定的 YouTube 视频与频道综合检索。 |
+| `composio:reddit` | Composio v3 (`REDDIT_SEARCH_ACROSS_SUBREDDITS` `restrict_sr: false` / `REDDIT_RETRIEVE_POST_COMMENTS`) | **ok** | live/retry | 支持全站 Reddit 检索（HTTP 429 900ms 退避重试且不失效 discovery 缓存）与 `wrr open` 帖子/评论读取（兼容 `post_listing`/`comments_listing`、`t3`/`t1`、跳过 `more` 占位并解析 `created_utc` -> `published_at`）。 |
 
 ---
 
