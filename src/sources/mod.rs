@@ -9,6 +9,7 @@ pub mod optional_local;
 pub mod packages;
 
 use crate::decision::SourceDescriptor;
+use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_locator, now_rfc3339, EvidenceItem, EvidenceTier, HealthStatus, OpenResponse,
@@ -49,10 +50,45 @@ pub struct SourceRegistry {
 
 impl SourceRegistry {
     pub fn new(secrets: SecretStore, health_map: HashMap<String, HealthStatus>) -> Self {
+        let remote_hub = RemoteHubClient::from_env_and_profile(secrets.clone());
+        Self::with_remote_hub(secrets, health_map, remote_hub)
+    }
+
+    /// Construct a local-only `SourceRegistry` with remote hub forwarding disabled
+    /// (used inside `wrr serve` to guarantee zero self-forwarding loops).
+    pub fn new_local_only(secrets: SecretStore, health_map: HashMap<String, HealthStatus>) -> Self {
+        let remote_hub = RemoteHubClient::disabled(secrets.clone());
+        Self::with_remote_hub(secrets, health_map, remote_hub)
+    }
+
+    pub fn with_remote_hub(
+        secrets: SecretStore,
+        health_map: HashMap<String, HealthStatus>,
+        remote_hub: RemoteHubClient,
+    ) -> Self {
+        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
+        Self::build_with_obsidian(secrets, health_map, remote_hub, obs)
+    }
+
+    pub fn with_custom_obsidian(
+        secrets: SecretStore,
+        health_map: HashMap<String, HealthStatus>,
+        remote_hub: RemoteHubClient,
+        obsidian_adapter: obsidian_qmd::ObsidianQmdAdapter,
+    ) -> Self {
+        Self::build_with_obsidian(secrets, health_map, remote_hub, Arc::new(obsidian_adapter))
+    }
+
+    fn build_with_obsidian(
+        secrets: SecretStore,
+        health_map: HashMap<String, HealthStatus>,
+        remote_hub: RemoteHubClient,
+        obsidian_adapter: Arc<dyn SourceAdapter>,
+    ) -> Self {
         let mut adapters: Vec<Arc<dyn SourceAdapter>> = vec![
-            Arc::new(obsidian_qmd::ObsidianQmdAdapter::new()),
-            Arc::new(linear::LinearAdapter::new(secrets.clone())),
-            Arc::new(github::GitHubAdapter::new()),
+            obsidian_adapter,
+            Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub)),
+            Arc::new(github::GitHubAdapter::new(secrets.clone())),
             Arc::new(academic::AcademicAdapter::new()),
             Arc::new(packages::PackagesAdapter::new()),
             Arc::new(opencli::OpenCliAdapter::new()),
@@ -80,7 +116,7 @@ impl SourceRegistry {
         }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
-            .user_agent("wrr-next/0.2 (research-router)")
+            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
 

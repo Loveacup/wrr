@@ -1,8 +1,9 @@
 use super::{slice_lines, SourceAdapter};
 use crate::profile::{
-    resolve_binary_or_name, resolved_obsidian_collections, resolved_obsidian_vault_path,
+    resolve_binary, resolved_obsidian_collections, resolved_obsidian_vault_path,
 };
-use crate::secrets::sanitize_child_env;
+use crate::remote::RemoteHubClient;
+use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::types::{
     canonicalize_locator, canonicalize_obsidian_source_family, normalize_partial_timestamp,
     now_rfc3339, EvidenceItem, EvidenceTier, OpenResponse, ReadDepth, VaultStatus, VaultZone,
@@ -19,18 +20,20 @@ use tokio::process::Command;
 pub struct ObsidianQmdAdapter {
     vault_root: Option<PathBuf>,
     collections: Vec<String>,
-    qmd_bin: String,
+    qmd_bin: Option<String>,
+    remote_hub: RemoteHubClient,
 }
 
 impl ObsidianQmdAdapter {
-    pub fn new() -> Self {
+    pub fn new(remote_hub: RemoteHubClient) -> Self {
         let vault_root = resolved_obsidian_vault_path().map(PathBuf::from);
         let collections = resolved_obsidian_collections();
-        let qmd_bin = resolve_binary_or_name("qmd");
+        let qmd_bin = resolve_binary("qmd").map(|p| p.to_string_lossy().to_string());
         Self {
             vault_root,
             collections,
             qmd_bin,
+            remote_hub,
         }
     }
 
@@ -38,8 +41,28 @@ impl ObsidianQmdAdapter {
         Self {
             vault_root: Some(vault_root.into()),
             collections: resolved_obsidian_collections(),
-            qmd_bin: resolve_binary_or_name("qmd"),
+            qmd_bin: resolve_binary("qmd").map(|p| p.to_string_lossy().to_string()),
+            remote_hub: RemoteHubClient::disabled(SecretStore::new()),
         }
+    }
+
+    pub fn with_vault_root_and_remote(
+        vault_root: Option<PathBuf>,
+        remote_hub: RemoteHubClient,
+    ) -> Self {
+        Self {
+            vault_root,
+            collections: vec!["default".to_string()],
+            qmd_bin: None,
+            remote_hub,
+        }
+    }
+
+    pub fn has_local_vault(&self) -> bool {
+        self.vault_root
+            .as_deref()
+            .map(|p| p.is_dir())
+            .unwrap_or(false)
     }
 
     /// Strictly READ-ONLY `qmd search` or `qmd vsearch`. Never writes to `~/.cache/qmd`.
@@ -50,7 +73,10 @@ impl ObsidianQmdAdapter {
         collection: &str,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let mut cmd = Command::new(&self.qmd_bin);
+        let Some(ref qmd_bin) = self.qmd_bin else {
+            return Err(anyhow!("qmd binary not found"));
+        };
+        let mut cmd = Command::new(qmd_bin);
         sanitize_child_env(&mut cmd);
         cmd.args([
             subcmd,
@@ -69,7 +95,11 @@ impl ObsidianQmdAdapter {
             .context("failed to execute qmd")?;
 
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(anyhow!(
+                "qmd {} exited with {:?}",
+                subcmd,
+                output.status.code()
+            ));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let trimmed = stdout.trim();
@@ -78,6 +108,113 @@ impl ObsidianQmdAdapter {
         }
         let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Array(Vec::new()));
         Ok(parsed.as_array().cloned().unwrap_or_default())
+    }
+
+    /// Bounded read-only local `.md` fallback used ONLY when `vault_root` exists on disk
+    /// and local `qmd` is unavailable or fails to query a collection.
+    fn scan_local_vault_readonly(&self, query: &str, max_results: usize) -> Vec<EvidenceItem> {
+        let Some(ref root) = self.vault_root else {
+            return Vec::new();
+        };
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
+
+        let mut scored: Vec<(usize, PathBuf, usize)> = Vec::new();
+        let mut stack = vec![root.clone()];
+        let mut scanned = 0usize;
+        while let Some(dir) = stack.pop() {
+            if scanned >= 500 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                    scanned += 1;
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        let low = content.to_ascii_lowercase();
+                        let fname_low = p.to_string_lossy().to_ascii_lowercase();
+                        let mut score = 0usize;
+                        let mut matched_line = 1usize;
+                        for tok in &tokens {
+                            if fname_low.contains(tok) {
+                                score += 3;
+                            }
+                            if low.contains(tok) {
+                                score += 2;
+                                if matched_line == 1 {
+                                    if let Some((idx, _)) = content
+                                        .lines()
+                                        .enumerate()
+                                        .find(|(_, l)| l.to_ascii_lowercase().contains(tok))
+                                    {
+                                        matched_line = idx + 1;
+                                    }
+                                }
+                            }
+                        }
+                        if score > 0 {
+                            scored.push((score, p, matched_line));
+                        }
+                    }
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut items = Vec::new();
+        for (score, path, hit_line) in scored.into_iter().take(max_results) {
+            let start = hit_line.saturating_sub(12).max(1);
+            let end = hit_line + 38;
+            if let Ok(opened) = self.read_note_window(&path, Some((start, end)), items.len() < 2) {
+                let mut item = EvidenceItem::new(
+                    "obsidian_qmd",
+                    &opened.locator,
+                    &opened.title,
+                    opened.content.chars().take(360).collect::<String>(),
+                    EvidenceTier::Primary,
+                    opened.read_depth,
+                );
+                if let Some(fam) = canonicalize_obsidian_source_family(
+                    &opened.locator,
+                    self.vault_root.as_deref().and_then(|p| p.to_str()),
+                ) {
+                    item.source_family = fam;
+                }
+                item.relevance_score = (0.55 + (score as f64 * 0.05)).min(0.95);
+                item.excerpt = Some(opened.content);
+                item.vault_zone = opened.vault_zone;
+                item.vault_status = opened.vault_status;
+                item.wikilinks = opened.wikilinks;
+                item.backlinks = opened.backlinks;
+                item.published_at = opened.published_at;
+                item.updated_at = opened.updated_at;
+                item.metadata = serde_json::json!({
+                    "line_range": opened.line_range,
+                    "total_lines": opened.total_lines,
+                    "matched_line": hit_line,
+                    "vault_rel_path": opened.metadata.get("vault_rel_path"),
+                    "mode": "local_md_scan"
+                });
+                items.push(item);
+            }
+        }
+        items
     }
 
     fn primary_collection(&self) -> String {
@@ -336,10 +473,20 @@ impl SourceAdapter for ObsidianQmdAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        // Transparent remote hub fallback when local Obsidian vault is unset or missing on disk
+        if !self.has_local_vault() && self.remote_hub.is_configured() {
+            return self
+                .remote_hub
+                .query_source_evidence("obsidian_qmd", query, max_results)
+                .await;
+        }
+
         let collections = self.choose_collections(query);
         let mut raw_hits: Vec<Value> = Vec::new();
+        let mut qmd_succeeded = false;
         for col in &collections {
             if let Ok(mut hits) = self.run_qmd_query("search", query, col, max_results).await {
+                qmd_succeeded = true;
                 raw_hits.append(&mut hits);
             }
         }
@@ -347,9 +494,17 @@ impl SourceAdapter for ObsidianQmdAdapter {
         // Semantic fallback (`vsearch`) if BM25 returned fewer than 2 hits
         if raw_hits.len() < 2 {
             let primary_col = self.primary_collection();
-            if let Ok(mut vhits) = self.run_qmd_query("vsearch", query, &primary_col, max_results).await {
+            if let Ok(mut vhits) = self
+                .run_qmd_query("vsearch", query, &primary_col, max_results)
+                .await
+            {
+                qmd_succeeded = true;
                 raw_hits.append(&mut vhits);
             }
+        }
+
+        if raw_hits.is_empty() && !qmd_succeeded && self.has_local_vault() {
+            return Ok(self.scan_local_vault_readonly(query, max_results));
         }
 
         let mut seen_paths = HashSet::new();
@@ -408,7 +563,8 @@ impl SourceAdapter for ObsidianQmdAdapter {
                     item.metadata = serde_json::json!({
                         "line_range": opened.line_range,
                         "total_lines": opened.total_lines,
-                        "matched_line": hit_line
+                        "matched_line": hit_line,
+                        "vault_rel_path": opened.metadata.get("vault_rel_path")
                     });
                 }
             }
@@ -429,6 +585,14 @@ impl SourceAdapter for ObsidianQmdAdapter {
             .strip_prefix("obsidian://")
             .unwrap_or(locator)
             .trim();
-        self.read_note_window(Path::new(cleaned), line_range, true)
+        match self.read_note_window(Path::new(cleaned), line_range, true) {
+            Ok(opened) => Ok(opened),
+            Err(local_err) => {
+                if !self.has_local_vault() && self.remote_hub.is_configured() {
+                    return self.remote_hub.open(locator, line_range).await;
+                }
+                Err(local_err)
+            }
+        }
     }
 }

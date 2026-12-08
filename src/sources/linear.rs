@@ -1,5 +1,6 @@
 use super::{slice_lines, SourceAdapter};
-use crate::profile::{resolve_binary_or_name, resolve_orca_binary};
+use crate::profile::{resolve_binary, resolve_orca_binary};
+use crate::remote::RemoteHubClient;
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::types::{
     canonicalize_locator, extract_linear_issue_key, normalize_partial_timestamp, now_rfc3339,
@@ -15,26 +16,42 @@ pub const LINEAR_GRAPHQL_ENDPOINT: &str = "https://api.linear.app/graphql";
 pub struct LinearAdapter {
     secrets: SecretStore,
     client: reqwest::Client,
-    linear_bin: String,
-    orca_bin: String,
+    linear_bin: Option<String>,
+    orca_bin: Option<String>,
+    remote_hub: RemoteHubClient,
 }
 
 impl LinearAdapter {
-    pub fn new(secrets: SecretStore) -> Self {
+    pub fn new(secrets: SecretStore, remote_hub: RemoteHubClient) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
-            .user_agent("wrr-next/0.2")
+            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        let linear_bin = resolve_binary_or_name("linear");
-        let orca_bin = resolve_orca_binary()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "orca".to_string());
+        let linear_bin = resolve_binary("linear").map(|p| p.to_string_lossy().to_string());
+        let orca_bin = resolve_orca_binary().map(|p| p.to_string_lossy().to_string());
         Self {
             secrets,
             client,
             linear_bin,
             orca_bin,
+            remote_hub,
+        }
+    }
+
+    /// Construct a `LinearAdapter` with no local CLI binaries (for testing transparent remote hub fallback).
+    pub fn with_remote_only(secrets: SecretStore, remote_hub: RemoteHubClient) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        Self {
+            secrets,
+            client,
+            linear_bin: None,
+            orca_bin: None,
+            remote_hub,
         }
     }
 
@@ -174,17 +191,24 @@ impl LinearAdapter {
             return Ok((issue, "linear_graphql"));
         }
         // 2. Local `linear` CLI
-        if let Ok(val) = self
-            .run_cmd_json(&self.linear_bin, &["issue", "view", key, "--json"], 8)
-            .await
-        {
-            if val.get("identifier").is_some() || val.get("title").is_some() {
-                return Ok((val, "linear_cli"));
+        if let Some(ref linear_bin) = self.linear_bin {
+            if let Ok(val) = self
+                .run_cmd_json(linear_bin, &["issue", "view", key, "--json"], 8)
+                .await
+            {
+                if val.get("identifier").is_some() || val.get("title").is_some() {
+                    return Ok((val, "linear_cli"));
+                }
             }
         }
         // 3. `orca linear issue <ID> --json`
+        let Some(ref orca_bin) = self.orca_bin else {
+            return Err(anyhow!(
+                "Linear unavailable locally (no LINEAR_API_KEY, linear CLI, or orca CLI)"
+            ));
+        };
         let val = self
-            .run_cmd_json(&self.orca_bin, &["linear", "issue", key, "--json"], 12)
+            .run_cmd_json(orca_bin, &["linear", "issue", key, "--json"], 12)
             .await?;
         let issue = val
             .pointer("/result/issue")
@@ -220,26 +244,30 @@ impl LinearAdapter {
                 let extra = if let Ok(nodes) = self.search_graphql(&search_term, remaining).await {
                     backend = "linear_graphql";
                     nodes
-                } else if let Ok(val) = self
-                    .run_cmd_json(
-                        &self.orca_bin,
-                        &[
-                            "linear",
-                            "search",
-                            &search_term,
-                            "--limit",
-                            &remaining.clamp(1, 8).to_string(),
-                            "--json",
-                        ],
-                        12,
-                    )
-                    .await
-                {
-                    backend = "orca_linear";
-                    val.pointer("/result/issues")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default()
+                } else if let Some(ref orca_bin) = self.orca_bin {
+                    if let Ok(val) = self
+                        .run_cmd_json(
+                            orca_bin,
+                            &[
+                                "linear",
+                                "search",
+                                &search_term,
+                                "--limit",
+                                &remaining.clamp(1, 8).to_string(),
+                                "--json",
+                            ],
+                            12,
+                        )
+                        .await
+                    {
+                        backend = "orca_linear";
+                        val.pointer("/result/issues")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -403,12 +431,24 @@ impl SourceAdapter for LinearAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        let (issues, backend) = self.search_via_chain(query, max_results).await?;
-        let items = issues
-            .iter()
-            .filter_map(|iss| Self::format_issue_evidence(iss, backend))
-            .collect();
-        Ok(items)
+        match self.search_via_chain(query, max_results).await {
+            Ok((issues, backend)) => {
+                let items = issues
+                    .iter()
+                    .filter_map(|iss| Self::format_issue_evidence(iss, backend))
+                    .collect();
+                Ok(items)
+            }
+            Err(local_err) => {
+                if self.remote_hub.is_configured() {
+                    return self
+                        .remote_hub
+                        .query_source_evidence("linear", query, max_results)
+                        .await;
+                }
+                Err(local_err)
+            }
+        }
     }
 
     async fn open(
@@ -418,7 +458,15 @@ impl SourceAdapter for LinearAdapter {
     ) -> Result<OpenResponse> {
         let key = extract_linear_issue_key(locator)
             .ok_or_else(|| anyhow!("no Linear issue key found in '{}'", locator))?;
-        let (issue, backend) = self.fetch_issue_via_chain(&key).await?;
+        let (issue, backend) = match self.fetch_issue_via_chain(&key).await {
+            Ok(res) => res,
+            Err(local_err) => {
+                if self.remote_hub.is_configured() {
+                    return self.remote_hub.open(locator, line_range).await;
+                }
+                return Err(local_err);
+            }
+        };
         let item = Self::format_issue_evidence(&issue, backend)
             .ok_or_else(|| anyhow!("failed to parse Linear issue {}", key))?;
         let full = item.excerpt.unwrap_or(item.snippet);

@@ -234,12 +234,43 @@ impl ResearchEngine {
         }
     }
 
+    /// Construct a `ResearchEngine` with remote hub fallback disabled (used by `wrr serve`).
+    pub fn new_local_only(judge_mode: JudgeMode) -> Self {
+        let secrets = SecretStore::new();
+        let health_map = load_cached_health_map();
+        let sources = SourceRegistry::new_local_only(secrets.clone(), health_map);
+        let router = DecisionRouter::new(judge_mode, secrets.clone());
+        Self {
+            secrets,
+            sources,
+            router,
+        }
+    }
+
+    /// Construct a `ResearchEngine` with explicit `SecretStore` and `SourceRegistry`.
+    pub fn with_components(
+        judge_mode: JudgeMode,
+        secrets: SecretStore,
+        sources: SourceRegistry,
+    ) -> Self {
+        let router = DecisionRouter::new(judge_mode, secrets.clone());
+        Self {
+            secrets,
+            sources,
+            router,
+        }
+    }
+
     pub fn sources(&self) -> &SourceRegistry {
         &self.sources
     }
 
     pub fn secrets(&self) -> &SecretStore {
         &self.secrets
+    }
+
+    pub fn judge_mode(&self) -> JudgeMode {
+        self.router.mode
     }
 
     pub async fn run_query(&self, opts: QueryOptions) -> Result<QueryResponse> {

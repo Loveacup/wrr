@@ -36,6 +36,10 @@ pub struct ProfileConfig {
     pub hindsight_bank: Option<String>,
     pub mcporter_catalog_path: Option<String>,
     pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub remote_serve_url: Option<String>,
+    #[serde(default)]
+    pub remote_serve_urls: Vec<String>,
 }
 
 /// Cross-platform user home directory resolution (`HOME` on Unix, `USERPROFILE` / `HOMEDRIVE+HOMEPATH` on Windows).
@@ -287,6 +291,49 @@ pub fn resolved_cache_dir() -> PathBuf {
         return expand_tilde(&p);
     }
     default_platform_cache_dir()
+}
+
+fn push_unique_url(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Resolves ordered remote `wrr serve` hub URLs from a given `ProfileConfig`
+/// (`remote_serve_url` merged cleanly before `remote_serve_urls`, deduplicated in order).
+pub fn resolved_remote_serve_urls_from(profile: &ProfileConfig) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(ref single) = profile.remote_serve_url {
+        push_unique_url(&mut urls, single);
+    }
+    for u in &profile.remote_serve_urls {
+        push_unique_url(&mut urls, u);
+    }
+    urls
+}
+
+/// Resolves ordered remote `wrr serve` hub URLs.
+/// Precedence:
+///   1. `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS` environment variables (if either is set)
+///   2. `profile.json` (`remote_serve_url` merged cleanly before `remote_serve_urls`)
+pub fn resolved_remote_serve_urls() -> Vec<String> {
+    let env_single = non_empty_env("WRR_REMOTE_URL");
+    let env_list = non_empty_env("WRR_REMOTE_SERVE_URLS");
+    if env_single.is_some() || env_list.is_some() {
+        let mut urls = Vec::new();
+        if let Some(u) = env_single {
+            push_unique_url(&mut urls, &u);
+        }
+        if let Some(csv) = env_list {
+            for item in csv.split(',') {
+                push_unique_url(&mut urls, item);
+            }
+        }
+        return urls;
+    }
+    let profile = load_profile();
+    resolved_remote_serve_urls_from(&profile)
 }
 
 fn default_platform_cache_dir() -> PathBuf {

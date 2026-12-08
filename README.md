@@ -1,4 +1,4 @@
-# WRR Next (`wrr` v0.2.0)
+# WRR Next (`wrr` v0.2.1)
 
 **Multi-backend, decision-driven web & local research router microkernel** written in Rust.
 
@@ -15,16 +15,17 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
     - `google-decision-1`: Google Generative Language Decisions REST (`gemini-decision-1`, `noul` with `true_description`/`false_description`).
     - `heuristic`: `0ms` deterministic exact-identifier router (DOI, arXiv, OpenAlex `W`-ID, Linear keys, package locators, GitHub URLs, Obsidian notes) and offline fallback.
 - **Equal-Footing Internal + External Primary Sources**:
-  - `obsidian_qmd` (read-only QMD + direct `.md` line-window readback, YAML frontmatter, wikilinks & backlinks), `linear` (GraphQL / `linear` CLI / `orca linear`), `github` (repos, code, issues, trending discovery), `academic` (OpenAlex + arXiv + Crossref/Semantic Scholar + bidirectional citation trails + retraction down-weighting), `packages` (`crates.io` / `PyPI` / `npm`), `opencli` (public-first + optional SSH fallback), `agent_reach` (`--backend public-web`), `exa`, `context7`, `tikhub-*`, plus optional read-only `sag` and `hindsight` slots.
+  - `obsidian_qmd` (read-only QMD + direct `.md` line-window readback, YAML frontmatter, wikilinks & backlinks), `linear` (GraphQL / `linear` CLI / `orca linear`), `github` (direct authenticated REST via `GITHUB_TOKEN`/`GH_TOKEN` or `gh` CLI for repos, code, issues, and trending discovery), `academic` (OpenAlex + arXiv + Crossref/Semantic Scholar + bidirectional citation trails + retraction down-weighting), `packages` (`crates.io` / `PyPI` / `npm`), `opencli` (public-first + optional SSH fallback), `agent_reach` (`--backend public-web`), `exa`, `context7`, `tikhub-*`, plus optional read-only `sag` and `hindsight` slots.
 - **0-Vote `ScoutLead` Echo-Chamber Defense**:
   - Model-search channels (`model_search:gemini`, `model_search:gpt`, `model_search:deepseek`, `model_search:grok`) are unconditionally pinned to `tier = "scout_lead"` (`0` independent evidence votes) and never receive `[1..N]` primary citations. Their extracted URLs are fetched as primary originals before counting as evidence.
 - **Marginal-Gain Early-Stop Circuit Breaker**:
   - Starting at hop 2, if a hop yields `0` new independent primary `source_family` entries and resolves `0` open gaps, the loop halts immediately.
 - **Three `HostCheckpoint` Gates**:
   - `ScopeFork`, `PremiseContradicted`, and `HeavyActionGate` (`max_hops > 6` or `planned_fetches > 15` without `--steering`).
-- **Concurrency-Safe Session Ledger & Fail-Closed HTTP Server**:
+- **Concurrency-Safe Session Ledger, Fail-Closed HTTP Server & Transparent Remote Hub Bridge**:
   - Exclusive file locks (`flock` on Unix; `create_new` lockfile with backoff & stale-lock recovery on Windows) + atomic sibling temp-file replacement.
-  - `wrr serve` enforces a fail-closed Bearer auth gate (`WRR_SERVE_TOKEN`) whenever binding a non-loopback address.
+  - `wrr serve` resolves `WRR_SERVE_TOKEN` directly via `SecretStore` (env -> `.env` -> SOPS+age -> 1P SA, zero plaintext token needed in service plists) and enforces a fail-closed constant-time Bearer auth gate whenever binding a non-loopback address.
+  - Satellite devices without a local Obsidian vault or Linear credentials can configure ordered failover `remote_serve_urls` (e.g. LAN first, mesh VPN second) for transparent `obsidian_qmd` / `linear` fallback (`1.5s` connect timeout so offline devices never hang), or pass `--remote [URL]` on `wrr query` / `wrr open` to forward requests explicitly.
 
 ---
 
@@ -32,10 +33,10 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
 
 | Subcommand | Description |
 |---|---|
-| `wrr query <QUESTION>` | Run multi-source verified research (`--mode auto\|fast\|batch\|staged`, `--judge auto\|local\|jev\|google-decision-1\|heuristic`, `--sources`, `--session`, `--context`, `--steering`, `--max-hops`, `--json`). |
-| `wrr open <LOCATOR>` | Directly inspect a primary locator (Obsidian `.md`, Linear `ENG-123`, `crate:`/`pypi:`/`npm:`, DOI/arXiv/OpenAlex `W`-ID, GitHub URL, or HTTP URL) with optional `--lines start:end` and `--json`. |
-| `wrr doctor` | Inspect readiness of all decision backends, model scouts, and sources (`--live` for active probes, `--json`). Caches `health.json` for `0ms` hot-path routing. |
-| `wrr serve` | Start lightweight HTTP JSON server (`GET /v1/health`, `GET /v1/doctor`, `POST /v1/open`, `POST /v1/query`). Defaults to `--bind 127.0.0.1:18991`; non-loopback requires `WRR_SERVE_TOKEN`. |
+| `wrr query <QUESTION>` | Run multi-source verified research (`--mode auto\|fast\|batch\|staged`, `--judge auto\|local\|jev\|google-decision-1\|heuristic`, `--sources`, `--session`, `--context`, `--steering`, `--max-hops`, `--remote [URL]`, `--json`). |
+| `wrr open <LOCATOR>` | Directly inspect a primary locator (Obsidian `.md`, Linear `ENG-123`, `crate:`/`pypi:`/`npm:`, DOI/arXiv/OpenAlex `W`-ID, GitHub URL, or HTTP URL) with optional `--lines start:end`, `--remote [URL]`, and `--json`. |
+| `wrr doctor` | Inspect readiness of all decision backends, model scouts, and sources (`--live` for active probes, `--json`). Validates `GITHUB_TOKEN`/`GH_TOKEN` REST auth and remote hub reachability (`mode=remote_hub`), caching `health.json` for `0ms` hot-path routing. |
+| `wrr serve` | Start lightweight HTTP JSON server (`GET /v1/health`, `GET /v1/doctor`, `POST /v1/open`, `POST /v1/query`). Defaults to `--bind 127.0.0.1:18991`; resolves `WRR_SERVE_TOKEN` via `SecretStore` and fails closed on non-loopback binds without a token. |
 | `wrr setup` | Print zero-plaintext setup and recovery guidance grouped by fault class (`--channel`, `--json`). |
 | `wrr feedback` | Aggregate desensitized telemetry from `operations.jsonl` into local Markdown issue drafts (never auto-submitted; `--limit`, `--out`, `--json`). |
 
@@ -78,17 +79,30 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
   "hindsight_url": "http://127.0.0.1:18888",
   "hindsight_bank": "default",
   "mcporter_catalog_path": "~/.mcporter/catalog.json",
-  "cache_dir": null
+  "cache_dir": null,
+  "remote_serve_url": null,
+  "remote_serve_urls": [
+    "http://hub.lan.example:18991",
+    "http://hub.vpn.example:18991"
+  ]
 }
 ```
+
+### Remote Hub Bridge (`remote_serve_urls` & `--remote`)
+
+- **Ordered Failover**: Configure `remote_serve_url` and/or `remote_serve_urls` in `~/.config/wrr/profile.json` (or override via `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS`). WRR probes `GET /v1/health` with a `1.5s` connect timeout and `Authorization: Bearer <WRR_SERVE_TOKEN>` (resolved via `SecretStore`) and caches the first reachable hub for the run.
+- **Explicit Forwarding**: Run `wrr query "topic" --remote` (or `--remote http://hub.lan.example:18991`) and `wrr open "20-Areas/note.md" --remote` to forward full requests directly to the hub.
+- **Transparent Fallback**: When local `obsidian_vault_path` is unset/missing or local Linear credentials/CLIs are absent, `obsidian_qmd` and `linear` transparently forward to the hub while preserving canonical `obsidian:<relative_path>` and `linear:<key>` `source_family` identifiers. When offline/unreachable, probes degrade cleanly without breaking local queries.
 
 ### Zero-Plaintext Secret Resolution
 
 `SecretStore` resolves credentials strictly in memory without writing decrypted secrets to disk:
-1. Process environment variables (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `LINEAR_API_KEY`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
+1. Process environment variables (`GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
 2. Optional local `.env` file (`WRR_ENV_FILE` or `env_file_path` in `profile.json`)
 3. Optional SOPS + age encrypted JSON bundle (`WRR_SOPS_BUNDLE` or `sops_bundle_path`, decrypted in memory via `sops --decrypt`)
 4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries)
+
+When `GITHUB_TOKEN` or `GH_TOKEN` is resolved via `SecretStore`, `github` executes queries and `wrr open https://github.com/<owner>/<repo>[/...]` directly over authenticated GitHub REST without requiring the `gh` CLI.
 
 All child subprocesses have `OP_*`, `SOPS_AGE_*`, `WRR_SERVE_TOKEN`, and `WRR_SAG_TOKEN` stripped from their environment before launch.
 

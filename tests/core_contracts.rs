@@ -10,10 +10,18 @@ use wrr::decision::heuristic_judge::HeuristicJudge;
 use wrr::decision::jev_judge::JevJudge;
 use wrr::decision::local_judge::LocalOpenAiJudge;
 use wrr::decision::{DecisionJudge, HopDecisionState, JudgeMode, QueryPlanner, SourceDescriptor};
+use wrr::doctor::{probe_github_with_base, probe_linear, probe_obsidian_qmd_with_local};
 use wrr::feedback::{aggregate_feedback_events, render_issue_draft_markdown};
-use wrr::profile::{load_profile_from, parse_op_secret_ref, resolve_binary_in_dirs, ProfileConfig};
+use wrr::profile::{
+    load_profile_from, parse_op_secret_ref, resolve_binary_in_dirs,
+    resolved_remote_serve_urls_from, ProfileConfig,
+};
+use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
-use wrr::serve::{check_bearer_auth, serve_listener, validate_serve_bind, ServeState};
+use wrr::serve::{
+    check_bearer_auth, resolve_serve_token_and_validate, serve_listener, validate_serve_bind,
+    ServeState,
+};
 use wrr::session::{count_independent_primary_families, SessionLedger};
 use wrr::sources::academic::{AcademicAdapter, CitationEdge};
 use wrr::sources::github::GitHubAdapter;
@@ -23,6 +31,7 @@ use wrr::sources::obsidian_qmd::{extract_wikilinks, parse_yaml_frontmatter, Obsi
 use wrr::sources::opencli::{is_login_or_bridge_error, parse_first_json_value};
 use wrr::sources::optional_local::SagAdapter;
 use wrr::sources::packages::PackagesAdapter;
+use wrr::sources::{SourceAdapter, SourceRegistry};
 use wrr::telemetry::{
     classify_error, read_operations_from, record_operation_to, sanitize_feedback_text,
     OperationEvent,
@@ -744,7 +753,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     .await;
     assert_eq!(st_unauth, 401);
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.2.0
+    // Valid Bearer token => 200 OK on /v1/health with version 0.2.1
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -753,7 +762,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.2.0"));
+    assert_eq!(health_json["version"], json!("0.2.1"));
 
     // POST /v1/open on a temporary local .md file
     let tmp = tempfile::tempdir().unwrap();
@@ -1000,4 +1009,573 @@ fn test_cross_platform_binary_resolution_and_windows_obsidian_path_canonicalizat
     let fam_unix = canonicalize_obsidian_source_family(unix_note, Some(unix_root)).unwrap();
     assert_eq!(fam_win, "obsidian:20-Areas/Guide.md");
     assert_eq!(fam_win, fam_unix);
+}
+
+// === v0.2.1 Contract Tests: SecretStore Serve Auth, GitHub REST Direct, Remote Hub Bridge ===
+
+#[tokio::test]
+async fn test_serve_fail_closed_token_resolved_via_secret_store_profile_without_process_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env_path = tmp.path().join("serve.env");
+    std::fs::write(&env_path, "WRR_SERVE_TOKEN=secretstore-profile-token-021\n").unwrap();
+
+    let profile = ProfileConfig {
+        env_file_path: Some(env_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let secrets = SecretStore::with_profile_isolated(profile);
+    assert_eq!(
+        secrets.get("WRR_SERVE_TOKEN").await.as_deref(),
+        Some("secretstore-profile-token-021")
+    );
+
+    let non_loopback: SocketAddr = "0.0.0.0:18991".parse().unwrap();
+    let resolved = resolve_serve_token_and_validate(non_loopback, &secrets)
+        .await
+        .expect("non-loopback bind should succeed when SecretStore provides WRR_SERVE_TOKEN");
+    assert_eq!(resolved.as_deref(), Some("secretstore-profile-token-021"));
+
+    // Empty isolated SecretStore MUST fail closed on non-loopback while allowing loopback
+    let empty_secrets = SecretStore::with_profile_isolated(ProfileConfig::default());
+    assert!(resolve_serve_token_and_validate(non_loopback, &empty_secrets).await.is_err());
+    let loopback: SocketAddr = "127.0.0.1:18991".parse().unwrap();
+    assert_eq!(
+        resolve_serve_token_and_validate(loopback, &empty_secrets).await.unwrap(),
+        None
+    );
+}
+
+async fn spawn_mock_github_rest_server(expected_token: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tok = expected_token.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let lower = req.to_ascii_lowercase();
+                let auth_ok = req.contains(&format!("Bearer {}", tok))
+                    || lower.contains(&format!("authorization: bearer {}", tok.to_ascii_lowercase()));
+                let ua_ok = lower.contains("user-agent: wrr/0.2.1");
+
+                let (status, content_type, body) = if !auth_ok || !ua_ok {
+                    (
+                        "401 Unauthorized",
+                        "application/json",
+                        json!({"message": "Bad credentials or missing User-Agent"}).to_string(),
+                    )
+                } else if target.starts_with("/user") || target.starts_with("/rate_limit") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({"login": "example-user", "resources": {"core": {"limit": 5000, "remaining": 4999}}}).to_string(),
+                    )
+                } else if target.starts_with("/search/repositories") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "items": [{
+                                "full_name": "example-org/wrr-demo",
+                                "html_url": "https://github.com/example-org/wrr-demo",
+                                "description": "Direct GitHub REST test repository",
+                                "stargazers_count": 321,
+                                "license": { "spdx_id": "MIT" },
+                                "created_at": "2026-01-10T00:00:00Z",
+                                "pushed_at": "2026-12-01T00:00:00Z"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with("/search/code") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "items": [{
+                                "name": "router.rs",
+                                "path": "src/router.rs",
+                                "html_url": "https://github.com/example-org/wrr-demo/blob/main/src/router.rs",
+                                "repository": {
+                                    "full_name": "example-org/wrr-demo",
+                                    "description": "Direct GitHub REST test repository"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with("/search/issues") {
+                    ("200 OK", "application/json", json!({"items": []}).to_string())
+                } else if target == "/repos/example-org/wrr-demo" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "full_name": "example-org/wrr-demo",
+                            "html_url": "https://github.com/example-org/wrr-demo",
+                            "description": "Direct GitHub REST test repository",
+                            "stargazers_count": 321,
+                            "default_branch": "main",
+                            "created_at": "2026-01-10T00:00:00Z",
+                            "pushed_at": "2026-12-01T00:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/repos/example-org/wrr-demo/readme" {
+                    (
+                        "200 OK",
+                        "text/plain",
+                        "# WRR Demo\nDirect authenticated GitHub REST README content.\n".to_string(),
+                    )
+                } else if target.starts_with("/repos/example-org/wrr-demo/contents/src/lib.rs") {
+                    ("200 OK", "text/plain", "pub fn router_ready() -> bool { true }\n".to_string())
+                } else if target == "/repos/example-org/wrr-demo/issues/42" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "title": "REST mode verification",
+                            "state": "open",
+                            "body": "Confirmed direct REST works without gh CLI.",
+                            "created_at": "2026-12-01T00:00:00Z",
+                            "updated_at": "2026-12-05T00:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "application/json", json!({"message": "Not Found"}).to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn test_github_direct_rest_adapter_and_doctor_without_gh_cli() {
+    let mock_token = "mock-github-rest-token-v021";
+    let api_base = spawn_mock_github_rest_server(mock_token.to_string()).await;
+
+    let mut map = std::collections::HashMap::new();
+    map.insert("GITHUB_TOKEN".to_string(), mock_token.to_string());
+    let secrets = SecretStore::from_in_memory(map);
+
+    // Explicitly pass gh_bin = None so ZERO `gh` CLI binary is available
+    let adapter = GitHubAdapter::with_api_base(secrets.clone(), &api_base, None);
+
+    // 1. Search repos + code directly via authenticated REST
+    let items = adapter.search("wrr-demo", 4).await.unwrap();
+    assert!(items.len() >= 2, "expected repo + code matches, got {}", items.len());
+    assert_eq!(items[0].locator, "https://github.com/example-org/wrr-demo");
+    assert_eq!(items[0].source_family, "github.com/example-org/wrr-demo");
+    assert_eq!(items[0].metadata["provider"], json!("github_rest"));
+    assert!(items.iter().any(|it| it.metadata["kind"] == json!("code")));
+
+    // 2. Direct `wrr open` on repo README, blob, and issue via REST without `gh` CLI
+    let readme = adapter
+        .open("https://github.com/example-org/wrr-demo", Some((1, 10)))
+        .await
+        .unwrap();
+    assert_eq!(readme.title, "example-org/wrr-demo README");
+    assert!(readme.content.contains("Direct authenticated GitHub REST README"));
+    assert_eq!(readme.metadata["provider"], json!("github_rest"));
+
+    let blob = adapter
+        .open("https://github.com/example-org/wrr-demo/blob/main/src/lib.rs", None)
+        .await
+        .unwrap();
+    assert!(blob.content.contains("router_ready"));
+
+    let issue = adapter
+        .open("https://github.com/example-org/wrr-demo/issues/42", None)
+        .await
+        .unwrap();
+    assert_eq!(issue.title, "REST mode verification");
+    assert!(issue.content.contains("Confirmed direct REST works without gh CLI"));
+
+    // 3. `wrr doctor --live` reports github ok (`rest_auth_ok=true`) without `gh` CLI
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let health = probe_github_with_base(true, &secrets, &client, &api_base, None).await;
+    assert_eq!(health.status, HealthStatus::Ok);
+    assert!(
+        health.detail.contains("rest_auth_ok=true"),
+        "expected rest_auth_ok=true in detail, got: {}",
+        health.detail
+    );
+
+    // 4. Without token or `gh` CLI => MissingConfig
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let missing = probe_github_with_base(true, &empty_secrets, &client, &api_base, None).await;
+    assert_eq!(missing.status, HealthStatus::MissingConfig);
+}
+
+#[test]
+fn test_profile_remote_serve_urls_merging_and_ordering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p_path = tmp.path().join("profile.json");
+    let payload = json!({
+        "remote_serve_url": "http://127.0.0.1:18991/",
+        "remote_serve_urls": [
+            "http://127.0.0.1:18991",
+            "http://127.0.0.1:18992/",
+            "http://localhost:18993"
+        ]
+    });
+    std::fs::write(&p_path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+
+    let cfg = load_profile_from(&p_path);
+    let merged = resolved_remote_serve_urls_from(&cfg);
+    assert_eq!(
+        merged,
+        vec![
+            "http://127.0.0.1:18991".to_string(),
+            "http://127.0.0.1:18992".to_string(),
+            "http://localhost:18993".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port_degradation() {
+    // Prepare a synthetic Obsidian vault served by a real loopback `wrr serve` hub
+    let hub_vault = tempfile::tempdir().unwrap();
+    let note_dir = hub_vault.path().join("20-Areas/Architecture");
+    std::fs::create_dir_all(&note_dir).unwrap();
+    let note_path = note_dir.join("WRR_Hub_Note.md");
+    std::fs::write(
+        &note_path,
+        "---\ntitle: WRR Remote Hub Architecture\nstatus: evergreen\ncreated: 2026-12-08\n---\n# WRR Remote Hub Architecture\nTransparent cross-device remote hub fallback preserves canonical source family.\n",
+    )
+    .unwrap();
+
+    let hub_token = "loopback-hub-bearer-token-021";
+    let hub_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let hub_obs = ObsidianQmdAdapter::with_vault_root_and_remote(
+        Some(hub_vault.path().to_path_buf()),
+        RemoteHubClient::disabled(hub_secrets.clone()),
+    );
+    let hub_sources = SourceRegistry::with_custom_obsidian(
+        hub_secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(hub_secrets.clone()),
+        hub_obs,
+    );
+    let hub_engine = ResearchEngine::with_components(JudgeMode::Heuristic, hub_secrets, hub_sources);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = listener.local_addr().unwrap();
+    let hub_url = format!("http://{}", hub_addr);
+    let state = Arc::new(ServeState::with_engine(hub_engine, Some(hub_token.to_string())));
+    let server = tokio::spawn(async move {
+        let _ = serve_listener(listener, state).await;
+    });
+
+    // Reserve and drop a loopback listener to obtain a guaranteed closed port
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let closed_url = format!("http://{}", closed_addr);
+
+    let mut client_secret_map = std::collections::HashMap::new();
+    client_secret_map.insert("WRR_SERVE_TOKEN".to_string(), hub_token.to_string());
+    let client_secrets = SecretStore::from_in_memory(client_secret_map);
+
+    // Ordered failover list: closed port first, healthy hub second!
+    let failover_hub = RemoteHubClient::with_urls(
+        vec![closed_url.clone(), hub_url.clone()],
+        client_secrets.clone(),
+    );
+
+    // (a) Explicit remote query forwarding (`POST /v1/query` with sources=["obsidian_qmd"])
+    let remote_resp = failover_hub
+        .query(&RemoteQueryRequest {
+            question: "WRR Remote Hub Architecture".to_string(),
+            context: None,
+            session_id: None,
+            steering: None,
+            judge: Some("heuristic".to_string()),
+            mode: Some("fast".to_string()),
+            sources: Some(vec!["obsidian_qmd".to_string()]),
+            max_hops: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !remote_resp.citations.is_empty(),
+        "expected citations from remote hub query"
+    );
+    assert_eq!(
+        remote_resp.citations[0].source_family,
+        "obsidian:20-Areas/Architecture/WRR_Hub_Note.md"
+    );
+
+    // (b) Transparent `obsidian_qmd` fallback when local vault is unset (`None`)
+    let client_obs = ObsidianQmdAdapter::with_vault_root_and_remote(None, failover_hub.clone());
+    let fallback_items = client_obs
+        .search("WRR Remote Hub Architecture", 4)
+        .await
+        .unwrap();
+    assert!(!fallback_items.is_empty());
+    assert_eq!(fallback_items[0].source, "obsidian_qmd");
+    assert_eq!(
+        fallback_items[0].source_family,
+        "obsidian:20-Areas/Architecture/WRR_Hub_Note.md"
+    );
+    assert_eq!(fallback_items[0].metadata["via_remote_hub"], json!(true));
+
+    // Transparent `POST /v1/open` for Obsidian `.md` relative locator via remote hub
+    let opened = client_obs
+        .open("20-Areas/Architecture/WRR_Hub_Note.md", Some((1, 20)))
+        .await
+        .unwrap();
+    assert_eq!(opened.title, "WRR Remote Hub Architecture");
+    assert!(opened
+        .content
+        .contains("Transparent cross-device remote hub fallback"));
+    assert_eq!(opened.metadata["via_remote_hub"], json!(true));
+
+    // Verify end-to-end CLI `wrr query --remote <url>` & `wrr open --remote <url>` using profile `.env` (no process WRR_SERVE_TOKEN!)
+    let cli_tmp = tempfile::tempdir().unwrap();
+    let cli_env_file = cli_tmp.path().join("client.env");
+    std::fs::write(&cli_env_file, format!("WRR_SERVE_TOKEN={}\n", hub_token)).unwrap();
+    let cli_profile = cli_tmp.path().join("profile.json");
+    std::fs::write(
+        &cli_profile,
+        serde_json::to_string_pretty(&json!({
+            "env_file_path": cli_env_file.to_string_lossy(),
+            "remote_serve_urls": [closed_url, hub_url]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cli_query = tokio::process::Command::new(env!("CARGO_BIN_EXE_wrr"))
+        .env_remove("WRR_SERVE_TOKEN")
+        .env_remove("WRR_REMOTE_URL")
+        .env_remove("WRR_REMOTE_SERVE_URLS")
+        .env("WRR_PROFILE_PATH", &cli_profile)
+        .env("WRR_CACHE_DIR", cli_tmp.path())
+        .args([
+            "query",
+            "WRR Remote Hub Architecture",
+            "--remote",
+            "--sources",
+            "obsidian_qmd",
+            "--mode",
+            "fast",
+            "--judge",
+            "heuristic",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_query.status.success(),
+        "wrr query --remote failed: {}",
+        String::from_utf8_lossy(&cli_query.stderr)
+    );
+    let cli_q_json: serde_json::Value = serde_json::from_slice(&cli_query.stdout).unwrap();
+    assert_eq!(
+        cli_q_json["citations"][0]["source_family"],
+        json!("obsidian:20-Areas/Architecture/WRR_Hub_Note.md")
+    );
+
+    let cli_open = tokio::process::Command::new(env!("CARGO_BIN_EXE_wrr"))
+        .env_remove("WRR_SERVE_TOKEN")
+        .env("WRR_PROFILE_PATH", &cli_profile)
+        .args([
+            "open",
+            "20-Areas/Architecture/WRR_Hub_Note.md",
+            "--remote",
+            &hub_url,
+            "--lines",
+            "1:20",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_open.status.success(),
+        "wrr open --remote <url> failed: {}",
+        String::from_utf8_lossy(&cli_open.stderr)
+    );
+    let cli_o_json: serde_json::Value = serde_json::from_slice(&cli_open.stdout).unwrap();
+    assert_eq!(cli_o_json["title"], json!("WRR Remote Hub Architecture"));
+
+    // (c) Fast clean fallback when `remote_serve_urls` points ONLY to a closed/unreachable port
+    let offline_hub = RemoteHubClient::with_urls(vec![closed_url], client_secrets.clone());
+    let t0 = std::time::Instant::now();
+    let offline_obs = ObsidianQmdAdapter::with_vault_root_and_remote(None, offline_hub.clone());
+    assert!(offline_obs.search("WRR", 4).await.is_err());
+    let offline_elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        offline_elapsed_ms < 2500,
+        "closed port fallback should fail fast (<2500ms), took {}ms",
+        offline_elapsed_ms
+    );
+
+    // Full ResearchEngine query with offline remote hub completes cleanly without crashing or hanging
+    let offline_sources = SourceRegistry::with_custom_obsidian(
+        client_secrets.clone(),
+        std::collections::HashMap::new(),
+        offline_hub.clone(),
+        ObsidianQmdAdapter::with_vault_root_and_remote(None, offline_hub.clone()),
+    );
+    let offline_engine = ResearchEngine::with_components(
+        JudgeMode::Heuristic,
+        client_secrets.clone(),
+        offline_sources,
+    );
+    let offline_resp = offline_engine
+        .run_query(QueryOptions {
+            question: "offline laptop fallback check".to_string(),
+            context: None,
+            session_id: None,
+            steering: None,
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["obsidian_qmd".to_string()]),
+            max_hops: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(offline_resp.hops_executed, 1);
+
+    // Doctor probe against reachable vs offline hub without mutating global env vars
+    let doc_ok = probe_obsidian_qmd_with_local(true, None, None, &failover_hub).await;
+    let doc_offline = probe_obsidian_qmd_with_local(true, None, None, &offline_hub).await;
+    assert_eq!(doc_ok.status, HealthStatus::Ok);
+    assert!(doc_ok.detail.contains("mode=remote_hub"));
+    assert_eq!(doc_offline.status, HealthStatus::UpstreamError);
+    assert!(doc_offline.detail.contains("mode=remote_hub"));
+
+    // Verify LinearAdapter remote-only fallback path & probe_linear signature
+    let offline_linear = LinearAdapter::with_remote_only(client_secrets.clone(), offline_hub.clone());
+    assert!(offline_linear.search("ENG-123", 2).await.is_err());
+    let _ = probe_linear(false, &client_secrets, &reqwest::Client::new(), &failover_hub).await;
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_linear_remote_hub_fallback_preserves_canonical_source_family() {
+    let token = "linear-hub-token-021";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hub_url = format!("http://{}", addr);
+
+    let mock_query_resp = json!({
+        "session_id": "lin_remote_1",
+        "question": "ENG-404",
+        "judge_mode": "heuristic",
+        "delivery_mode": "fast",
+        "hops_executed": 1,
+        "max_hops": 1,
+        "summary": "Linear issue summary",
+        "judgment": {
+            "backend_used": "heuristic",
+            "planner_used": "heuristic",
+            "screening": "local-only",
+            "answerable": 0.9,
+            "sufficient": true,
+            "sufficiency": 0.9,
+            "dropped_injection_ids": [],
+            "independent_primary_families": 1,
+            "scout_lead_count": 0,
+            "early_stop_reason": null,
+            "rationale": "ok"
+        },
+        "citations": [{
+            "index": 1,
+            "id": "ev_lin_404",
+            "locator": "https://linear.app/example-org/issue/ENG-404/remote-bridge",
+            "title": "ENG-404: Remote Hub Bridge [In Progress]",
+            "source": "linear",
+            "source_family": "linear:ENG-404",
+            "tier": "primary",
+            "read_depth": "partial_window",
+            "published_at": "2026-12-01",
+            "updated_at": "2026-12-08",
+            "observed_at": "2026-12-08T00:00:00Z",
+            "verbatim_quote": "[ENG-404] Remote Hub Bridge | State: In Progress"
+        }],
+        "evidence": [],
+        "open_gaps": [],
+        "counter_evidence_checked": false,
+        "hop_trace": [],
+        "ledger_path": ""
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let qbody = mock_query_resp.clone();
+            let tok = token.to_string();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let auth_ok = req.contains(&format!("Bearer {}", tok));
+                let (status, body) = if !auth_ok {
+                    ("401 Unauthorized", json!({"error": "unauthorized"}).to_string())
+                } else if target == "/v1/health" {
+                    ("200 OK", json!({"status": "ok", "version": "0.2.1"}).to_string())
+                } else if target == "/v1/query" {
+                    ("200 OK", qbody)
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut map = std::collections::HashMap::new();
+    map.insert("WRR_SERVE_TOKEN".to_string(), token.to_string());
+    let secrets = SecretStore::from_in_memory(map);
+    let hub = RemoteHubClient::with_urls(vec![hub_url], secrets.clone());
+    let linear = LinearAdapter::with_remote_only(secrets, hub);
+
+    let items = linear.search("ENG-404", 3).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].source, "linear");
+    assert_eq!(items[0].source_family, "linear:ENG-404");
+    assert_eq!(items[0].metadata["via_remote_hub"], json!(true));
+
+    server.abort();
 }

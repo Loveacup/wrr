@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
+use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
+use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
 use wrr::setup::run_setup;
-use wrr::types::DeliveryMode;
+use wrr::types::{DeliveryMode, OpenResponse, QueryResponse};
 use wrr::verify::{QueryOptions, ResearchEngine};
 
 #[derive(Parser, Debug)]
@@ -48,6 +50,9 @@ enum Commands {
         /// Maximum autonomous escalation hops
         #[arg(long, default_value_t = 3)]
         max_hops: usize,
+        /// Forward query to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
+        remote: Option<String>,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -59,6 +64,9 @@ enum Commands {
         /// Optional 1-based inclusive line window formatted as start:end (e.g., 1:60)
         #[arg(long)]
         lines: Option<String>,
+        /// Forward open request to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
+        remote: Option<String>,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -117,6 +125,61 @@ fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
     Ok((start, end))
 }
 
+fn build_explicit_remote_hub(raw_url: &str, secrets: SecretStore) -> Result<RemoteHubClient> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        let hub = RemoteHubClient::from_env_and_profile(secrets);
+        if !hub.is_configured() {
+            anyhow::bail!(
+                "--remote requested, but no remote hub configured (set remote_serve_urls in ~/.config/wrr/profile.json, WRR_REMOTE_URL / WRR_REMOTE_SERVE_URLS, or pass --remote <URL>)"
+            );
+        }
+        Ok(hub)
+    } else {
+        Ok(RemoteHubClient::with_urls(
+            vec![trimmed.to_string()],
+            secrets,
+        ))
+    }
+}
+
+fn print_query_response(resp: &QueryResponse, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+    } else {
+        println!(
+            "Session: {} (mode={}, hops={}/{}, judge={})",
+            resp.session_id,
+            resp.delivery_mode,
+            resp.hops_executed,
+            resp.max_hops,
+            resp.judgment.backend_used
+        );
+        println!("{}", resp.summary);
+        println!("\nCitations ({}):", resp.citations.len());
+        for c in &resp.citations {
+            println!(
+                "  [{}] {} — {} ({})",
+                c.index, c.title, c.locator, c.source_family
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_open_response(resp: &OpenResponse, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+    } else {
+        println!(
+            "# {} ({}, depth={:?}, lines={:?}/{})",
+            resp.title, resp.source, resp.read_depth, resp.line_range, resp.total_lines
+        );
+        println!("{}", resp.content);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -130,6 +193,7 @@ async fn main() -> Result<()> {
             mode,
             sources,
             max_hops,
+            remote,
             json,
         } => {
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
@@ -140,6 +204,35 @@ async fn main() -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
             });
+
+            if let Some(remote_target) = remote {
+                let secrets = SecretStore::new();
+                let hub = build_explicit_remote_hub(&remote_target, secrets)?;
+                let resp = hub
+                    .query(&RemoteQueryRequest {
+                        question,
+                        context,
+                        session_id: session,
+                        steering,
+                        judge: Some(judge_mode.as_str().to_string()),
+                        mode: Some(delivery_mode.as_str().to_string()),
+                        sources: explicit_sources,
+                        max_hops: Some(max_hops),
+                    })
+                    .await?;
+                if delivery_mode == DeliveryMode::Staged {
+                    let ev = serde_json::json!({
+                        "event": "final_report",
+                        "preliminary_unverified": false,
+                        "report": resp,
+                    });
+                    println!("{}", serde_json::to_string(&ev)?);
+                } else {
+                    print_query_response(&resp, json)?;
+                }
+                return Ok(());
+            }
+
             let engine = ResearchEngine::new(judge_mode);
             let opts = QueryOptions {
                 question,
@@ -163,48 +256,29 @@ async fn main() -> Result<()> {
                 let _ = engine.run_query_with_emitter(opts, Some(&mut emit)).await?;
             } else {
                 let resp = engine.run_query(opts).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else {
-                    println!(
-                        "Session: {} (mode={}, hops={}/{}, judge={})",
-                        resp.session_id,
-                        resp.delivery_mode,
-                        resp.hops_executed,
-                        resp.max_hops,
-                        resp.judgment.backend_used
-                    );
-                    println!("{}", resp.summary);
-                    println!("\nCitations ({}):", resp.citations.len());
-                    for c in &resp.citations {
-                        println!(
-                            "  [{}] {} — {} ({})",
-                            c.index, c.title, c.locator, c.source_family
-                        );
-                    }
-                }
+                print_query_response(&resp, json)?;
             }
         }
         Commands::Open {
             locator,
             lines,
+            remote,
             json,
         } => {
             let line_range = match lines {
                 Some(ref s) => Some(parse_line_range(s)?),
                 None => None,
             };
+            if let Some(remote_target) = remote {
+                let secrets = SecretStore::new();
+                let hub = build_explicit_remote_hub(&remote_target, secrets)?;
+                let resp = hub.open(&locator, line_range).await?;
+                print_open_response(&resp, json)?;
+                return Ok(());
+            }
             let engine = ResearchEngine::new(JudgeMode::Heuristic);
             let resp = engine.sources().open_locator(&locator, line_range).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else {
-                println!(
-                    "# {} ({}, depth={:?}, lines={:?}/{})",
-                    resp.title, resp.source, resp.read_depth, resp.line_range, resp.total_lines
-                );
-                println!("{}", resp.content);
-            }
+            print_open_response(&resp, json)?;
         }
         Commands::Doctor { live, json } => {
             let report = run_doctor(live).await?;

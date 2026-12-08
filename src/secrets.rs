@@ -1,11 +1,11 @@
 use crate::profile::{
-    load_profile, parse_op_secret_ref, resolve_binary_or_name, resolved_env_file_path,
-    resolved_local_judge_api_key_envs, resolved_op_env_path, resolved_sops_bundle_path,
-    user_home_dir,
+    expand_tilde, load_profile, parse_op_secret_ref, resolve_binary_or_name,
+    resolved_env_file_path, resolved_local_judge_api_key_envs, resolved_op_env_path,
+    resolved_sops_bundle_path, user_home_dir, ProfileConfig,
 };
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::RwLock;
@@ -48,6 +48,8 @@ pub struct SecretStore {
 
 #[derive(Default)]
 struct SecretStoreInner {
+    profile_override: Option<ProfileConfig>,
+    ignore_process_env: bool,
     cache: RwLock<HashMap<String, String>>,
     env_file_loaded: RwLock<bool>,
     env_file_map: RwLock<HashMap<String, String>>,
@@ -58,6 +60,85 @@ struct SecretStoreInner {
 impl SecretStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a `SecretStore` bound to an explicit `ProfileConfig` (falling back to process env first).
+    pub fn with_profile(profile: ProfileConfig) -> Self {
+        Self {
+            inner: Arc::new(SecretStoreInner {
+                profile_override: Some(profile),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Construct a `SecretStore` bound strictly to an explicit `ProfileConfig` without reading process env.
+    /// Useful for isolated unit tests verifying profile/env-file/SOPS secret resolution.
+    pub fn with_profile_isolated(profile: ProfileConfig) -> Self {
+        Self {
+            inner: Arc::new(SecretStoreInner {
+                profile_override: Some(profile),
+                ignore_process_env: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Construct a `SecretStore` pre-populated with in-memory test secrets (never reads process env or disk).
+    pub fn from_in_memory(secrets: HashMap<String, String>) -> Self {
+        Self {
+            inner: Arc::new(SecretStoreInner {
+                profile_override: Some(ProfileConfig::default()),
+                ignore_process_env: true,
+                cache: RwLock::new(secrets),
+                env_file_loaded: RwLock::new(true),
+                sops_loaded: RwLock::new(true),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn effective_profile(&self) -> ProfileConfig {
+        self.inner
+            .profile_override
+            .clone()
+            .unwrap_or_else(load_profile)
+    }
+
+    fn effective_env_file_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.inner.profile_override {
+            return p
+                .env_file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde);
+        }
+        resolved_env_file_path()
+    }
+
+    fn effective_sops_bundle_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.inner.profile_override {
+            return p
+                .sops_bundle_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde);
+        }
+        resolved_sops_bundle_path()
+    }
+
+    fn effective_op_env_path(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.inner.profile_override {
+            return p
+                .op_env_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde);
+        }
+        resolved_op_env_path()
     }
 
     fn parse_env_file(path: &Path) -> HashMap<String, String> {
@@ -92,7 +173,7 @@ impl SecretStore {
         if *self.inner.env_file_loaded.read().await {
             return;
         }
-        let parsed = match resolved_env_file_path() {
+        let parsed = match self.effective_env_file_path() {
             Some(path) if path.is_file() => Self::parse_env_file(&path),
             _ => HashMap::new(),
         };
@@ -104,7 +185,7 @@ impl SecretStore {
         if *self.inner.sops_loaded.read().await {
             return Ok(());
         }
-        let Some(bundle) = resolved_sops_bundle_path() else {
+        let Some(bundle) = self.effective_sops_bundle_path() else {
             *self.inner.sops_loaded.write().await = true;
             return Ok(());
         };
@@ -121,6 +202,12 @@ impl SecretStore {
                 .join("age")
                 .join("keys.txt")
         });
+        if let Some(v) = std::env::var("SOPS_AGE_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cmd.env("SOPS_AGE_KEY", v);
+        }
         if let Some(v) = std::env::var("SOPS_AGE_KEY_FILE").ok().filter(|s| !s.trim().is_empty()) {
             cmd.env("SOPS_AGE_KEY_FILE", v);
         } else if let Some(ref p) = default_age {
@@ -153,16 +240,20 @@ impl SecretStore {
     pub async fn get_env_or_sops(&self, names: &[&str]) -> Option<String> {
         for name in names {
             if let Some(v) = self.inner.cache.read().await.get(*name).cloned() {
-                return Some(v);
-            }
-            if let Ok(v) = std::env::var(name) {
                 if !v.trim().is_empty() {
-                    self.inner
-                        .cache
-                        .write()
-                        .await
-                        .insert((*name).to_string(), v.clone());
                     return Some(v);
+                }
+            }
+            if !self.inner.ignore_process_env {
+                if let Ok(v) = std::env::var(name) {
+                    if !v.trim().is_empty() {
+                        self.inner
+                            .cache
+                            .write()
+                            .await
+                            .insert((*name).to_string(), v.clone());
+                        return Some(v);
+                    }
                 }
             }
         }
@@ -171,12 +262,14 @@ impl SecretStore {
             let emap = self.inner.env_file_map.read().await;
             for name in names {
                 if let Some(v) = emap.get(*name) {
-                    self.inner
-                        .cache
-                        .write()
-                        .await
-                        .insert((*name).to_string(), v.clone());
-                    return Some(v.clone());
+                    if !v.trim().is_empty() {
+                        self.inner
+                            .cache
+                            .write()
+                            .await
+                            .insert((*name).to_string(), v.clone());
+                        return Some(v.clone());
+                    }
                 }
             }
         }
@@ -185,21 +278,38 @@ impl SecretStore {
             let smap = self.inner.sops_map.read().await;
             for name in names {
                 if let Some(v) = smap.get(*name) {
-                    self.inner
-                        .cache
-                        .write()
-                        .await
-                        .insert((*name).to_string(), v.clone());
-                    return Some(v.clone());
+                    if !v.trim().is_empty() {
+                        self.inner
+                            .cache
+                            .write()
+                            .await
+                            .insert((*name).to_string(), v.clone());
+                        return Some(v.clone());
+                    }
                 }
             }
         }
         None
     }
 
+    /// Resolve a single secret by name across env -> `.env` -> SOPS+age bundle -> `op_secret_refs`.
+    pub async fn get(&self, name: &str) -> Option<String> {
+        if let Some(v) = self.get_env_or_sops(&[name]).await {
+            let trimmed = v.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        self.get_op_ref_for_names(&[name])
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     /// Resolve a secret using `op_secret_refs` configured in `~/.config/wrr/profile.json`.
     pub async fn get_op_ref_for_names(&self, names: &[&str]) -> Result<String> {
-        let profile = load_profile();
+        let profile = self.effective_profile();
         for name in names {
             if let Some(raw_ref) = profile.op_secret_refs.get(*name) {
                 if let Some((vault, item_id, field)) = parse_op_secret_ref(raw_ref) {
@@ -237,12 +347,13 @@ impl SecretStore {
             return Ok(v);
         }
 
-        let op_vars = match resolved_op_env_path() {
+        let op_vars = match self.effective_op_env_path() {
             Some(path) if path.is_file() => Self::parse_env_file(&path),
             _ => HashMap::new(),
         };
-        let sa_token = std::env::var("OP_SERVICE_ACCOUNT_TOKEN")
-            .ok()
+        let sa_token = (!self.inner.ignore_process_env)
+            .then(|| std::env::var("OP_SERVICE_ACCOUNT_TOKEN").ok())
+            .flatten()
             .filter(|s| !s.is_empty())
             .or_else(|| op_vars.get("OP_SERVICE_ACCOUNT_TOKEN").cloned())
             .ok_or_else(|| {
@@ -354,7 +465,22 @@ impl SecretStore {
     }
 
     pub async fn get_serve_token(&self) -> Option<String> {
-        self.get_env_or_sops(&["WRR_SERVE_TOKEN"]).await
+        self.get("WRR_SERVE_TOKEN").await
+    }
+
+    pub async fn get_github_token(&self) -> Option<String> {
+        let names = ["GITHUB_TOKEN", "GH_TOKEN"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 
     pub async fn get_sag_url(&self) -> Option<String> {

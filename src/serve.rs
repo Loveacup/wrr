@@ -1,5 +1,6 @@
 use crate::decision::JudgeMode;
 use crate::doctor::{load_cached_doctor_report, run_doctor};
+use crate::profile::load_profile;
 use crate::secrets::SecretStore;
 use crate::types::DeliveryMode;
 use crate::verify::{QueryOptions, ResearchEngine};
@@ -57,6 +58,17 @@ pub fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: Opti
     constant_time_eq(provided.trim().as_bytes(), expected.trim().as_bytes())
 }
 
+/// Resolve `WRR_SERVE_TOKEN` through `SecretStore` (process env -> `.env` -> SOPS+age -> 1P SA)
+/// and enforce the fail-closed non-loopback bind gate.
+pub async fn resolve_serve_token_and_validate(
+    addr: SocketAddr,
+    secrets: &SecretStore,
+) -> Result<Option<String>> {
+    let token = secrets.get("WRR_SERVE_TOKEN").await;
+    validate_serve_bind(addr, token.as_deref())?;
+    Ok(token)
+}
+
 pub struct ServeState {
     pub engine: ResearchEngine,
     pub token: Option<String>,
@@ -65,8 +77,12 @@ pub struct ServeState {
 
 impl ServeState {
     pub fn new(token: Option<String>) -> Self {
+        Self::with_engine(ResearchEngine::new_local_only(JudgeMode::Auto), token)
+    }
+
+    pub fn with_engine(engine: ResearchEngine, token: Option<String>) -> Self {
         Self {
-            engine: ResearchEngine::new(JudgeMode::Auto),
+            engine,
             token: token.filter(|t| !t.trim().is_empty()),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         }
@@ -103,9 +119,9 @@ pub async fn run_serve(bind_str: &str) -> Result<()> {
     let addr: SocketAddr = bind_str
         .parse()
         .with_context(|| format!("invalid --bind socket address '{}'", bind_str))?;
-    let secrets = SecretStore::new();
-    let token = secrets.get_serve_token().await;
-    validate_serve_bind(addr, token.as_deref())?;
+    let profile = load_profile();
+    let secrets = SecretStore::with_profile(profile);
+    let token = resolve_serve_token_and_validate(addr, &secrets).await?;
 
     let listener = TcpListener::bind(addr)
         .await
@@ -252,10 +268,10 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     .transpose()
                     .unwrap_or(Some(DeliveryMode::Auto))
                     .unwrap_or(DeliveryMode::Auto);
-                let engine = if jmode == JudgeMode::Auto {
+                let engine = if jmode == state.engine.judge_mode() {
                     None
                 } else {
-                    Some(ResearchEngine::new(jmode))
+                    Some(ResearchEngine::new_local_only(jmode))
                 };
                 let eng_ref = engine.as_ref().unwrap_or(&state.engine);
                 let opts = QueryOptions {

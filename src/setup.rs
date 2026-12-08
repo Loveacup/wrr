@@ -148,16 +148,16 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         ),
         "github" => (
             vec![
-                "Run `gh auth status` and re-authenticate with `gh auth login` if expired.".into(),
+                "Provide `GITHUB_TOKEN` (or `GH_TOKEN`) via env or SOPS+age bundle for direct authenticated REST mode, OR run `gh auth login`.".into(),
             ],
-            vec!["GH_TOKEN".into()],
+            vec!["GITHUB_TOKEN".into(), "GH_TOKEN".into()],
         ),
         "linear" => (
             vec![
-                "Verify `orca linear search WRR --limit 1 --json` or set `LINEAR_API_KEY` via env or SOPS+age.".into(),
+                "Verify `orca linear search WRR --limit 1 --json`, set `LINEAR_API_KEY` via env/SOPS+age, or configure `remote_serve_urls` + `WRR_SERVE_TOKEN` to bridge via a remote `wrr serve` hub.".into(),
                 "Optionally install/authenticate the `linear` CLI on your PATH.".into(),
             ],
-            vec!["LINEAR_API_KEY".into(), "ORCA_CLI_COMMAND".into()],
+            vec!["LINEAR_API_KEY".into(), "ORCA_CLI_COMMAND".into(), "WRR_REMOTE_URL".into(), "WRR_SERVE_TOKEN".into()],
         ),
         "opencli" => (
             vec![
@@ -198,9 +198,9 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         ),
         "obsidian_qmd" => (
             vec![
-                "Run `qmd status` and verify `WRR_OBSIDIAN_VAULT` (or `obsidian_vault_path` in `~/.config/wrr/profile.json`) is readable.".into(),
+                "Run `qmd status` and verify `WRR_OBSIDIAN_VAULT` (or `obsidian_vault_path` in `~/.config/wrr/profile.json`) is readable, OR configure `remote_serve_urls` + `WRR_SERVE_TOKEN` for transparent remote hub access.".into(),
             ],
-            vec!["WRR_OBSIDIAN_VAULT".into()],
+            vec!["WRR_OBSIDIAN_VAULT".into(), "WRR_REMOTE_URL".into(), "WRR_SERVE_TOKEN".into()],
         ),
         _ if id.starts_with("tikhub-") || id == "exa" || id == "context7" => (
             vec![

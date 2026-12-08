@@ -1,0 +1,447 @@
+use crate::profile::resolved_remote_serve_urls;
+use crate::secrets::SecretStore;
+use crate::types::{
+    canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
+    OpenResponse, QueryResponse,
+};
+use anyhow::{anyhow, Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use url::Url;
+
+pub const REMOTE_HUB_CONNECT_TIMEOUT_MS: u64 = 1500;
+pub const REMOTE_HUB_PROBE_TIMEOUT_MS: u64 = 2500;
+pub const REMOTE_HUB_RPC_TIMEOUT_SECS: u64 = 60;
+const WRR_USER_AGENT: &str = concat!("wrr/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteQueryRequest {
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steering: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RemoteHubProbeError {
+    NotConfigured,
+    AuthFailed(String),
+    Unreachable(String),
+}
+
+impl std::fmt::Display for RemoteHubProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => write!(f, "no remote wrr serve hub URLs configured"),
+            Self::AuthFailed(msg) => write!(f, "remote hub auth failed: {}", msg),
+            Self::Unreachable(msg) => write!(f, "remote hub unreachable: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for RemoteHubProbeError {}
+
+#[derive(Clone)]
+pub struct RemoteHubClient {
+    urls: Vec<String>,
+    secrets: SecretStore,
+    probe_client: reqwest::Client,
+    rpc_client: reqwest::Client,
+    cached_probe: Arc<RwLock<Option<std::result::Result<(String, u64), RemoteHubProbeError>>>>,
+}
+
+impl RemoteHubClient {
+    pub fn from_env_and_profile(secrets: SecretStore) -> Self {
+        Self::with_urls(resolved_remote_serve_urls(), secrets)
+    }
+
+    pub fn disabled(secrets: SecretStore) -> Self {
+        Self::with_urls(Vec::new(), secrets)
+    }
+
+    pub fn with_urls(raw_urls: Vec<String>, secrets: SecretStore) -> Self {
+        let mut urls = Vec::new();
+        for u in raw_urls {
+            let trimmed = u.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && !urls.iter().any(|x| x == trimmed) {
+                urls.push(trimmed.to_string());
+            }
+        }
+        let probe_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(REMOTE_HUB_CONNECT_TIMEOUT_MS))
+            .timeout(Duration::from_millis(REMOTE_HUB_PROBE_TIMEOUT_MS))
+            .user_agent(WRR_USER_AGENT)
+            .build()
+            .unwrap_or_default();
+        let rpc_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(REMOTE_HUB_CONNECT_TIMEOUT_MS))
+            .timeout(Duration::from_secs(REMOTE_HUB_RPC_TIMEOUT_SECS))
+            .user_agent(WRR_USER_AGENT)
+            .build()
+            .unwrap_or_default();
+        Self {
+            urls,
+            secrets,
+            probe_client,
+            rpc_client,
+            cached_probe: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.urls.is_empty()
+    }
+
+    pub fn configured_urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    pub fn is_loopback_url(raw: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        unbracketed
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    }
+
+    /// Probes the configured `remote_serve_urls` in order using a tight `1.5s` connect timeout
+    /// on `GET /v1/health`, caching the active hub URL for the lifetime of this client.
+    pub async fn probe_reachable_hub(
+        &self,
+    ) -> std::result::Result<(String, u64), RemoteHubProbeError> {
+        if self.urls.is_empty() {
+            return Err(RemoteHubProbeError::NotConfigured);
+        }
+        if let Some(cached) = self.cached_probe.read().await.clone() {
+            return cached;
+        }
+
+        let token = self.secrets.get("WRR_SERVE_TOKEN").await;
+        let mut auth_errors = Vec::new();
+        let mut net_errors = Vec::new();
+
+        for base in &self.urls {
+            if !Self::is_loopback_url(base) && token.is_none() {
+                auth_errors.push(format!(
+                    "{}: missing WRR_SERVE_TOKEN for non-loopback hub",
+                    base
+                ));
+                continue;
+            }
+            let health_url = format!("{}/v1/health", base);
+            let t0 = Instant::now();
+            let mut req = self
+                .probe_client
+                .get(&health_url)
+                .header("X-WRR-Hop", "1");
+            if let Some(ref tok) = token {
+                req = req.header("Authorization", format!("Bearer {}", tok));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let ok = Ok((base.clone(), ms));
+                    *self.cached_probe.write().await = Some(ok.clone());
+                    return ok;
+                }
+                Ok(resp)
+                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+                {
+                    auth_errors.push(format!("{}: HTTP {}", base, resp.status().as_u16()));
+                }
+                Ok(resp) => {
+                    net_errors.push(format!("{}: HTTP {}", base, resp.status().as_u16()));
+                }
+                Err(e) => {
+                    net_errors.push(format!("{}: {}", base, e));
+                }
+            }
+        }
+
+        let err = if !auth_errors.is_empty() && net_errors.is_empty() {
+            RemoteHubProbeError::AuthFailed(auth_errors.join("; "))
+        } else {
+            let mut combined = net_errors;
+            combined.extend(auth_errors);
+            RemoteHubProbeError::Unreachable(combined.join("; "))
+        };
+        *self.cached_probe.write().await = Some(Err(err.clone()));
+        Err(err)
+    }
+
+    /// Forward a full `POST /v1/query` request to the first reachable remote `wrr serve` hub.
+    pub async fn query(&self, payload: &RemoteQueryRequest) -> Result<QueryResponse> {
+        let (hub, _) = self
+            .probe_reachable_hub()
+            .await
+            .map_err(|e| anyhow!("{}", e))?;
+        let token = self.secrets.get("WRR_SERVE_TOKEN").await;
+        let url = format!("{}/v1/query", hub);
+        let mut req = self
+            .rpc_client
+            .post(&url)
+            .header("X-WRR-Hop", "1")
+            .json(payload);
+        if let Some(ref tok) = token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("remote wrr query failed against {}", hub))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "remote wrr query returned HTTP {} from {}: {}",
+                status.as_u16(),
+                hub,
+                err_text.chars().take(240).collect::<String>()
+            ));
+        }
+        resp.json::<QueryResponse>()
+            .await
+            .with_context(|| format!("invalid QueryResponse JSON from {}", hub))
+    }
+
+    /// Forward a `POST /v1/open` locator request to the first reachable remote `wrr serve` hub.
+    pub async fn open(
+        &self,
+        locator: &str,
+        lines: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let (hub, _) = self
+            .probe_reachable_hub()
+            .await
+            .map_err(|e| anyhow!("{}", e))?;
+        let token = self.secrets.get("WRR_SERVE_TOKEN").await;
+        let url = format!("{}/v1/open", hub);
+        let mut req = self
+            .rpc_client
+            .post(&url)
+            .header("X-WRR-Hop", "1")
+            .json(&json!({
+                "locator": locator,
+                "lines": lines,
+            }));
+        if let Some(ref tok) = token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("remote wrr open failed against {}", hub))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "remote wrr open returned HTTP {} from {}: {}",
+                status.as_u16(),
+                hub,
+                err_text.chars().take(240).collect::<String>()
+            ));
+        }
+        let mut opened = resp
+            .json::<OpenResponse>()
+            .await
+            .with_context(|| format!("invalid OpenResponse JSON from {}", hub))?;
+        let mut meta = if opened.metadata.is_object() {
+            opened.metadata
+        } else {
+            json!({})
+        };
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("via_remote_hub".to_string(), json!(true));
+        }
+        opened.metadata = meta;
+        Ok(opened)
+    }
+
+    /// Transparent per-source remote fallback (`obsidian_qmd` / `linear`):
+    /// forwards `POST <hub>/v1/query` with `sources: [source_id]`, `mode: "fast"`, `max_hops: 1`,
+    /// `judge: "heuristic"`, and maps returned citations/evidence into `EvidenceItem`s while
+    /// preserving canonical `obsidian:<relative_path>` / `linear:<key>` `source_family`.
+    pub async fn query_source_evidence(
+        &self,
+        source_id: &str,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EvidenceItem>> {
+        let payload = RemoteQueryRequest {
+            question: query.to_string(),
+            context: None,
+            session_id: None,
+            steering: None,
+            judge: Some("heuristic".to_string()),
+            mode: Some("fast".to_string()),
+            sources: Some(vec![source_id.to_string()]),
+            max_hops: Some(1),
+        };
+        let resp = self.query(&payload).await?;
+        Ok(map_remote_query_response_to_evidence(
+            source_id,
+            resp,
+            max_results,
+        ))
+    }
+}
+
+fn normalize_preserved_source_family(
+    source_id: &str,
+    existing_family: &str,
+    locator: &str,
+    metadata: &serde_json::Value,
+) -> String {
+    if source_id == "obsidian_qmd" {
+        if existing_family.starts_with("obsidian:") && existing_family != "obsidian:vault" {
+            return existing_family.to_string();
+        }
+        if let Some(rel) = metadata
+            .get("vault_rel_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return format!("obsidian:{}", rel.trim_start_matches('/'));
+        }
+        if let Some(fam) = canonicalize_obsidian_source_family(locator, None) {
+            return fam;
+        }
+    } else if source_id == "linear" {
+        if existing_family.starts_with("linear:") {
+            return existing_family.to_string();
+        }
+        if let Some(key) = extract_linear_issue_key(locator) {
+            return format!("linear:{}", key);
+        }
+    }
+    existing_family.to_string()
+}
+
+pub fn map_remote_query_response_to_evidence(
+    source_id: &str,
+    resp: QueryResponse,
+    max_results: usize,
+) -> Vec<EvidenceItem> {
+    let mut by_id: HashMap<String, EvidenceItem> = resp
+        .evidence
+        .into_iter()
+        .filter(|it| it.tier == EvidenceTier::Primary && !it.injection_flagged)
+        .map(|it| (it.id.clone(), it))
+        .collect();
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    // 1. Walk ranked citations first so citation ordering & verbatim quotes are preserved.
+    for cite in resp.citations {
+        if out.len() >= max_results {
+            break;
+        }
+        if cite.tier != EvidenceTier::Primary {
+            continue;
+        }
+        if !seen_ids.insert(cite.id.clone()) {
+            continue;
+        }
+        let mut item = if let Some(mut ev) = by_id.remove(&cite.id) {
+            ev.source = source_id.to_string();
+            ev.source_family = normalize_preserved_source_family(
+                source_id,
+                &cite.source_family,
+                &ev.locator,
+                &ev.metadata,
+            );
+            ev
+        } else {
+            let mut ev = EvidenceItem::new(
+                source_id,
+                &cite.locator,
+                &cite.title,
+                &cite.verbatim_quote,
+                cite.tier,
+                cite.read_depth,
+            );
+            ev.source_family = normalize_preserved_source_family(
+                source_id,
+                &cite.source_family,
+                &cite.locator,
+                &ev.metadata,
+            );
+            ev.excerpt = Some(cite.verbatim_quote);
+            ev.published_at = cite.published_at;
+            ev.updated_at = cite.updated_at;
+            ev.observed_at = cite.observed_at;
+            ev
+        };
+        annotate_remote_hub_meta(&mut item);
+        out.push(item);
+    }
+
+    // 2. Include any remaining matching primary evidence items if room remains.
+    if out.len() < max_results {
+        for (id, mut ev) in by_id {
+            if out.len() >= max_results {
+                break;
+            }
+            if !seen_ids.insert(id) {
+                continue;
+            }
+            if ev.source != source_id
+                && !(source_id == "obsidian_qmd" && ev.source_family.starts_with("obsidian:"))
+                && !(source_id == "linear" && ev.source_family.starts_with("linear:"))
+            {
+                continue;
+            }
+            ev.source = source_id.to_string();
+            ev.source_family = normalize_preserved_source_family(
+                source_id,
+                &ev.source_family,
+                &ev.locator,
+                &ev.metadata,
+            );
+            annotate_remote_hub_meta(&mut ev);
+            out.push(ev);
+        }
+    }
+
+    out
+}
+
+fn annotate_remote_hub_meta(item: &mut EvidenceItem) {
+    let mut meta = if item.metadata.is_object() {
+        item.metadata.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("via_remote_hub".to_string(), json!(true));
+    }
+    item.metadata = meta;
+}

@@ -6,8 +6,10 @@ use crate::profile::{
     resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
     resolved_obsidian_vault_path,
 };
+use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::session::{atomic_write_bytes, cache_root};
+use crate::sources::github::{DEFAULT_GITHUB_API_BASE, GITHUB_USER_AGENT};
 use crate::sources::model_search::{GEMINI_GROUNDING_MODEL, GPT_WEB_SEARCH_MODEL};
 use crate::sources::optional_local::HindsightAdapter;
 use crate::types::{now_rfc3339, ChannelHealth, DoctorReport, HealthStatus};
@@ -41,9 +43,10 @@ pub fn load_cached_health_map() -> HashMap<String, HealthStatus> {
 
 pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
     let secrets = SecretStore::new();
+    let remote_hub = RemoteHubClient::from_env_and_profile(secrets.clone());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
-        .user_agent("wrr-next/0.2 (research-router)")
+        .user_agent(GITHUB_USER_AGENT)
         .build()
         .unwrap_or_default();
     let lan_client = reqwest::Client::builder()
@@ -80,9 +83,9 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_gpt_search(live, &secrets, &client),
         probe_deepseek(live, &secrets, &client),
         probe_grok(&secrets),
-        probe_obsidian_qmd(live),
-        probe_linear(live, &secrets, &client),
-        probe_github(live),
+        probe_obsidian_qmd(live, &remote_hub),
+        probe_linear(live, &secrets, &client, &remote_hub),
+        probe_github(live, &secrets, &client),
         probe_academic(live, &client),
         probe_packages(live, &client),
         probe_opencli(live),
@@ -680,16 +683,75 @@ async fn probe_grok(secrets: &SecretStore) -> ChannelHealth {
     }
 }
 
-async fn probe_obsidian_qmd(live: bool) -> ChannelHealth {
-    let vault_root = resolved_obsidian_vault_path();
+async fn probe_remote_hub_channel(
+    id: &str,
+    live: bool,
+    remote_hub: &RemoteHubClient,
+) -> Option<ChannelHealth> {
+    if !remote_hub.is_configured() {
+        return None;
+    }
+    let endpoints = remote_hub.configured_urls().join(", ");
+    if !live {
+        return Some(ChannelHealth {
+            id: id.to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(endpoints),
+            models: vec!["remote_hub".into()],
+            detail: "mode=remote_hub (remote wrr serve configured; pass --live to probe)"
+                .to_string(),
+        });
+    }
+    match remote_hub.probe_reachable_hub().await {
+        Ok((hub_url, ms)) => Some(ChannelHealth {
+            id: id.to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(ms),
+            endpoint: Some(hub_url),
+            models: vec!["remote_hub".into()],
+            detail: "mode=remote_hub (reachable remote wrr serve hub)".to_string(),
+        }),
+        Err(RemoteHubProbeError::AuthFailed(msg)) => Some(ChannelHealth {
+            id: id.to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: None,
+            endpoint: Some(endpoints),
+            models: vec!["remote_hub".into()],
+            detail: format!("mode=remote_hub auth failed ({})", msg),
+        }),
+        Err(RemoteHubProbeError::Unreachable(msg)) => Some(ChannelHealth {
+            id: id.to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: None,
+            endpoint: Some(endpoints),
+            models: vec!["remote_hub".into()],
+            detail: format!("mode=remote_hub unreachable (non-fatal offline fallback: {})", msg),
+        }),
+        Err(RemoteHubProbeError::NotConfigured) => None,
+    }
+}
+
+pub async fn probe_obsidian_qmd_with_local(
+    live: bool,
+    vault_root: Option<String>,
+    qmd_bin: Option<PathBuf>,
+    remote_hub: &RemoteHubClient,
+) -> ChannelHealth {
     let vault_ok = vault_root
         .as_deref()
         .map(|p| Path::new(p).is_dir())
         .unwrap_or(false);
-    let qmd_bin = resolve_binary("qmd");
     let qmd_ok = qmd_bin.is_some();
     let collections = resolved_obsidian_collections();
     if !vault_ok || !qmd_ok {
+        if let Some(remote_h) = probe_remote_hub_channel("obsidian_qmd", live, remote_hub).await {
+            return remote_h;
+        }
         return ChannelHealth {
             id: "obsidian_qmd".to_string(),
             category: "primary_source".to_string(),
@@ -698,7 +760,7 @@ async fn probe_obsidian_qmd(live: bool) -> ChannelHealth {
             endpoint: vault_root,
             models: vec![],
             detail: format!(
-                "vault_ok={}, qmd_bin_ok={} (set WRR_OBSIDIAN_VAULT or obsidian_vault_path in profile.json)",
+                "vault_ok={}, qmd_bin_ok={} (set WRR_OBSIDIAN_VAULT / obsidian_vault_path or remote_serve_urls in profile.json)",
                 vault_ok, qmd_ok
             ),
         };
@@ -740,16 +802,117 @@ async fn probe_obsidian_qmd(live: bool) -> ChannelHealth {
     }
 }
 
-async fn probe_github(live: bool) -> ChannelHealth {
-    let Some(gh_bin) = resolve_binary("gh") else {
+pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> ChannelHealth {
+    probe_obsidian_qmd_with_local(live, resolved_obsidian_vault_path(), resolve_binary("qmd"), remote_hub).await
+}
+
+pub async fn probe_github_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+    gh_bin: Option<PathBuf>,
+) -> ChannelHealth {
+    let base = api_base.trim_end_matches('/');
+    let token = secrets.get_github_token().await;
+    if let Some(tok) = token {
+        if !live {
+            let mut models = vec!["rest-api".to_string()];
+            if gh_bin.is_some() {
+                models.push("gh-cli".to_string());
+            }
+            return ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(base.to_string()),
+                models,
+                detail: "GITHUB_TOKEN/GH_TOKEN resolved in memory (REST direct mode; pass --live to probe)".to_string(),
+            };
+        }
+        let t0 = Instant::now();
+        let mut rest_ok = false;
+        let mut rest_auth_fault = false;
+        let mut last_status: Option<u16> = None;
+        for path in ["user", "rate_limit"] {
+            let url = format!("{}/{}", base, path);
+            match client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", tok))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", GITHUB_USER_AGENT)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    rest_ok = true;
+                    break;
+                }
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    last_status = Some(code);
+                    if code == 401 {
+                        rest_auth_fault = true;
+                        break;
+                    }
+                    // 403 on /user can happen with scoped fine-grained tokens; retry /rate_limit
+                }
+                Err(_) => {}
+            }
+        }
+        if rest_ok {
+            return ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(base.to_string()),
+                models: vec!["rest-api".to_string()],
+                detail: "GitHub REST auth ok (rest_auth_ok=true)".to_string(),
+            };
+        }
+        // If REST auth failed or errored and no gh CLI is installed, report exact status
+        if gh_bin.is_none() {
+            let (status, detail) = if rest_auth_fault || last_status == Some(403) {
+                (
+                    HealthStatus::LocalOrAuthFault,
+                    format!(
+                        "GitHub REST auth failed (rest_auth_ok=false, HTTP {})",
+                        last_status.unwrap_or(401)
+                    ),
+                )
+            } else {
+                (
+                    HealthStatus::UpstreamError,
+                    format!(
+                        "GitHub REST probe unreachable/error (rest_auth_ok=false, HTTP {:?})",
+                        last_status
+                    ),
+                )
+            };
+            return ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(base.to_string()),
+                models: vec![],
+                detail,
+            };
+        }
+    }
+
+    let Some(gh_path) = gh_bin else {
         return ChannelHealth {
             id: "github".to_string(),
             category: "primary_source".to_string(),
             status: HealthStatus::MissingConfig,
             latency_ms: None,
-            endpoint: Some("https://api.github.com".to_string()),
+            endpoint: Some(base.to_string()),
             models: vec![],
-            detail: "gh CLI not installed".to_string(),
+            detail: "gh CLI not installed and no GITHUB_TOKEN/GH_TOKEN in SecretStore".to_string(),
         };
     };
     if !live {
@@ -758,13 +921,13 @@ async fn probe_github(live: bool) -> ChannelHealth {
             category: "primary_source".to_string(),
             status: HealthStatus::Ok,
             latency_ms: None,
-            endpoint: Some("https://api.github.com".to_string()),
-            models: vec![],
+            endpoint: Some(base.to_string()),
+            models: vec!["gh-cli".to_string()],
             detail: "gh CLI present".to_string(),
         };
     }
     let t0 = Instant::now();
-    let mut cmd = Command::new(&gh_bin);
+    let mut cmd = Command::new(&gh_path);
     sanitize_child_env(&mut cmd);
     cmd.args(["auth", "status"]);
     match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
@@ -773,8 +936,8 @@ async fn probe_github(live: bool) -> ChannelHealth {
             category: "primary_source".to_string(),
             status: HealthStatus::Ok,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some("https://api.github.com".to_string()),
-            models: vec![],
+            endpoint: Some(base.to_string()),
+            models: vec!["gh-cli".to_string()],
             detail: "gh auth status ok".to_string(),
         },
         _ => ChannelHealth {
@@ -782,11 +945,20 @@ async fn probe_github(live: bool) -> ChannelHealth {
             category: "primary_source".to_string(),
             status: HealthStatus::LocalOrAuthFault,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some("https://api.github.com".to_string()),
+            endpoint: Some(base.to_string()),
             models: vec![],
-            detail: "gh auth status failed".to_string(),
+            detail: "gh auth status failed (set GITHUB_TOKEN/GH_TOKEN or run `gh auth login`)".to_string(),
         },
     }
+}
+
+async fn probe_github(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    probe_github_with_base(live, secrets, client, DEFAULT_GITHUB_API_BASE, resolve_binary("gh"))
+        .await
 }
 
 async fn probe_academic(live: bool, client: &reqwest::Client) -> ChannelHealth {
@@ -938,7 +1110,12 @@ async fn probe_mcporter(live: bool) -> Vec<ChannelHealth> {
     futures::future::join_all(futs).await
 }
 
-async fn probe_linear(live: bool, secrets: &SecretStore, client: &reqwest::Client) -> ChannelHealth {
+pub async fn probe_linear(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    remote_hub: &RemoteHubClient,
+) -> ChannelHealth {
     let linear_bin = resolve_binary("linear");
     let orca_bin = resolve_orca_binary();
     let has_key = secrets.get_linear_api_key().await.is_some();
@@ -950,6 +1127,9 @@ async fn probe_linear(live: bool, secrets: &SecretStore, client: &reqwest::Clien
         .unwrap_or_else(|| "orca".to_string());
 
     if !has_key && !has_linear_cli && !has_orca {
+        if let Some(remote_h) = probe_remote_hub_channel("linear", live, remote_hub).await {
+            return remote_h;
+        }
         return ChannelHealth {
             id: "linear".to_string(),
             category: "primary_source".to_string(),
@@ -957,7 +1137,7 @@ async fn probe_linear(live: bool, secrets: &SecretStore, client: &reqwest::Clien
             latency_ms: None,
             endpoint: Some("https://api.linear.app/graphql".to_string()),
             models: vec![],
-            detail: "missing LINEAR_API_KEY, linear CLI, and orca CLI".to_string(),
+            detail: "missing LINEAR_API_KEY, linear CLI, orca CLI, and remote_serve_urls".to_string(),
         };
     }
     if !live {
@@ -1002,28 +1182,37 @@ async fn probe_linear(live: bool, secrets: &SecretStore, client: &reqwest::Clien
         }
     }
 
-    let mut cmd = Command::new(&orca_str);
-    sanitize_child_env(&mut cmd);
-    cmd.args(["linear", "search", "WRR", "--limit", "1", "--json"]);
-    match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => ChannelHealth {
-            id: "linear".to_string(),
-            category: "primary_source".to_string(),
-            status: HealthStatus::Ok,
-            latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some(orca_str),
-            models: vec!["orca-linear".into()],
-            detail: "orca linear search live probe ok".to_string(),
-        },
-        _ => ChannelHealth {
-            id: "linear".to_string(),
-            category: "primary_source".to_string(),
-            status: HealthStatus::LocalOrAuthFault,
-            latency_ms: Some(t0.elapsed().as_millis() as u64),
-            endpoint: Some(orca_str),
-            models: vec![],
-            detail: "Linear live probe failed (no LINEAR_API_KEY and orca linear failed)".to_string(),
-        },
+    if has_orca {
+        let mut cmd = Command::new(&orca_str);
+        sanitize_child_env(&mut cmd);
+        cmd.args(["linear", "search", "WRR", "--limit", "1", "--json"]);
+        if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+            if out.status.success() {
+                return ChannelHealth {
+                    id: "linear".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(orca_str),
+                    models: vec!["orca-linear".into()],
+                    detail: "orca linear search live probe ok".to_string(),
+                };
+            }
+        }
+    }
+
+    if let Some(remote_h) = probe_remote_hub_channel("linear", live, remote_hub).await {
+        return remote_h;
+    }
+
+    ChannelHealth {
+        id: "linear".to_string(),
+        category: "primary_source".to_string(),
+        status: HealthStatus::LocalOrAuthFault,
+        latency_ms: Some(t0.elapsed().as_millis() as u64),
+        endpoint: Some(orca_str),
+        models: vec![],
+        detail: "Linear live probe failed (no LINEAR_API_KEY and orca linear failed)".to_string(),
     }
 }
 

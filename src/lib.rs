@@ -2,6 +2,7 @@ pub mod decision;
 pub mod doctor;
 pub mod feedback;
 pub mod profile;
+pub mod remote;
 pub mod secrets;
 pub mod serve;
 pub mod session;
