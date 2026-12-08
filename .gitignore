@@ -1,0 +1,8 @@
+/target/
+/.cache/
+/.cargo/config.toml
+.DS_Store
+*.env
+*.sops.*
+*secret*
+profile.json

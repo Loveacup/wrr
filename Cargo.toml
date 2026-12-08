@@ -1,0 +1,33 @@
+[package]
+name = "wrr"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Loveacup/wrr"
+description = "WRR Next: Multi-backend decision-driven web & local research router microkernel"
+
+[[bin]]
+name = "wrr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

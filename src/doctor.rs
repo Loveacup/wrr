@@ -1,0 +1,1261 @@
+use crate::decision::google_decision::{
+    build_decisions_request, GoogleNoulQuestion, GOOGLE_DECISIONS_ENDPOINT,
+};
+use crate::profile::{
+    resolve_binary, resolve_orca_binary, resolved_local_judge_model, resolved_local_judge_url,
+    resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
+    resolved_obsidian_vault_path,
+};
+use crate::secrets::{sanitize_child_env, SecretStore};
+use crate::session::{atomic_write_bytes, cache_root};
+use crate::sources::model_search::{GEMINI_GROUNDING_MODEL, GPT_WEB_SEARCH_MODEL};
+use crate::sources::optional_local::HindsightAdapter;
+use crate::types::{now_rfc3339, ChannelHealth, DoctorReport, HealthStatus};
+use anyhow::Result;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tokio::process::Command;
+
+pub fn health_cache_path() -> PathBuf {
+    cache_root().join("health.json")
+}
+
+pub fn load_cached_doctor_report() -> Option<DoctorReport> {
+    let path = health_cache_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<DoctorReport>(&raw).ok()
+}
+
+/// 0ms hot-path health cache reader used by `wrr query`.
+pub fn load_cached_health_map() -> HashMap<String, HealthStatus> {
+    let mut map = HashMap::new();
+    if let Some(report) = load_cached_doctor_report() {
+        for ch in report.channels {
+            map.insert(ch.id, ch.status);
+        }
+    }
+    map
+}
+
+pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
+    let secrets = SecretStore::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("wrr-next/0.2 (research-router)")
+        .build()
+        .unwrap_or_default();
+    let lan_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap_or_default();
+
+    let (
+        jev_h,
+        gdec_h,
+        h200_h,
+        magpie_h,
+        gemini_h,
+        gpt_h,
+        deepseek_h,
+        grok_h,
+        obsidian_h,
+        linear_h,
+        gh_h,
+        academic_h,
+        packages_h,
+        opencli_h,
+        agent_reach_h,
+        sag_h,
+        hindsight_h,
+        mcporter_h,
+    ) = tokio::join!(
+        probe_jev(live),
+        probe_google_decision(live, &secrets, &client),
+        probe_local_h200(live, &secrets, &lan_client),
+        probe_magpie_nas(live, &lan_client),
+        probe_gemini_search(live, &secrets, &client),
+        probe_gpt_search(live, &secrets, &client),
+        probe_deepseek(live, &secrets, &client),
+        probe_grok(&secrets),
+        probe_obsidian_qmd(live),
+        probe_linear(live, &secrets, &client),
+        probe_github(live),
+        probe_academic(live, &client),
+        probe_packages(live, &client),
+        probe_opencli(live),
+        probe_agent_reach(live),
+        probe_sag(live, &secrets, &lan_client),
+        probe_hindsight(live, &lan_client),
+        probe_mcporter(live),
+    );
+
+    let mut channels = vec![
+        jev_h,
+        gdec_h,
+        h200_h,
+        magpie_h,
+        ChannelHealth {
+            id: "judge:heuristic".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(0),
+            endpoint: Some("in-process".to_string()),
+            models: vec!["deterministic-v1".to_string()],
+            detail: "0ms exact-identifier routing and offline fallback".to_string(),
+        },
+        gemini_h,
+        gpt_h,
+        deepseek_h,
+        grok_h,
+        obsidian_h,
+        linear_h,
+        gh_h,
+        academic_h,
+        packages_h,
+        opencli_h,
+        agent_reach_h,
+        sag_h,
+        hindsight_h,
+    ];
+    channels.extend(mcporter_h);
+
+    let cache_path = health_cache_path();
+    let report = DoctorReport {
+        generated_at: now_rfc3339(),
+        live_probed: live,
+        cache_path: cache_path.to_string_lossy().to_string(),
+        channels,
+    };
+
+    let json = serde_json::to_string_pretty(&report)?;
+    let safe_json = secrets.redact(&json).await;
+    let _ = atomic_write_bytes(&cache_path, safe_json.as_bytes());
+    Ok(report)
+}
+
+async fn probe_jev(live: bool) -> ChannelHealth {
+    let resolved = std::env::var("WRR_JEV_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|v| resolve_binary(&v))
+        .or_else(|| resolve_binary("jev"));
+    let Some(bin_path) = resolved else {
+        return ChannelHealth {
+            id: "judge:jev".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("jev".to_string()),
+            models: vec![],
+            detail: "jev binary not found on PATH".to_string(),
+        };
+    };
+    let bin = bin_path.to_string_lossy().to_string();
+    if !live {
+        return ChannelHealth {
+            id: "judge:jev".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(bin),
+            models: vec!["typesafe/jev".to_string()],
+            detail: "binary present (pass --live for active probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&bin);
+    sanitize_child_env(&mut cmd);
+    cmd.arg("doctor");
+    match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            let reachable = val.pointer("/jev/reachable").and_then(|v| v.as_bool()).unwrap_or(false);
+            let key_ok = val.pointer("/key/present").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status = if reachable && key_ok {
+                HealthStatus::Ok
+            } else if !key_ok {
+                HealthStatus::LocalOrAuthFault
+            } else {
+                HealthStatus::UpstreamError
+            };
+            ChannelHealth {
+                id: "judge:jev".to_string(),
+                category: "decision_backend".to_string(),
+                status,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(bin),
+                models: vec!["typesafe/jev".to_string()],
+                detail: format!("reachable={}, key_present={}", reachable, key_ok),
+            }
+        }
+        _ => ChannelHealth {
+            id: "judge:jev".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(bin),
+            models: vec![],
+            detail: "jev doctor failed or timed out".to_string(),
+        },
+    }
+}
+
+async fn probe_google_decision(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let key = match secrets.get_google_api_key().await {
+        Ok(k) => k,
+        Err(_) => {
+            return ChannelHealth {
+                id: "judge:google-decision-1".to_string(),
+                category: "decision_backend".to_string(),
+                status: HealthStatus::MissingConfig,
+                latency_ms: None,
+                endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+                models: vec!["gemini-decision-1".to_string()],
+                detail: "Google API key unavailable via env or 1P SA".to_string(),
+            };
+        }
+    };
+    if !live {
+        return ChannelHealth {
+            id: "judge:google-decision-1".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+            models: vec!["gemini-decision-1".to_string()],
+            detail: "credential resolved in memory (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let payload = build_decisions_request(
+        "Health probe: Rust cargo builds crates cleanly.",
+        &[GoogleNoulQuestion {
+            id: "hp".to_string(),
+            instructions: "Does the text mention Rust cargo?".to_string(),
+            true_description: "Text mentions Rust cargo.".to_string(),
+            false_description: "Text does not mention Rust cargo.".to_string(),
+        }],
+    );
+    match client
+        .post(GOOGLE_DECISIONS_ENDPOINT)
+        .header("x-goog-api-key", key)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => ChannelHealth {
+            id: "judge:google-decision-1".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+            models: vec!["gemini-decision-1".to_string()],
+            detail: "HTTP 200 noul criteria(true_description/false_description) verified".to_string(),
+        },
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "judge:google-decision-1".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+            models: vec!["gemini-decision-1".to_string()],
+            detail: format!("HTTP {} authentication/permission fault", r.status().as_u16()),
+        },
+        Ok(r) => ChannelHealth {
+            id: "judge:google-decision-1".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+            models: vec!["gemini-decision-1".to_string()],
+            detail: format!("HTTP {}", r.status().as_u16()),
+        },
+        Err(e) => ChannelHealth {
+            id: "judge:google-decision-1".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(GOOGLE_DECISIONS_ENDPOINT.to_string()),
+            models: vec!["gemini-decision-1".to_string()],
+            detail: format!("network error: {}", e),
+        },
+    }
+}
+
+async fn probe_local_h200(
+    live: bool,
+    secrets: &SecretStore,
+    lan_client: &reqwest::Client,
+) -> ChannelHealth {
+    let base = resolved_local_judge_url();
+    let model = resolved_local_judge_model();
+    let key = secrets.get_local_judge_api_key().await;
+    if !live {
+        return ChannelHealth {
+            id: "judge:local".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(base),
+            models: vec![model],
+            detail: "OpenAI-compatible LAN judge + QueryPlanner configured".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let mut req = lan_client.get(&url);
+    if let Some(k) = key {
+        req = req.header("Authorization", format!("Bearer {}", k));
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let models: Vec<String> = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![model]);
+            ChannelHealth {
+                id: "judge:local".to_string(),
+                category: "decision_backend".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(base),
+                models,
+                detail: "HTTP 200 direct LAN OpenAI-compatible inference ready".to_string(),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "judge:local".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(base),
+            models: vec![],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        _ => ChannelHealth {
+            id: "judge:local".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(base),
+            models: vec![],
+            detail: "LAN OpenAI endpoint unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_magpie_nas(live: bool, lan_client: &reqwest::Client) -> ChannelHealth {
+    let Some(ep) = resolved_magpie_url() else {
+        return ChannelHealth {
+            id: "gateway:magpie_nas".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: None,
+            endpoint: None,
+            models: vec![],
+            detail: "optional_unconfigured: set WRR_MAGPIE_URL or magpie_url in profile.json to monitor optional fallback gateway".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "gateway:magpie_nas".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "optional fallback gateway configured (run --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    match lan_client
+        .get(format!("{}/models", ep.trim_end_matches('/')))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => ChannelHealth {
+            id: "gateway:magpie_nas".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: "HTTP 200 optional fallback gateway reachable".to_string(),
+        },
+        Ok(r) => ChannelHealth {
+            id: "gateway:magpie_nas".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("HTTP {} (optional fallback gateway unreachable; bypassed via direct channels)", r.status().as_u16()),
+        },
+        Err(e) => ChannelHealth {
+            id: "gateway:magpie_nas".to_string(),
+            category: "decision_backend".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("unreachable ({})", e),
+        },
+    }
+}
+
+async fn probe_gemini_search(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let ep = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        GEMINI_GROUNDING_MODEL
+    );
+    let Ok(key) = secrets.get_google_api_key().await else {
+        return ChannelHealth {
+            id: "model_search:gemini".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![GEMINI_GROUNDING_MODEL.to_string()],
+            detail: "Google API key missing".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "model_search:gemini".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep),
+            models: vec![GEMINI_GROUNDING_MODEL.to_string()],
+            detail: "configured with google_search groundingChunks".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let payload = serde_json::json!({
+        "contents": [{"parts": [{"text": "Official URL of rust-lang? One word."}]}],
+        "tools": [{"google_search": {}}]
+    });
+    match client
+        .post(&ep)
+        .header("x-goog-api-key", key)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let chunks = body
+                .pointer("/candidates/0/groundingMetadata/groundingChunks")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            ChannelHealth {
+                id: "model_search:gemini".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep),
+                models: vec![GEMINI_GROUNDING_MODEL.to_string()],
+                detail: format!("HTTP 200 live google_search groundingChunks={}", chunks),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "model_search:gemini".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![GEMINI_GROUNDING_MODEL.to_string()],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        _ => ChannelHealth {
+            id: "model_search:gemini".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![GEMINI_GROUNDING_MODEL.to_string()],
+            detail: "upstream error".to_string(),
+        },
+    }
+}
+
+async fn probe_gpt_search(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let ep = "https://api.oaipro.com/v1/responses";
+    let Some(key) = secrets.get_oaipro_api_key().await else {
+        return ChannelHealth {
+            id: "model_search:gpt".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec![GPT_WEB_SEARCH_MODEL.to_string()],
+            detail: "OAIPRO_API_KEY missing".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "model_search:gpt".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec![GPT_WEB_SEARCH_MODEL.to_string()],
+            detail: "configured via oaipro Responses web_search".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let payload = serde_json::json!({
+        "model": GPT_WEB_SEARCH_MODEL,
+        "tools": [{"type": "web_search"}],
+        "input": "Official website URL of Rust language? One short sentence."
+    });
+    match client
+        .post(ep)
+        .header("Authorization", format!("Bearer {}", key))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let mut url_cites = 0usize;
+            if let Some(arr) = body.get("output").and_then(|v| v.as_array()) {
+                for o in arr {
+                    if let Some(cs) = o.get("content").and_then(|v| v.as_array()) {
+                        for c in cs {
+                            if let Some(anns) = c.get("annotations").and_then(|v| v.as_array()) {
+                                url_cites += anns.len();
+                            }
+                        }
+                    }
+                }
+            }
+            ChannelHealth {
+                id: "model_search:gpt".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep.to_string()),
+                models: vec![GPT_WEB_SEARCH_MODEL.to_string()],
+                detail: format!("HTTP 200 live Responses web_search url_citations={}", url_cites),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => ChannelHealth {
+            id: "model_search:gpt".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep.to_string()),
+            models: vec![GPT_WEB_SEARCH_MODEL.to_string()],
+            detail: format!("HTTP {} auth fault", r.status().as_u16()),
+        },
+        _ => ChannelHealth {
+            id: "model_search:gpt".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep.to_string()),
+            models: vec![GPT_WEB_SEARCH_MODEL.to_string()],
+            detail: "upstream error".to_string(),
+        },
+    }
+}
+
+async fn probe_deepseek(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+) -> ChannelHealth {
+    let ep = "https://api.deepseek.com/v1/models";
+    let Some(key) = secrets.get_deepseek_api_key().await else {
+        return ChannelHealth {
+            id: "model_search:deepseek".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec![],
+            detail: "DeepSeek API key missing".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "model_search:deepseek".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::Degraded,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()],
+            detail: "API key present; no native live web_search citations (non-web scout only)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    match client
+        .get(ep)
+        .header("Authorization", format!("Bearer {}", key))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_default();
+            let models: Vec<String> = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from)).collect())
+                .unwrap_or_default();
+            ChannelHealth {
+                id: "model_search:deepseek".to_string(),
+                category: "model_search".to_string(),
+                status: HealthStatus::Degraded,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(ep.to_string()),
+                models,
+                detail: "HTTP 200 API reachable, but lacks native live web_search citations (degraded scout)".to_string(),
+            }
+        }
+        Ok(r) if r.status().as_u16() == 401 => ChannelHealth {
+            id: "model_search:deepseek".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep.to_string()),
+            models: vec![],
+            detail: "HTTP 401 auth fault".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "model_search:deepseek".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep.to_string()),
+            models: vec![],
+            detail: "upstream unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_grok(secrets: &SecretStore) -> ChannelHealth {
+    if secrets.get_env_or_sops(&["XAI_API_KEY"]).await.is_some() {
+        ChannelHealth {
+            id: "model_search:grok".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some("https://api.x.ai/v1/chat/completions".to_string()),
+            models: vec!["grok-3-mini".to_string()],
+            detail: "XAI_API_KEY configured".to_string(),
+        }
+    } else {
+        ChannelHealth {
+            id: "model_search:grok".to_string(),
+            category: "model_search".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("https://api.x.ai/v1/chat/completions".to_string()),
+            models: vec![],
+            detail: "missing_config: no XAI_API_KEY configured (V-API relay grok timed out >25s)".to_string(),
+        }
+    }
+}
+
+async fn probe_obsidian_qmd(live: bool) -> ChannelHealth {
+    let vault_root = resolved_obsidian_vault_path();
+    let vault_ok = vault_root
+        .as_deref()
+        .map(|p| Path::new(p).is_dir())
+        .unwrap_or(false);
+    let qmd_bin = resolve_binary("qmd");
+    let qmd_ok = qmd_bin.is_some();
+    let collections = resolved_obsidian_collections();
+    if !vault_ok || !qmd_ok {
+        return ChannelHealth {
+            id: "obsidian_qmd".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: vault_root,
+            models: vec![],
+            detail: format!(
+                "vault_ok={}, qmd_bin_ok={} (set WRR_OBSIDIAN_VAULT or obsidian_vault_path in profile.json)",
+                vault_ok, qmd_ok
+            ),
+        };
+    }
+    if !live {
+        return ChannelHealth {
+            id: "obsidian_qmd".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: vault_root,
+            models: collections,
+            detail: "Obsidian vault + QMD ready (read-only)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let mut cmd = Command::new(qmd_bin.unwrap());
+    sanitize_child_env(&mut cmd);
+    cmd.args(["status"]);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ChannelHealth {
+            id: "obsidian_qmd".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: vault_root,
+            models: collections,
+            detail: "qmd status ok + direct read-only .md access verified".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "obsidian_qmd".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: vault_root,
+            models: vec![],
+            detail: "qmd status failed".to_string(),
+        },
+    }
+}
+
+async fn probe_github(live: bool) -> ChannelHealth {
+    let Some(gh_bin) = resolve_binary("gh") else {
+        return ChannelHealth {
+            id: "github".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("https://api.github.com".to_string()),
+            models: vec![],
+            detail: "gh CLI not installed".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "github".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some("https://api.github.com".to_string()),
+            models: vec![],
+            detail: "gh CLI present".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&gh_bin);
+    sanitize_child_env(&mut cmd);
+    cmd.args(["auth", "status"]);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ChannelHealth {
+            id: "github".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some("https://api.github.com".to_string()),
+            models: vec![],
+            detail: "gh auth status ok".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "github".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some("https://api.github.com".to_string()),
+            models: vec![],
+            detail: "gh auth status failed".to_string(),
+        },
+    }
+}
+
+async fn probe_academic(live: bool, client: &reqwest::Client) -> ChannelHealth {
+    let ep = "https://api.openalex.org/works + https://export.arxiv.org/api/query";
+    if !live {
+        return ChannelHealth {
+            id: "academic".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec!["openalex".into(), "arxiv".into()],
+            detail: "OpenAlex + arXiv public REST APIs".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let oa = client
+        .get("https://api.openalex.org/works?search=rust&per-page=1")
+        .send()
+        .await;
+    let ax = client
+        .get("https://export.arxiv.org/api/query?search_query=all:rust&max_results=1")
+        .send()
+        .await;
+    let oa_ok = oa.map(|r| r.status().is_success()).unwrap_or(false);
+    let ax_ok = ax.map(|r| r.status().is_success()).unwrap_or(false);
+    let status = if oa_ok && ax_ok {
+        HealthStatus::Ok
+    } else if oa_ok || ax_ok {
+        HealthStatus::Degraded
+    } else {
+        HealthStatus::UpstreamError
+    };
+    ChannelHealth {
+        id: "academic".to_string(),
+        category: "primary_source".to_string(),
+        status,
+        latency_ms: Some(t0.elapsed().as_millis() as u64),
+        endpoint: Some(ep.to_string()),
+        models: vec!["openalex".into(), "arxiv".into()],
+        detail: format!("openalex_ok={}, arxiv_ok={}", oa_ok, ax_ok),
+    }
+}
+
+async fn probe_mcporter(live: bool) -> Vec<ChannelHealth> {
+    let bin = resolve_binary("mcporter");
+    let catalog_path = resolved_mcporter_catalog_path();
+    let catalog_str = catalog_path.to_string_lossy().to_string();
+    let catalog_ok = catalog_path.is_file();
+    let targets = [
+        "exa",
+        "context7",
+        "tikhub-xiaohongshu",
+        "tikhub-bilibili",
+        "tikhub-zhihu",
+        "tikhub-reddit",
+        "tikhub-twitter",
+        "tikhub-youtube",
+    ];
+    let Some(bin_path) = bin else {
+        return targets
+            .iter()
+            .map(|id| ChannelHealth {
+                id: (*id).to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::MissingConfig,
+                latency_ms: None,
+                endpoint: Some(catalog_str.clone()),
+                models: vec![],
+                detail: "mcporter binary not found on PATH".to_string(),
+            })
+            .collect();
+    };
+    if !catalog_ok {
+        return targets
+            .iter()
+            .map(|id| ChannelHealth {
+                id: (*id).to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::MissingConfig,
+                latency_ms: None,
+                endpoint: Some(catalog_str.clone()),
+                models: vec![],
+                detail: "mcporter catalog.json missing".to_string(),
+            })
+            .collect();
+    }
+    if !live {
+        return targets
+            .iter()
+            .map(|id| ChannelHealth {
+                id: (*id).to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(catalog_str.clone()),
+                models: vec![],
+                detail: "registered in mcporter catalog (SOPS+age)".to_string(),
+            })
+            .collect();
+    }
+
+    // Live probe concurrently with mcporter list <server>
+    let bin_ref = &bin_path;
+    let cat_ref = &catalog_str;
+    let futs = targets.iter().map(|srv| async move {
+        let t0 = Instant::now();
+        let mut cmd = Command::new(bin_ref);
+        sanitize_child_env(&mut cmd);
+        cmd.args(["--config", cat_ref.as_str(), "list", srv]);
+        match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => ChannelHealth {
+                id: (*srv).to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(cat_ref.clone()),
+                models: vec![],
+                detail: "mcporter live handshake ok (SOPS+age offline injection)".to_string(),
+            },
+            Ok(Ok(out)) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let status = if err.contains("SOPS") || err.contains("401") || err.contains("auth") {
+                    HealthStatus::LocalOrAuthFault
+                } else {
+                    HealthStatus::UpstreamError
+                };
+                ChannelHealth {
+                    id: (*srv).to_string(),
+                    category: "primary_source".to_string(),
+                    status,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(cat_ref.clone()),
+                    models: vec![],
+                    detail: format!("mcporter list failed (rc={:?})", out.status.code()),
+                }
+            }
+            _ => ChannelHealth {
+                id: (*srv).to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::UpstreamError,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(cat_ref.clone()),
+                models: vec![],
+                detail: "mcporter list timed out".to_string(),
+            },
+        }
+    });
+    futures::future::join_all(futs).await
+}
+
+async fn probe_linear(live: bool, secrets: &SecretStore, client: &reqwest::Client) -> ChannelHealth {
+    let linear_bin = resolve_binary("linear");
+    let orca_bin = resolve_orca_binary();
+    let has_key = secrets.get_linear_api_key().await.is_some();
+    let has_linear_cli = linear_bin.is_some();
+    let has_orca = orca_bin.is_some();
+    let orca_str = orca_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "orca".to_string());
+
+    if !has_key && !has_linear_cli && !has_orca {
+        return ChannelHealth {
+            id: "linear".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("https://api.linear.app/graphql".to_string()),
+            models: vec![],
+            detail: "missing LINEAR_API_KEY, linear CLI, and orca CLI".to_string(),
+        };
+    }
+    if !live {
+        return ChannelHealth {
+            id: "linear".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(if has_key {
+                "https://api.linear.app/graphql".to_string()
+            } else {
+                orca_str
+            }),
+            models: vec!["graphql".into(), "linear-cli".into(), "orca-linear".into()],
+            detail: format!(
+                "ready (api_key={}, linear_cli={}, orca_cli={})",
+                has_key, has_linear_cli, has_orca
+            ),
+        };
+    }
+
+    let t0 = Instant::now();
+    if let Some(key) = secrets.get_linear_api_key().await {
+        if let Ok(r) = client
+            .post("https://api.linear.app/graphql")
+            .header("Authorization", key)
+            .json(&serde_json::json!({ "query": "{ viewer { id name } }" }))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                return ChannelHealth {
+                    id: "linear".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some("https://api.linear.app/graphql".to_string()),
+                    models: vec!["graphql".into()],
+                    detail: "Linear GraphQL live auth ok".to_string(),
+                };
+            }
+        }
+    }
+
+    let mut cmd = Command::new(&orca_str);
+    sanitize_child_env(&mut cmd);
+    cmd.args(["linear", "search", "WRR", "--limit", "1", "--json"]);
+    match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ChannelHealth {
+            id: "linear".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(orca_str),
+            models: vec!["orca-linear".into()],
+            detail: "orca linear search live probe ok".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "linear".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(orca_str),
+            models: vec![],
+            detail: "Linear live probe failed (no LINEAR_API_KEY and orca linear failed)".to_string(),
+        },
+    }
+}
+
+async fn probe_packages(live: bool, client: &reqwest::Client) -> ChannelHealth {
+    let ep = "https://crates.io/api/v1/crates + https://pypi.org/pypi + https://registry.npmjs.org";
+    if !live {
+        return ChannelHealth {
+            id: "packages".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(ep.to_string()),
+            models: vec!["crates.io".into(), "pypi".into(), "npm".into()],
+            detail: "Official zero-key REST package registries".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let (cr, py, np) = tokio::join!(
+        client.get("https://crates.io/api/v1/crates/serde").send(),
+        client.get("https://pypi.org/pypi/requests/json").send(),
+        client.get("https://registry.npmjs.org/typescript").send()
+    );
+    let cr_ok = cr.map(|r| r.status().is_success()).unwrap_or(false);
+    let py_ok = py.map(|r| r.status().is_success()).unwrap_or(false);
+    let np_ok = np.map(|r| r.status().is_success()).unwrap_or(false);
+    let status = if cr_ok && py_ok && np_ok {
+        HealthStatus::Ok
+    } else if cr_ok || py_ok || np_ok {
+        HealthStatus::Degraded
+    } else {
+        HealthStatus::UpstreamError
+    };
+    ChannelHealth {
+        id: "packages".to_string(),
+        category: "primary_source".to_string(),
+        status,
+        latency_ms: Some(t0.elapsed().as_millis() as u64),
+        endpoint: Some(ep.to_string()),
+        models: vec!["crates.io".into(), "pypi".into(), "npm".into()],
+        detail: format!("crates_ok={}, pypi_ok={}, npm_ok={}", cr_ok, py_ok, np_ok),
+    }
+}
+
+async fn probe_opencli(live: bool) -> ChannelHealth {
+    let Some(bin_path) = resolve_binary("opencli") else {
+        return ChannelHealth {
+            id: "opencli".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("opencli".to_string()),
+            models: vec![],
+            detail: "opencli binary not found on PATH".to_string(),
+        };
+    };
+    let bin = bin_path.to_string_lossy().to_string();
+    if !live {
+        return ChannelHealth {
+            id: "opencli".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(bin),
+            models: vec!["public-first".into()],
+            detail: "opencli binary present (public-first + WRR_OPENCLI_REMOTE_SSH fallback)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&bin);
+    sanitize_child_env(&mut cmd);
+    cmd.args(["hackernews", "top", "--limit", "1", "-f", "json"]);
+    match tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ChannelHealth {
+            id: "opencli".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(bin),
+            models: vec!["hackernews".into(), "v2ex".into()],
+            detail: "opencli public-first probe ok (hackernews top)".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "opencli".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Degraded,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(bin),
+            models: vec![],
+            detail: "opencli probe failed or timed out".to_string(),
+        },
+    }
+}
+
+async fn probe_agent_reach(live: bool) -> ChannelHealth {
+    let Some(bin_path) = resolve_binary("agent-reach") else {
+        return ChannelHealth {
+            id: "agent_reach".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("agent-reach".to_string()),
+            models: vec![],
+            detail: "agent-reach binary not found on PATH".to_string(),
+        };
+    };
+    let bin = bin_path.to_string_lossy().to_string();
+    if !live {
+        return ChannelHealth {
+            id: "agent_reach".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(bin),
+            models: vec!["public-web".into()],
+            detail: "agent-reach present (enforces --backend public-web)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&bin);
+    sanitize_child_env(&mut cmd);
+    cmd.args(["channels"]);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ChannelHealth {
+            id: "agent_reach".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(bin),
+            models: vec!["youtube".into(), "bilibili".into(), "v2ex".into(), "web".into()],
+            detail: "agent-reach channels ok (--backend public-web enforced)".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "agent_reach".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::LocalOrAuthFault,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(bin),
+            models: vec![],
+            detail: "agent-reach channels probe failed".to_string(),
+        },
+    }
+}
+
+async fn probe_sag(live: bool, secrets: &SecretStore, lan_client: &reqwest::Client) -> ChannelHealth {
+    let Some(url) = secrets.get_sag_url().await else {
+        return ChannelHealth {
+            id: "sag".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: None,
+            endpoint: None,
+            models: vec![],
+            detail: "optional_unconfigured: set WRR_SAG_URL to enable Zleap-AI/SAG read-only slot".to_string(),
+        };
+    };
+    if !live {
+        return ChannelHealth {
+            id: "sag".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(url),
+            models: vec!["sag-readonly".into()],
+            detail: "WRR_SAG_URL configured (shared obsidian source_family dedup enabled)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    match lan_client.get(&url).send().await {
+        Ok(r) if r.status().as_u16() < 500 => ChannelHealth {
+            id: "sag".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(url),
+            models: vec!["sag-readonly".into()],
+            detail: format!("SAG endpoint reachable (HTTP {})", r.status().as_u16()),
+        },
+        _ => ChannelHealth {
+            id: "sag".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(url),
+            models: vec![],
+            detail: "WRR_SAG_URL unreachable".to_string(),
+        },
+    }
+}
+
+async fn probe_hindsight(live: bool, lan_client: &reqwest::Client) -> ChannelHealth {
+    if !HindsightAdapter::is_enabled() {
+        return ChannelHealth {
+            id: "hindsight".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: None,
+            endpoint: Some(HindsightAdapter::base_url()),
+            models: vec![],
+            detail: "optional_unconfigured: disabled by default per ADR-R06 (set WRR_ENABLE_HINDSIGHT=1 to opt in)".to_string(),
+        };
+    }
+    let url = HindsightAdapter::base_url();
+    if !live {
+        return ChannelHealth {
+            id: "hindsight".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: None,
+            endpoint: Some(url),
+            models: vec!["hindsight-readonly".into()],
+            detail: "WRR_ENABLE_HINDSIGHT=1 opt-in enabled".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    match lan_client.get(format!("{}/health", url.trim_end_matches('/'))).send().await {
+        Ok(r) if r.status().is_success() => ChannelHealth {
+            id: "hindsight".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(url),
+            models: vec!["hindsight-readonly".into()],
+            detail: "Hindsight /health ok".to_string(),
+        },
+        _ => ChannelHealth {
+            id: "hindsight".to_string(),
+            category: "optional_local".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(url),
+            models: vec![],
+            detail: "Hindsight endpoint unreachable".to_string(),
+        },
+    }
+}

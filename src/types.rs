@@ -1,0 +1,651 @@
+use chrono::Utc;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use url::Url;
+
+/// Pure tracking query parameters allowed to be stripped ONLY when computing `canonical_key`.
+/// Business parameters like `ref`, `source`, `content`, `sessionid`, `id`, `v`, `q`, `page`
+/// are strictly preserved in both `locator` and `canonical_key`.
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid",
+    "gclid",
+    "yclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "spm",
+    "vd_source",
+    "_ga",
+    "_gl",
+    "igshid",
+    "si",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultClass {
+    None,
+    MissingConfig,
+    ExpiredAuthOrSession,
+    UpstreamDegraded,
+    OptionalUnconfigured,
+    LocalFault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    Auto,
+    Fast,
+    Batch,
+    Staged,
+}
+
+impl DeliveryMode {
+    pub fn from_str_cli(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fast" => Ok(Self::Fast),
+            "batch" => Ok(Self::Batch),
+            "staged" => Ok(Self::Staged),
+            other => anyhow::bail!(
+                "unknown --mode '{}'; expected auto|fast|batch|staged",
+                other
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Batch => "batch",
+            Self::Staged => "staged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceTier {
+    Primary,
+    ScoutLead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadDepth {
+    SnippetOnly,
+    PartialWindow,
+    FullText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultZone {
+    Inbox,
+    Projects,
+    Areas,
+    Wiki,
+    Resources,
+    SelfZone,
+    Streams,
+    Archives,
+    System,
+    Root,
+}
+
+impl VaultZone {
+    pub fn from_vault_rel_path(rel_path: &str) -> Self {
+        let p = rel_path.trim_start_matches('/');
+        if p.starts_with("00-Inbox/") {
+            Self::Inbox
+        } else if p.starts_with("10-Projects/") {
+            Self::Projects
+        } else if p.starts_with("20-Areas/") {
+            Self::Areas
+        } else if p.starts_with("30-Wiki/") {
+            Self::Wiki
+        } else if p.starts_with("40-Resources/") {
+            Self::Resources
+        } else if p.starts_with("50-Self/") {
+            Self::SelfZone
+        } else if p.starts_with("60-Streams/") {
+            Self::Streams
+        } else if p.starts_with("80-Archives/") {
+            Self::Archives
+        } else if p.starts_with("99-System/") {
+            Self::System
+        } else {
+            Self::Root
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultStatus {
+    Active,
+    Evergreen,
+    Stream,
+    Archived,
+    Unknown,
+}
+
+impl VaultStatus {
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().trim_matches('"').trim_matches('\'').to_lowercase().as_str() {
+            "active" | "in_progress" | "in-progress" | "ongoing" => Self::Active,
+            "evergreen" | "stable" | "published" | "canonical" => Self::Evergreen,
+            "stream" | "inbox" | "clipping" | "draft" => Self::Stream,
+            "archived" | "archive" | "deprecated" | "retired" => Self::Archived,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Normalizes a partial or full publication/update timestamp without EVER fabricating missing
+/// month or day components. Returns `None` if input is empty, "N/A", "unknown", or invalid.
+pub fn normalize_partial_timestamp(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().trim_matches('"').trim_matches('\'');
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("n/a")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("unknown")
+    {
+        return None;
+    }
+
+    static RE_YEAR: OnceLock<Regex> = OnceLock::new();
+    static RE_YM: OnceLock<Regex> = OnceLock::new();
+    static RE_YMD: OnceLock<Regex> = OnceLock::new();
+
+    let re_year = RE_YEAR.get_or_init(|| Regex::new(r"^\d{4}$").unwrap());
+    let re_ym = RE_YM.get_or_init(|| Regex::new(r"^\d{4}-\d{2}$").unwrap());
+    let re_ymd = RE_YMD.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?$").unwrap());
+
+    if re_year.is_match(s) || re_ym.is_match(s) || re_ymd.is_match(s) {
+        return Some(s.to_string());
+    }
+
+    // Attempt RFC3339 or RFC2822 parsing
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.to_rfc3339());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(dt.to_rfc3339());
+    }
+    None
+}
+
+pub fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339()
+}
+
+/// Computes a deduplication key for a locator (URL or file path).
+/// Preserves ALL business query parameters (`ref`, `source`, `content`, `sessionid`, etc.);
+/// strips ONLY `utm_*` and known pure ad/analytics tracking params.
+pub fn canonicalize_locator(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let _ = parsed.set_scheme(&scheme);
+        if let Some(host) = parsed.host_str() {
+            let lower_host = host.to_ascii_lowercase();
+            let _ = parsed.set_host(Some(&lower_host));
+        }
+
+        // Filter only pure tracking parameters; keep all business params intact!
+        let mut kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                !kl.starts_with("utm_") && !TRACKING_PARAMS.contains(&kl.as_str())
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        kept.sort();
+
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+        }
+        parsed.set_fragment(None);
+
+        let mut s = parsed.to_string();
+        if parsed.query().is_none() && parsed.path().len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    } else {
+        // Local file path or opaque locator
+        trimmed.to_string()
+    }
+}
+
+/// Maps any Obsidian vault locator (absolute path, `obsidian://`, or relative `.md` path)
+/// to a single canonical `obsidian:<relative_path>` source family using the configured vault root.
+/// Shared by both `obsidian_qmd` and `sag` so dual hits on the same note count as 1 family.
+pub fn canonicalize_obsidian_source_family(locator: &str, vault_root: Option<&str>) -> Option<String> {
+    let trimmed = locator.trim().replace('\\', "/");
+    let configured_root = crate::profile::resolved_obsidian_vault_path();
+    let roots: Vec<String> = [vault_root, configured_root.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(|r| r.trim().replace('\\', "/").trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+
+    if let Some(rest) = trimmed.strip_prefix("obsidian://") {
+        let rel = rest.trim_start_matches('/');
+        if !rel.is_empty() {
+            return Some(format!("obsidian:{}", rel));
+        }
+    }
+    for root in &roots {
+        if let Some(rest) = strip_path_prefix_portable(&trimmed, root) {
+            let rel = rest.trim_start_matches('/');
+            if !rel.is_empty() {
+                return Some(format!("obsidian:{}", rel));
+            }
+        }
+    }
+    let is_windows_abs = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'/';
+    if !trimmed.starts_with('/')
+        && !is_windows_abs
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && trimmed.ends_with(".md")
+    {
+        let rel = trimmed.trim_start_matches("./");
+        if !rel.is_empty() {
+            return Some(format!("obsidian:{}", rel));
+        }
+    }
+    None
+}
+
+fn strip_path_prefix_portable<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    if let Some(rest) = path.strip_prefix(root) {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(rest);
+        }
+    }
+    // Handle case-insensitive Windows drive letter prefix (e.g. `c:/Users/...` vs `C:/Users/...`)
+    if path.len() >= root.len()
+        && root.len() >= 2
+        && root.as_bytes()[1] == b':'
+        && path.as_bytes()[1] == b':'
+        && path.as_bytes()[0].eq_ignore_ascii_case(&root.as_bytes()[0])
+    {
+        let tail = &path[root.len()..];
+        if path[1..root.len()] == root[1..] && (tail.is_empty() || tail.starts_with('/')) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+/// Extracts an uppercase Linear issue key (`[A-Z]{2,10}-\d+`) from a key, URL, or query.
+pub fn extract_linear_issue_key(text: &str) -> Option<String> {
+    static RE_LINEAR_KEY: OnceLock<Regex> = OnceLock::new();
+    let re = RE_LINEAR_KEY.get_or_init(|| Regex::new(r"\b([A-Z]{2,10}-\d+)\b").unwrap());
+    re.captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// Derives a canonical `source_family` string for independent corroboration counting.
+/// Scout leads are explicitly prefixed with `scout:` and are NEVER counted as independent
+/// primary source families.
+pub fn derive_source_family(source: &str, locator: &str, tier: EvidenceTier) -> String {
+    if tier == EvidenceTier::ScoutLead {
+        return format!("scout:{}", source);
+    }
+    // Shared Obsidian vault canonicalization across obsidian_qmd AND sag
+    let in_configured_vault = crate::profile::resolved_obsidian_vault_path()
+        .map(|root| {
+            let norm_loc = locator.trim().replace('\\', "/");
+            let norm_root = root.trim().replace('\\', "/");
+            strip_path_prefix_portable(&norm_loc, norm_root.trim_end_matches('/')).is_some()
+        })
+        .unwrap_or(false);
+    if source == "obsidian_qmd"
+        || source == "sag"
+        || in_configured_vault
+        || locator.starts_with("obsidian://")
+    {
+        if let Some(obs_fam) = canonicalize_obsidian_source_family(locator, None) {
+            return obs_fam;
+        }
+        if source == "obsidian_qmd" {
+            return "obsidian:vault".to_string();
+        }
+        if source == "sag" {
+            return "internal:sag".to_string();
+        }
+    }
+    if source == "hindsight" {
+        return "internal:hindsight".to_string();
+    }
+    if source == "linear" || locator.contains("linear.app/") {
+        if let Some(key) = extract_linear_issue_key(locator) {
+            return format!("linear:{}", key);
+        }
+        return format!("linear:{}", locator.trim());
+    }
+    if source == "packages" {
+        let low = locator.trim().to_ascii_lowercase();
+        if let Some(name) = low.strip_prefix("crate:") {
+            return format!("pkg:crates:{}", name.trim());
+        }
+        if let Some(name) = low.strip_prefix("pypi:") {
+            return format!("pkg:pypi:{}", name.trim());
+        }
+        if let Some(name) = low.strip_prefix("npm:") {
+            return format!("pkg:npm:{}", name.trim());
+        }
+        if let Ok(u) = Url::parse(locator) {
+            if let Some(host) = u.host_str() {
+                let h = host.to_ascii_lowercase();
+                let segs: Vec<&str> = u.path_segments().map(|c| c.collect()).unwrap_or_default();
+                if h.ends_with("crates.io") && segs.len() >= 2 && segs[0] == "crates" {
+                    return format!("pkg:crates:{}", segs[1].to_ascii_lowercase());
+                }
+                if h.ends_with("pypi.org") && segs.len() >= 2 && segs[0] == "project" {
+                    return format!("pkg:pypi:{}", segs[1].to_ascii_lowercase());
+                }
+                if h.ends_with("npmjs.com") && segs.len() >= 2 && segs[0] == "package" {
+                    let pkg = segs[1..].join("/");
+                    return format!("pkg:npm:{}", pkg.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Ok(u) = Url::parse(locator) {
+        if let Some(host) = u.host_str() {
+            let h = host.to_ascii_lowercase();
+            let h = h.strip_prefix("www.").unwrap_or(&h);
+            if h == "github.com" {
+                let segs: Vec<&str> = u.path_segments().map(|c| c.collect()).unwrap_or_default();
+                if segs.len() >= 2 && !segs[0].is_empty() && !segs[1].is_empty() {
+                    return format!("github.com/{}/{}", segs[0].to_lowercase(), segs[1].to_lowercase());
+                }
+            }
+            return h.to_string();
+        }
+    }
+    format!("source:{}", source)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceItem {
+    pub id: String,
+    pub citation_index: Option<usize>,
+    pub source: String,
+    pub source_family: String,
+    /// Full original locator (URL or file path) with all business query parameters preserved.
+    pub locator: String,
+    /// Deduplication key with ONLY pure tracking parameters stripped.
+    pub canonical_key: String,
+    pub title: String,
+    pub snippet: String,
+    pub excerpt: Option<String>,
+    pub tier: EvidenceTier,
+    pub read_depth: ReadDepth,
+    /// Three-state separated timestamps: published / updated may be None or partial year/month;
+    /// observed_at is always populated with the exact observation timestamp.
+    pub published_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub observed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_zone: Option<VaultZone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_status: Option<VaultStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wikilinks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backlinks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extracted_leads: Vec<String>,
+    pub relevance_score: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_claims: Vec<String>,
+    pub injection_flagged: bool,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+impl EvidenceItem {
+    pub fn new(
+        source: impl Into<String>,
+        locator: impl Into<String>,
+        title: impl Into<String>,
+        snippet: impl Into<String>,
+        tier: EvidenceTier,
+        read_depth: ReadDepth,
+    ) -> Self {
+        let source_s = source.into();
+        let locator_s = locator.into();
+        let canonical_key = canonicalize_locator(&locator_s);
+        let source_family = derive_source_family(&source_s, &locator_s, tier);
+        let id = format!("ev_{:016x}", fnv1a_64(format!("{}|{}", source_s, canonical_key).as_bytes()));
+        Self {
+            id,
+            citation_index: None,
+            source: source_s,
+            source_family,
+            locator: locator_s,
+            canonical_key,
+            title: title.into(),
+            snippet: snippet.into(),
+            excerpt: None,
+            tier,
+            read_depth,
+            published_at: None,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            relevance_score: 0.5,
+            verified_claims: Vec::new(),
+            injection_flagged: false,
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    pub fn best_text(&self) -> &str {
+        self.excerpt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.snippet)
+    }
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceGap {
+    pub id: String,
+    pub description: String,
+    pub severity: String,
+    pub suggested_queries: Vec<String>,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostCheckpoint {
+    ScopeFork {
+        question: String,
+        options: Vec<String>,
+        rationale: String,
+    },
+    PremiseContradicted {
+        premise: String,
+        counter_evidence_ids: Vec<String>,
+        explanation: String,
+    },
+    HeavyActionGate {
+        action: String,
+        estimated_scope: String,
+        rationale: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JudgmentSummary {
+    pub backend_used: String,
+    pub planner_used: String,
+    pub screening: String,
+    pub answerable: Option<f64>,
+    pub sufficient: bool,
+    pub sufficiency: Option<f64>,
+    pub dropped_injection_ids: Vec<String>,
+    pub independent_primary_families: usize,
+    pub scout_lead_count: usize,
+    pub early_stop_reason: Option<String>,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitationEntry {
+    pub index: usize,
+    pub id: String,
+    pub locator: String,
+    pub title: String,
+    pub source: String,
+    pub source_family: String,
+    pub tier: EvidenceTier,
+    pub read_depth: ReadDepth,
+    pub published_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub observed_at: String,
+    pub verbatim_quote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HopTrace {
+    pub hop: usize,
+    pub judge_backend: String,
+    pub planner_backend: String,
+    pub selected_sources: Vec<String>,
+    pub dialect_queries: BTreeMap<String, Vec<String>>,
+    pub raw_candidates: usize,
+    pub scout_leads_extracted: usize,
+    pub primary_fetches: usize,
+    pub new_primary_families: usize,
+    pub total_primary_families: usize,
+    pub open_gaps_remaining: usize,
+    pub decision: String,
+    pub reason: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryResponse {
+    pub session_id: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steering: Option<String>,
+    pub judge_mode: String,
+    #[serde(default = "default_delivery_mode_str")]
+    pub delivery_mode: String,
+    pub hops_executed: usize,
+    pub max_hops: usize,
+    pub summary: String,
+    pub judgment: JudgmentSummary,
+    pub citations: Vec<CitationEntry>,
+    pub evidence: Vec<EvidenceItem>,
+    pub open_gaps: Vec<EvidenceGap>,
+    pub counter_evidence_checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<HostCheckpoint>,
+    pub hop_trace: Vec<HopTrace>,
+    pub ledger_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenResponse {
+    pub locator: String,
+    pub canonical_key: String,
+    pub source: String,
+    pub title: String,
+    pub tier: EvidenceTier,
+    pub read_depth: ReadDepth,
+    pub line_range: Option<(usize, usize)>,
+    pub total_lines: usize,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_zone: Option<VaultZone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_status: Option<VaultStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wikilinks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backlinks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extracted_leads: Vec<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub metadata: serde_json::Value,
+    pub published_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub observed_at: String,
+}
+
+fn default_delivery_mode_str() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ok,
+    Degraded,
+    MissingConfig,
+    LocalOrAuthFault,
+    UpstreamError,
+    OptionalUnconfigured,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelHealth {
+    pub id: String,
+    pub category: String,
+    pub status: HealthStatus,
+    pub latency_ms: Option<u64>,
+    pub endpoint: Option<String>,
+    pub models: Vec<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub generated_at: String,
+    pub live_probed: bool,
+    pub cache_path: String,
+    pub channels: Vec<ChannelHealth>,
+}

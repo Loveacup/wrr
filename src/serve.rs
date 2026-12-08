@@ -1,0 +1,390 @@
+use crate::decision::JudgeMode;
+use crate::doctor::{load_cached_doctor_report, run_doctor};
+use crate::secrets::SecretStore;
+use crate::types::DeliveryMode;
+use crate::verify::{QueryOptions, ResearchEngine};
+use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_CONCURRENT_REQUESTS: usize = 16;
+
+/// Fail-closed bind security gate: non-loopback addresses MUST have a non-empty `WRR_SERVE_TOKEN`.
+pub fn validate_serve_bind(addr: SocketAddr, token: Option<&str>) -> Result<()> {
+    let has_token = token.map(|t| !t.trim().is_empty()).unwrap_or(false);
+    if !addr.ip().is_loopback() && !has_token {
+        anyhow::bail!(
+            "refusing to bind non-loopback address {} without WRR_SERVE_TOKEN configured (fail-closed auth gate)",
+            addr
+        );
+    }
+    Ok(())
+}
+
+/// Constant-time byte comparison for Bearer token verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token.filter(|t| !t.trim().is_empty()) else {
+        return true;
+    };
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let Some(provided) = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(provided.trim().as_bytes(), expected.trim().as_bytes())
+}
+
+pub struct ServeState {
+    pub engine: ResearchEngine,
+    pub token: Option<String>,
+    pub semaphore: Arc<Semaphore>,
+}
+
+impl ServeState {
+    pub fn new(token: Option<String>) -> Self {
+        Self {
+            engine: ResearchEngine::new(JudgeMode::Auto),
+            token: token.filter(|t| !t.trim().is_empty()),
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ServeQueryPayload {
+    question: String,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    steering: Option<String>,
+    #[serde(default)]
+    judge: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    sources: Option<Vec<String>>,
+    #[serde(default)]
+    max_hops: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServeOpenPayload {
+    locator: String,
+    #[serde(default)]
+    lines: Option<(usize, usize)>,
+}
+
+pub async fn run_serve(bind_str: &str) -> Result<()> {
+    let addr: SocketAddr = bind_str
+        .parse()
+        .with_context(|| format!("invalid --bind socket address '{}'", bind_str))?;
+    let secrets = SecretStore::new();
+    let token = secrets.get_serve_token().await;
+    validate_serve_bind(addr, token.as_deref())?;
+
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {}", addr))?;
+    eprintln!(
+        "wrr {} listening on http://{} (auth={})",
+        env!("CARGO_PKG_VERSION"),
+        addr,
+        if token.is_some() { "bearer_required" } else { "loopback_open" }
+    );
+    let state = Arc::new(ServeState::new(token));
+    serve_listener(listener, state).await
+}
+
+pub async fn serve_listener(listener: TcpListener, state: Arc<ServeState>) -> Result<()> {
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = handle_connection(stream, st).await;
+        });
+    }
+}
+
+pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(5),
+        state.semaphore.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            write_json_response(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &json!({"error": "server busy (concurrency limit reached)"}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let req = match tokio::time::timeout(Duration::from_secs(30), read_http_request(&mut stream))
+        .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let code = if e.to_string().contains("too large") {
+                (413, "Payload Too Large")
+            } else {
+                (400, "Bad Request")
+            };
+            write_json_response(&mut stream, code.0, code.1, &json!({"error": e.to_string()}))
+                .await?;
+            drop(permit);
+            return Ok(());
+        }
+        Err(_) => {
+            write_json_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                &json!({"error": "request read timed out"}),
+            )
+            .await?;
+            drop(permit);
+            return Ok(());
+        }
+    };
+
+    if !check_bearer_auth(&req.headers, state.token.as_deref()) {
+        write_json_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({"error": "missing or invalid Bearer token"}),
+        )
+        .await?;
+        drop(permit);
+        return Ok(());
+    }
+
+    let (path, query_str) = req
+        .target
+        .split_once('?')
+        .unwrap_or((req.target.as_str(), ""));
+
+    let (status, reason, body_val) = match (req.method.as_str(), path) {
+        ("GET", "/v1/health") => (
+            200,
+            "OK",
+            json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION")
+            }),
+        ),
+        ("GET", "/v1/doctor") => {
+            let live = query_str
+                .split('&')
+                .any(|kv| kv == "live=1" || kv == "live=true");
+            let doc_res = if live {
+                run_doctor(true).await
+            } else if let Some(cached) = load_cached_doctor_report() {
+                Ok(cached)
+            } else {
+                run_doctor(false).await
+            };
+            match doc_res {
+                Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
+                Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
+            }
+        }
+        ("POST", "/v1/open") => match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
+            Ok(payload) => match state
+                .engine
+                .sources()
+                .open_locator(&payload.locator, payload.lines)
+                .await
+            {
+                Ok(opened) => (200, "OK", serde_json::to_value(&opened).unwrap_or_default()),
+                Err(e) => (422, "Unprocessable Entity", json!({"error": e.to_string()})),
+            },
+            Err(e) => (
+                400,
+                "Bad Request",
+                json!({"error": format!("invalid JSON body: {}", e)}),
+            ),
+        },
+        ("POST", "/v1/query") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
+            Ok(payload) => {
+                let jmode = payload
+                    .judge
+                    .as_deref()
+                    .map(JudgeMode::from_str_cli)
+                    .transpose()
+                    .unwrap_or(Some(JudgeMode::Auto))
+                    .unwrap_or(JudgeMode::Auto);
+                let dmode = payload
+                    .mode
+                    .as_deref()
+                    .map(DeliveryMode::from_str_cli)
+                    .transpose()
+                    .unwrap_or(Some(DeliveryMode::Auto))
+                    .unwrap_or(DeliveryMode::Auto);
+                let engine = if jmode == JudgeMode::Auto {
+                    None
+                } else {
+                    Some(ResearchEngine::new(jmode))
+                };
+                let eng_ref = engine.as_ref().unwrap_or(&state.engine);
+                let opts = QueryOptions {
+                    question: payload.question,
+                    context: payload.context,
+                    session_id: payload.session_id,
+                    steering: payload.steering,
+                    judge_mode: jmode,
+                    delivery_mode: dmode,
+                    explicit_sources: payload.sources,
+                    max_hops: payload.max_hops.unwrap_or(3),
+                };
+                match eng_ref.run_query(opts).await {
+                    Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
+                    Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
+                }
+            }
+            Err(e) => (
+                400,
+                "Bad Request",
+                json!({"error": format!("invalid JSON body: {}", e)}),
+            ),
+        },
+        _ => (404, "Not Found", json!({"error": "endpoint not found"})),
+    };
+
+    write_json_response(&mut stream, status, reason, &body_val).await?;
+    drop(permit);
+    Ok(())
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(anyhow!("unexpected EOF while reading HTTP headers"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_REQUEST_BYTES + 16384 {
+            return Err(anyhow!("request too large (exceeds 1 MiB)"));
+        }
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = head_str.lines();
+    let req_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty HTTP request line"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP method"))?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP target"))?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_REQUEST_BYTES {
+        return Err(anyhow!("request body too large (exceeds 1 MiB)"));
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(anyhow!("request body too large (exceeds 1 MiB)"));
+        }
+    }
+    body.truncate(content_length);
+
+    Ok(ParsedHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+) -> Result<()> {
+    let body = serde_json::to_vec(payload)?;
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}

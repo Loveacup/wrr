@@ -1,0 +1,441 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_PUBLIC_LOCAL_JUDGE_URL: &str = "http://127.0.0.1:8088/v1";
+pub const DEFAULT_PUBLIC_LOCAL_JUDGE_MODEL: &str = "Qwen3.5-27B";
+pub const DEFAULT_PUBLIC_HINDSIGHT_URL: &str = "http://127.0.0.1:18888";
+pub const DEFAULT_PUBLIC_HINDSIGHT_BANK: &str = "default";
+
+/// Optional user- and machine-specific configuration loaded from:
+///   1. `WRR_PROFILE_PATH` environment variable (if set and non-empty), OR
+///   2. Unix: `$HOME/.config/wrr/profile.json`
+///      Windows: `%USERPROFILE%\.config\wrr\profile.json`
+///
+/// Precedence everywhere in WRR:
+///   explicit environment variable > `profile.json` > generic public-safe defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProfileConfig {
+    pub obsidian_vault_path: Option<String>,
+    pub obsidian_collections: Vec<String>,
+    pub local_judge_url: Option<String>,
+    pub local_judge_model: Option<String>,
+    pub local_judge_api_key_envs: Vec<String>,
+    pub planner_url: Option<String>,
+    pub planner_model: Option<String>,
+    pub magpie_url: Option<String>,
+    pub sops_bundle_path: Option<String>,
+    pub env_file_path: Option<String>,
+    pub op_env_path: Option<String>,
+    /// Maps an environment variable name (e.g. `"GEMINI_API_KEY"`) to a 1Password secret
+    /// reference (`"<vault>/<item>/<field>"` or standard 1Password URI syntax).
+    pub op_secret_refs: BTreeMap<String, String>,
+    pub opencli_remote_ssh: Option<String>,
+    pub hindsight_url: Option<String>,
+    pub hindsight_bank: Option<String>,
+    pub mcporter_catalog_path: Option<String>,
+    pub cache_dir: Option<String>,
+}
+
+/// Cross-platform user home directory resolution (`HOME` on Unix, `USERPROFILE` / `HOMEDRIVE+HOMEPATH` on Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(up));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        return Some(PathBuf::from(combined));
+    }
+    None
+}
+
+/// Resolves the active profile JSON file path from `WRR_PROFILE_PATH` or the default per-user location.
+pub fn profile_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("WRR_PROFILE_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    user_home_dir().map(|h| h.join(".config").join("wrr").join("profile.json"))
+}
+
+/// Loads `ProfileConfig` from an explicit path (returning `Default` if missing or unreadable).
+pub fn load_profile_from(path: &Path) -> ProfileConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ProfileConfig::default();
+    };
+    serde_json::from_str::<ProfileConfig>(&raw).unwrap_or_default()
+}
+
+/// Loads the active `ProfileConfig` (always non-fatal: missing profile yields generic public-safe defaults).
+pub fn load_profile() -> ProfileConfig {
+    match profile_path() {
+        Some(p) if p.is_file() => load_profile_from(&p),
+        _ => ProfileConfig::default(),
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn clean_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Expands a leading `~/` or `~\` against `user_home_dir()`.
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = user_home_dir() {
+            return h;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(h) = user_home_dir() {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn resolved_obsidian_vault_path() -> Option<String> {
+    if let Some(v) = non_empty_env("WRR_OBSIDIAN_VAULT") {
+        return Some(expand_tilde(&v).to_string_lossy().to_string());
+    }
+    let profile = load_profile();
+    clean_opt(profile.obsidian_vault_path).map(|p| expand_tilde(&p).to_string_lossy().to_string())
+}
+
+pub fn resolved_obsidian_collections() -> Vec<String> {
+    if let Some(csv) = non_empty_env("WRR_OBSIDIAN_COLLECTIONS") {
+        let cols: Vec<String> = csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cols.is_empty() {
+            return cols;
+        }
+    }
+    let profile = load_profile();
+    let cols: Vec<String> = profile
+        .obsidian_collections
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cols.is_empty() {
+        return cols;
+    }
+    vec!["default".to_string()]
+}
+
+pub fn resolved_local_judge_url() -> String {
+    if let Some(v) = non_empty_env("WRR_LOCAL_BASE_URL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.local_judge_url).unwrap_or_else(|| DEFAULT_PUBLIC_LOCAL_JUDGE_URL.to_string())
+}
+
+pub fn resolved_local_judge_model() -> String {
+    if let Some(v) = non_empty_env("WRR_LOCAL_MODEL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.local_judge_model)
+        .unwrap_or_else(|| DEFAULT_PUBLIC_LOCAL_JUDGE_MODEL.to_string())
+}
+
+pub fn resolved_local_judge_api_key_envs() -> Vec<String> {
+    let profile = load_profile();
+    let mut names = vec!["WRR_LOCAL_API_KEY".to_string()];
+    for extra in profile.local_judge_api_key_envs {
+        let t = extra.trim().to_string();
+        if !t.is_empty() && !names.contains(&t) {
+            names.push(t);
+        }
+    }
+    if !names.iter().any(|n| n == "OPENAI_API_KEY") {
+        names.push("OPENAI_API_KEY".to_string());
+    }
+    names
+}
+
+pub fn resolved_planner_url() -> String {
+    if let Some(v) = non_empty_env("WRR_PLANNER_BASE_URL") {
+        return v;
+    }
+    if let Some(v) = non_empty_env("WRR_LOCAL_BASE_URL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.planner_url)
+        .or_else(|| clean_opt(profile.local_judge_url))
+        .unwrap_or_else(|| DEFAULT_PUBLIC_LOCAL_JUDGE_URL.to_string())
+}
+
+pub fn resolved_planner_model() -> String {
+    if let Some(v) = non_empty_env("WRR_PLANNER_MODEL") {
+        return v;
+    }
+    if let Some(v) = non_empty_env("WRR_LOCAL_MODEL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.planner_model)
+        .or_else(|| clean_opt(profile.local_judge_model))
+        .unwrap_or_else(|| DEFAULT_PUBLIC_LOCAL_JUDGE_MODEL.to_string())
+}
+
+pub fn resolved_magpie_url() -> Option<String> {
+    if let Some(v) = non_empty_env("WRR_MAGPIE_URL") {
+        return Some(v);
+    }
+    let profile = load_profile();
+    clean_opt(profile.magpie_url)
+}
+
+pub fn resolved_sops_bundle_path() -> Option<PathBuf> {
+    if let Some(v) = non_empty_env("WRR_SOPS_BUNDLE") {
+        return Some(expand_tilde(&v));
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.sops_bundle_path) {
+        return Some(expand_tilde(&p));
+    }
+    user_home_dir().map(|h| h.join(".config").join("wrr").join("secrets.sops.json"))
+}
+
+pub fn resolved_env_file_path() -> Option<PathBuf> {
+    if let Some(v) = non_empty_env("WRR_ENV_FILE") {
+        return Some(expand_tilde(&v));
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.env_file_path) {
+        return Some(expand_tilde(&p));
+    }
+    user_home_dir().map(|h| h.join(".config").join("wrr").join(".env"))
+}
+
+pub fn resolved_op_env_path() -> Option<PathBuf> {
+    if let Some(v) = non_empty_env("WRR_OP_ENV_PATH") {
+        return Some(expand_tilde(&v));
+    }
+    let profile = load_profile();
+    clean_opt(profile.op_env_path).map(|p| expand_tilde(&p))
+}
+
+pub fn resolved_opencli_remote_ssh() -> Option<String> {
+    if let Some(v) = non_empty_env("WRR_OPENCLI_REMOTE_SSH") {
+        return Some(v);
+    }
+    let profile = load_profile();
+    clean_opt(profile.opencli_remote_ssh)
+}
+
+pub fn resolved_hindsight_url() -> String {
+    if let Some(v) = non_empty_env("WRR_HINDSIGHT_URL") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.hindsight_url)
+        .unwrap_or_else(|| DEFAULT_PUBLIC_HINDSIGHT_URL.to_string())
+}
+
+pub fn resolved_hindsight_bank() -> String {
+    if let Some(v) = non_empty_env("WRR_HINDSIGHT_BANK") {
+        return v;
+    }
+    let profile = load_profile();
+    clean_opt(profile.hindsight_bank)
+        .unwrap_or_else(|| DEFAULT_PUBLIC_HINDSIGHT_BANK.to_string())
+}
+
+pub fn resolved_mcporter_catalog_path() -> PathBuf {
+    if let Some(v) = non_empty_env("WRR_MCPORTER_CATALOG") {
+        return expand_tilde(&v);
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.mcporter_catalog_path) {
+        return expand_tilde(&p);
+    }
+    user_home_dir()
+        .map(|h| h.join(".mcporter").join("catalog.json"))
+        .unwrap_or_else(|| PathBuf::from(".mcporter/catalog.json"))
+}
+
+pub fn resolved_cache_dir() -> PathBuf {
+    if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
+        return expand_tilde(&v);
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.cache_dir) {
+        return expand_tilde(&p);
+    }
+    default_platform_cache_dir()
+}
+
+fn default_platform_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("wrr").join("cache");
+        }
+    }
+    user_home_dir()
+        .map(|h| h.join(".cache").join("wrr"))
+        .unwrap_or_else(|| PathBuf::from(".wrr-cache"))
+}
+
+/// Parses a 1Password secret reference (`<scheme><vault>/<item>[/<field>]` or `<vault>/<item>[/<field>]`).
+pub fn parse_op_secret_ref(raw: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("op")
+        .and_then(|s| s.strip_prefix("://"))
+        .unwrap_or(trimmed);
+    let mut parts = body.splitn(3, '/');
+    let vault = parts.next()?.trim();
+    let item = parts.next()?.trim();
+    let field = parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if vault.is_empty() || item.is_empty() {
+        return None;
+    }
+    Some((vault.to_string(), item.to_string(), field))
+}
+
+/// Resolves an executable binary across `$PATH`, per-user tool directories, and platform fallbacks.
+///
+/// Search order:
+///   1. Explicit path if `name` already contains a path separator and exists
+///   2. `$PATH` (`std::env::split_paths`, honoring `PATHEXT` / `.exe`/`.cmd`/`.bat` on Windows)
+///   3. Per-user bin directories (`~/.local/bin`, `~/.cargo/bin`, and `%APPDATA%\npm` on Windows)
+///   4. macOS Homebrew / system local fallbacks (`/opt/homebrew/bin`, `/usr/local/bin`)
+pub fn resolve_binary(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = expand_tilde(trimmed);
+        return if p.is_file() { Some(p) } else { None };
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Some(home) = user_home_dir() {
+        search_dirs.push(home.join(".local").join("bin"));
+        search_dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            search_dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    resolve_binary_in_dirs(trimmed, &search_dirs)
+}
+
+/// Deterministic helper for testing and searching a specific ordered list of candidate directories.
+pub fn resolve_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidates = executable_candidates(name);
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn executable_candidates(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if Path::new(name).extension().is_some() {
+            return vec![name.to_string()];
+        }
+        let mut out = Vec::new();
+        let pathext = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string());
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            let low = ext.to_ascii_lowercase();
+            let cand = format!("{}{}", name, low);
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        for fallback in [".exe", ".cmd", ".bat"] {
+            let cand = format!("{}{}", name, fallback);
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        out.push(name.to_string());
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_string()]
+    }
+}
+
+/// Resolves an executable to a full path string if found, otherwise returns the bare command name.
+pub fn resolve_binary_or_name(name: &str) -> String {
+    resolve_binary(name)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Resolves the Orca CLI binary (`ORCA_CLI_COMMAND` > `resolve_binary("orca")` > macOS app bundle).
+pub fn resolve_orca_binary() -> Option<PathBuf> {
+    if let Some(explicit) = non_empty_env("ORCA_CLI_COMMAND") {
+        let p = expand_tilde(&explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+        if let Some(found) = resolve_binary(&explicit) {
+            return Some(found);
+        }
+    }
+    if let Some(found) = resolve_binary("orca") {
+        return Some(found);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_bin = PathBuf::from("/Applications/Orca.app/Contents/Resources/bin/orca");
+        if app_bin.is_file() {
+            return Some(app_bin);
+        }
+    }
+    None
+}

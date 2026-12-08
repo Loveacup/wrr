@@ -1,0 +1,420 @@
+use crate::profile::resolved_cache_dir;
+use crate::types::{now_rfc3339, EvidenceGap, EvidenceItem, EvidenceTier, HopTrace, ReadDepth};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[cfg(unix)]
+mod platform_lock {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    pub struct FileLockGuard {
+        file: File,
+    }
+
+    impl FileLockGuard {
+        pub fn acquire(lock_path: &Path) -> std::io::Result<Self> {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(lock_path)?;
+            let fd = file.as_raw_fd();
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                if rc == 0 {
+                    return Ok(Self { file });
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            let fd = self.file.as_raw_fd();
+            unsafe {
+                let _ = libc::flock(fd, libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod platform_lock {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime};
+
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+    const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
+
+    pub struct FileLockGuard {
+        file: Option<File>,
+        path: PathBuf,
+    }
+
+    impl FileLockGuard {
+        pub fn acquire(lock_path: &Path) -> std::io::Result<Self> {
+            let start = Instant::now();
+            let mut backoff_ms = 5u64;
+            loop {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(lock_path)
+                {
+                    Ok(mut file) => {
+                        let _ = writeln!(file, "pid={}", std::process::id());
+                        let _ = file.flush();
+                        return Ok(Self {
+                            file: Some(file),
+                            path: lock_path.to_path_buf(),
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if let Ok(meta) = std::fs::metadata(lock_path) {
+                            if let Ok(modified) = meta.modified() {
+                                if let Ok(age) = SystemTime::now().duration_since(modified) {
+                                    if age >= STALE_LOCK_AGE {
+                                        let _ = std::fs::remove_file(lock_path);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if start.elapsed() >= LOCK_TIMEOUT {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("timed out waiting for lock file {}", lock_path.display()),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(50);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            // Release OS file handle before unlinking (required on Windows).
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub use platform_lock::FileLockGuard;
+
+/// Acquires an exclusive file lock on `lock_path` (creating parent dirs as needed).
+pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
+    }
+    FileLockGuard::acquire(lock_path)
+        .with_context(|| format!("failed to lock {}", lock_path.display()))
+}
+
+/// Atomically writes `bytes` to `target` via sibling temp file -> `sync_all()` -> `rename()`.
+/// On Windows, safely handles existing `target` replacement via backup swap under the held lock.
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        fname,
+        std::process::id(),
+        &Uuid::new_v4().to_string()[..8]
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut f = File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("failed to fsync temp file {}", tmp_path.display()))?;
+    }
+    match std::fs::rename(&tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if target.exists() {
+                    let backup_path = parent.join(format!(
+                        ".{}.bak.{}.{}",
+                        fname,
+                        std::process::id(),
+                        &Uuid::new_v4().to_string()[..8]
+                    ));
+                    let moved_old = std::fs::rename(target, &backup_path).is_ok();
+                    if !moved_old {
+                        let _ = std::fs::remove_file(target);
+                    }
+                    match std::fs::rename(&tmp_path, target) {
+                        Ok(()) => {
+                            if moved_old {
+                                let _ = std::fs::remove_file(&backup_path);
+                            }
+                            return Ok(());
+                        }
+                        Err(second_err) => {
+                            if moved_old {
+                                let _ = std::fs::rename(&backup_path, target);
+                            }
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(second_err).with_context(|| {
+                                format!(
+                                    "failed to replace {} -> {}",
+                                    tmp_path.display(),
+                                    target.display()
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(first_err).with_context(|| {
+                format!(
+                    "failed to rename {} -> {}",
+                    tmp_path.display(),
+                    target.display()
+                )
+            })
+        }
+    }
+}
+
+pub fn cache_root() -> PathBuf {
+    resolved_cache_dir()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionLedger {
+    pub session_id: String,
+    pub question: String,
+    pub tried_queries: Vec<String>,
+    pub read_locators: Vec<String>,
+    pub evidence_items: Vec<EvidenceItem>,
+    pub open_gaps: Vec<EvidenceGap>,
+    pub counter_evidence_checked: bool,
+    pub hop_trace: Vec<HopTrace>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl SessionLedger {
+    pub fn new(session_id: impl Into<String>, question: impl Into<String>) -> Self {
+        let now = now_rfc3339();
+        Self {
+            session_id: session_id.into(),
+            question: question.into(),
+            tried_queries: Vec::new(),
+            read_locators: Vec::new(),
+            evidence_items: Vec::new(),
+            open_gaps: Vec::new(),
+            counter_evidence_checked: false,
+            hop_trace: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn sanitize_session_id(session_id: &str) -> String {
+        session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    pub fn session_path(session_id: &str) -> PathBuf {
+        let safe_id = Self::sanitize_session_id(session_id);
+        cache_root().join("sessions").join(format!("{}.json", safe_id))
+    }
+
+    pub fn session_lock_path(session_id: &str) -> PathBuf {
+        let safe_id = Self::sanitize_session_id(session_id);
+        cache_root().join("sessions").join(format!("{}.lock", safe_id))
+    }
+
+    pub fn lock_path_for(path: &Path) -> PathBuf {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session");
+        path.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{}.lock", stem))
+    }
+
+    pub fn load_or_create(session_id: &str, question: &str) -> Self {
+        let path = Self::session_path(session_id);
+        Self::load_or_create_at(&path, session_id, question)
+    }
+
+    pub fn load_or_create_at(path: &Path, session_id: &str, question: &str) -> Self {
+        let _guard = acquire_file_lock(&Self::lock_path_for(path)).ok();
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(mut ledger) = serde_json::from_str::<SessionLedger>(&raw) {
+                    ledger.question = question.to_string();
+                    return ledger;
+                }
+            }
+        }
+        Self::new(session_id, question)
+    }
+
+    /// Concurrency-safe read-modify-write under exclusive file lock + atomic write.
+    pub fn update_locked_at<F>(
+        path: &Path,
+        session_id: &str,
+        question: &str,
+        mutator: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let _guard = acquire_file_lock(&Self::lock_path_for(path))?;
+        let mut ledger = if path.is_file() {
+            match std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<SessionLedger>(&raw).ok())
+            {
+                Some(mut existing) => {
+                    existing.question = question.to_string();
+                    existing
+                }
+                None => Self::new(session_id, question),
+            }
+        } else {
+            Self::new(session_id, question)
+        };
+        mutator(&mut ledger);
+        ledger.updated_at = now_rfc3339();
+        let data = serde_json::to_string_pretty(&ledger)?;
+        atomic_write_bytes(path, data.as_bytes())?;
+        Ok(ledger)
+    }
+
+    pub fn save(&mut self) -> Result<PathBuf> {
+        let path = Self::session_path(&self.session_id);
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    pub fn save_to(&mut self, path: &Path) -> Result<()> {
+        let _guard = acquire_file_lock(&Self::lock_path_for(path))?;
+        self.updated_at = now_rfc3339();
+        let data = serde_json::to_string_pretty(self)?;
+        atomic_write_bytes(path, data.as_bytes())
+            .with_context(|| format!("failed to write session ledger {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn record_query(&mut self, q: &str) {
+        let trimmed = q.trim().to_string();
+        if !trimmed.is_empty() && !self.tried_queries.contains(&trimmed) {
+            self.tried_queries.push(trimmed);
+        }
+    }
+
+    pub fn record_read_locator(&mut self, canonical_key: &str) {
+        if !self.read_locators.iter().any(|k| k == canonical_key) {
+            self.read_locators.push(canonical_key.to_string());
+        }
+    }
+
+    /// Merges incoming evidence items by `canonical_key` (and source for scout leads).
+    /// Upgrades `SnippetOnly` to `PartialWindow`/`FullText` when a fuller excerpt arrives.
+    pub fn upsert_evidence(&mut self, incoming: Vec<EvidenceItem>) {
+        for item in incoming {
+            if let Some(existing) = self
+                .evidence_items
+                .iter_mut()
+                .find(|e| e.canonical_key == item.canonical_key && e.tier == item.tier)
+            {
+                let should_upgrade_depth =
+                    depth_rank(item.read_depth) > depth_rank(existing.read_depth);
+                if should_upgrade_depth {
+                    existing.read_depth = item.read_depth;
+                    if item.excerpt.is_some() {
+                        existing.excerpt = item.excerpt;
+                    }
+                }
+                if existing.published_at.is_none() && item.published_at.is_some() {
+                    existing.published_at = item.published_at;
+                }
+                if existing.updated_at.is_none() && item.updated_at.is_some() {
+                    existing.updated_at = item.updated_at;
+                }
+                for l in item.extracted_leads {
+                    if !existing.extracted_leads.contains(&l) {
+                        existing.extracted_leads.push(l);
+                    }
+                }
+                if item.relevance_score > existing.relevance_score {
+                    existing.relevance_score = item.relevance_score;
+                }
+            } else {
+                self.evidence_items.push(item);
+            }
+        }
+    }
+
+    /// Strictly counts independent PRIMARY source families (`ScoutLead` = 0 votes, injected = 0 votes).
+    pub fn independent_primary_families(&self) -> usize {
+        count_independent_primary_families(&self.evidence_items)
+    }
+
+    pub fn unresolved_gap_count(&self) -> usize {
+        self.open_gaps.iter().filter(|g| !g.resolved).count()
+    }
+}
+
+fn depth_rank(d: ReadDepth) -> u8 {
+    match d {
+        ReadDepth::SnippetOnly => 0,
+        ReadDepth::PartialWindow => 1,
+        ReadDepth::FullText => 2,
+    }
+}
+
+/// Echo-chamber invariant: ONLY non-injected `EvidenceTier::Primary` items contribute
+/// independent `source_family` votes. `ScoutLead` items contribute strictly `0` votes.
+pub fn count_independent_primary_families(items: &[EvidenceItem]) -> usize {
+    let mut families = BTreeSet::new();
+    for it in items {
+        if it.tier == EvidenceTier::Primary && !it.injection_flagged {
+            families.insert(it.source_family.clone());
+        }
+    }
+    families.len()
+}
