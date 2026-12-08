@@ -4,5 +4,15 @@
 .DS_Store
 *.env
 *.sops.*
-*secret*
+*.secret
+*.secrets
+*.secret.*
+/secrets/
+*secret*.json
+*secret*.env
+*secret*.toml
+*secret*.yml
+*secret*.yaml
 profile.json
+!/src/**/*.rs
+!/tests/**/*.rs

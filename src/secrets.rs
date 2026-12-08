@@ -1,0 +1,379 @@
+use crate::profile::{
+    load_profile, parse_op_secret_ref, resolve_binary_or_name, resolved_env_file_path,
+    resolved_local_judge_api_key_envs, resolved_op_env_path, resolved_sops_bundle_path,
+    user_home_dir,
+};
+use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::process::Command;
+use tokio::sync::RwLock;
+
+const SENSITIVE_CONTROL_VARS: &[&str] = &[
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "OP_CONNECT_TOKEN",
+    "OP_CONNECT_HOST",
+    "OP_ACCOUNT",
+    "OP_BIOMETRIC_UNLOCK_ENABLED",
+    "SOPS_AGE_KEY",
+    "SOPS_AGE_KEY_FILE",
+    "SOPS_AGE_KEY_CMD",
+    "SOPS_AGE_RECIPIENTS",
+    "WRR_SERVE_TOKEN",
+    "WRR_SAG_TOKEN",
+];
+
+/// Strip sensitive 1Password and SOPS control variables from any spawned child command.
+pub fn sanitize_child_env(cmd: &mut Command) {
+    for var in SENSITIVE_CONTROL_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars() {
+        if k.starts_with("OP_SESSION_") {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// Zero-disk in-memory secret resolver:
+///   1. Process environment variables
+///   2. Optional `.env` file configured via `WRR_ENV_FILE` or `profile.json` (`env_file_path`)
+///   3. Optional SOPS+age JSON bundle (`WRR_SOPS_BUNDLE` or `profile.json` `sops_bundle_path`, in-memory `sops -d` cache)
+///   4. Optional non-interactive 1Password Service Account (`OP_BIOMETRIC_UNLOCK_ENABLED=false` + `op_env_path` + `op_secret_refs`)
+#[derive(Clone, Default)]
+pub struct SecretStore {
+    inner: Arc<SecretStoreInner>,
+}
+
+#[derive(Default)]
+struct SecretStoreInner {
+    cache: RwLock<HashMap<String, String>>,
+    env_file_loaded: RwLock<bool>,
+    env_file_map: RwLock<HashMap<String, String>>,
+    sops_loaded: RwLock<bool>,
+    sops_map: RwLock<HashMap<String, String>>,
+}
+
+impl SecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn parse_env_file(path: &Path) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return map;
+        };
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let mut val = v.trim().to_string();
+                if val.len() >= 2
+                    && ((val.starts_with('"') && val.ends_with('"'))
+                        || (val.starts_with('\'') && val.ends_with('\'')))
+                {
+                    val = val[1..val.len() - 1].to_string();
+                }
+                if !key.is_empty() && !val.is_empty() {
+                    map.insert(key.to_string(), val);
+                }
+            }
+        }
+        map
+    }
+
+    async fn ensure_env_file(&self) {
+        if *self.inner.env_file_loaded.read().await {
+            return;
+        }
+        let parsed = match resolved_env_file_path() {
+            Some(path) if path.is_file() => Self::parse_env_file(&path),
+            _ => HashMap::new(),
+        };
+        *self.inner.env_file_map.write().await = parsed;
+        *self.inner.env_file_loaded.write().await = true;
+    }
+
+    async fn ensure_sops(&self) -> Result<()> {
+        if *self.inner.sops_loaded.read().await {
+            return Ok(());
+        }
+        let Some(bundle) = resolved_sops_bundle_path() else {
+            *self.inner.sops_loaded.write().await = true;
+            return Ok(());
+        };
+        if !bundle.is_file() {
+            *self.inner.sops_loaded.write().await = true;
+            return Ok(());
+        }
+        let sops_bin = resolve_binary_or_name("sops");
+        let mut cmd = Command::new(&sops_bin);
+        sanitize_child_env(&mut cmd);
+        let default_age = user_home_dir().map(|h| {
+            h.join(".config")
+                .join("sops")
+                .join("age")
+                .join("keys.txt")
+        });
+        if let Some(v) = std::env::var("SOPS_AGE_KEY_FILE").ok().filter(|s| !s.trim().is_empty()) {
+            cmd.env("SOPS_AGE_KEY_FILE", v);
+        } else if let Some(ref p) = default_age {
+            if p.is_file() {
+                cmd.env("SOPS_AGE_KEY_FILE", p);
+            }
+        }
+        cmd.args(["--decrypt", "--output-type", "json"])
+            .arg(&bundle);
+
+        let output = cmd.output().await.context("failed to execute sops")?;
+        if output.status.success() {
+            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&output.stdout) {
+                let mut map = HashMap::new();
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        if !s.is_empty() {
+                            map.insert(k, s.to_string());
+                        }
+                    }
+                }
+                *self.inner.sops_map.write().await = map;
+            }
+        }
+        *self.inner.sops_loaded.write().await = true;
+        Ok(())
+    }
+
+    /// Resolve a secret by trying environment -> configured `.env` file -> SOPS bundle.
+    pub async fn get_env_or_sops(&self, names: &[&str]) -> Option<String> {
+        for name in names {
+            if let Some(v) = self.inner.cache.read().await.get(*name).cloned() {
+                return Some(v);
+            }
+            if let Ok(v) = std::env::var(name) {
+                if !v.trim().is_empty() {
+                    self.inner
+                        .cache
+                        .write()
+                        .await
+                        .insert((*name).to_string(), v.clone());
+                    return Some(v);
+                }
+            }
+        }
+        self.ensure_env_file().await;
+        {
+            let emap = self.inner.env_file_map.read().await;
+            for name in names {
+                if let Some(v) = emap.get(*name) {
+                    self.inner
+                        .cache
+                        .write()
+                        .await
+                        .insert((*name).to_string(), v.clone());
+                    return Some(v.clone());
+                }
+            }
+        }
+        let _ = self.ensure_sops().await;
+        {
+            let smap = self.inner.sops_map.read().await;
+            for name in names {
+                if let Some(v) = smap.get(*name) {
+                    self.inner
+                        .cache
+                        .write()
+                        .await
+                        .insert((*name).to_string(), v.clone());
+                    return Some(v.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a secret using `op_secret_refs` configured in `~/.config/wrr/profile.json`.
+    pub async fn get_op_ref_for_names(&self, names: &[&str]) -> Result<String> {
+        let profile = load_profile();
+        for name in names {
+            if let Some(raw_ref) = profile.op_secret_refs.get(*name) {
+                if let Some((vault, item_id, field)) = parse_op_secret_ref(raw_ref) {
+                    let prefs: Vec<&str> = match field.as_deref() {
+                        Some(f) => vec![f, "credential", "password"],
+                        None => vec!["credential", "password"],
+                    };
+                    if let Ok(val) = self.get_op_item_field(&vault, &item_id, &prefs).await {
+                        self.inner
+                            .cache
+                            .write()
+                            .await
+                            .insert((*name).to_string(), val.clone());
+                        return Ok(val);
+                    }
+                }
+            }
+        }
+        Err(anyhow!(
+            "no matching secret found in env, SOPS bundle, or profile op_secret_refs for {:?}",
+            names
+        ))
+    }
+
+    /// Resolve a field from a 1Password item strictly non-interactively via Service Account.
+    /// NEVER triggers 1Password desktop GUI unlock (`OP_BIOMETRIC_UNLOCK_ENABLED=false`).
+    pub async fn get_op_item_field(
+        &self,
+        vault: &str,
+        item_id: &str,
+        preferred_field_ids: &[&str],
+    ) -> Result<String> {
+        let cache_key = format!("1p:{}/{}", vault, item_id);
+        if let Some(v) = self.inner.cache.read().await.get(&cache_key).cloned() {
+            return Ok(v);
+        }
+
+        let op_vars = match resolved_op_env_path() {
+            Some(path) if path.is_file() => Self::parse_env_file(&path),
+            _ => HashMap::new(),
+        };
+        let sa_token = std::env::var("OP_SERVICE_ACCOUNT_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| op_vars.get("OP_SERVICE_ACCOUNT_TOKEN").cloned())
+            .ok_or_else(|| {
+                anyhow!("missing OP_SERVICE_ACCOUNT_TOKEN (env or profile.json op_env_path)")
+            })?;
+
+        let op_bin = resolve_binary_or_name("op");
+        let mut cmd = Command::new(&op_bin);
+        sanitize_child_env(&mut cmd);
+        cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
+        cmd.env("OP_SERVICE_ACCOUNT_TOKEN", &sa_token);
+        cmd.args(["item", "get", item_id, "--vault", vault, "--format", "json"]);
+
+        let output = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| anyhow!("1Password CLI timed out"))?
+            .context("failed to execute 1Password CLI")?;
+
+        if !output.status.success() {
+            return Err(anyhow!(
+                "1Password CLI failed for vault={} item={} (exit={:?})",
+                vault,
+                item_id,
+                output.status.code()
+            ));
+        }
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).context("invalid JSON from op CLI")?;
+        let fields = parsed
+            .get("fields")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("no fields array in 1Password item"))?;
+
+        for pref in preferred_field_ids {
+            for f in fields {
+                let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let flabel = f.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                if fid == *pref || flabel.eq_ignore_ascii_case(pref) {
+                    if let Some(val) = f.get("value").and_then(|v| v.as_str()) {
+                        if !val.trim().is_empty() {
+                            let s = val.trim().to_string();
+                            self.inner.cache.write().await.insert(cache_key, s.clone());
+                            return Ok(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to first CONCEALED field with value
+        for f in fields {
+            if f.get("type").and_then(|v| v.as_str()) == Some("CONCEALED") {
+                if let Some(val) = f.get("value").and_then(|v| v.as_str()) {
+                    if !val.trim().is_empty() {
+                        let s = val.trim().to_string();
+                        self.inner.cache.write().await.insert(cache_key, s.clone());
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+
+        Err(anyhow!(
+            "no matching secret field found in 1Password item {}",
+            item_id
+        ))
+    }
+
+    pub async fn get_google_api_key(&self) -> Result<String> {
+        let names = ["GOOGLE_API_KEY", "GEMINI_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Ok(k);
+        }
+        self.get_op_ref_for_names(&names).await
+    }
+
+    pub async fn get_local_judge_api_key(&self) -> Option<String> {
+        let env_names = resolved_local_judge_api_key_envs();
+        let refs: Vec<&str> = env_names.iter().map(String::as_str).collect();
+        if let Some(k) = self.get_env_or_sops(&refs).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&refs).await.ok()
+    }
+
+    pub async fn get_oaipro_api_key(&self) -> Option<String> {
+        let names = ["OAIPRO_API_KEY", "CUSTOM_PROVIDER_OAIPRO_KEY", "OPENAI_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_deepseek_api_key(&self) -> Option<String> {
+        let names = ["DEEPSEEK_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_linear_api_key(&self) -> Option<String> {
+        let names = ["LINEAR_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            return Some(k);
+        }
+        self.get_op_ref_for_names(&names).await.ok()
+    }
+
+    pub async fn get_serve_token(&self) -> Option<String> {
+        self.get_env_or_sops(&["WRR_SERVE_TOKEN"]).await
+    }
+
+    pub async fn get_sag_url(&self) -> Option<String> {
+        self.get_env_or_sops(&["WRR_SAG_URL"]).await
+    }
+
+    pub async fn get_sag_token(&self) -> Option<String> {
+        self.get_env_or_sops(&["WRR_SAG_TOKEN", "SAG_API_KEY"]).await
+    }
+
+    /// Defense-in-depth redaction so no cached secret ever leaks into errors or JSON output.
+    pub async fn redact(&self, input: &str) -> String {
+        let mut out = input.to_string();
+        let cache = self.inner.cache.read().await;
+        for val in cache.values() {
+            if val.len() >= 8 && out.contains(val.as_str()) {
+                out = out.replace(val.as_str(), "<REDACTED>");
+            }
+        }
+        out
+    }
+}
