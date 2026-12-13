@@ -5123,3 +5123,526 @@ async fn test_v030_monid_zero_silent_spend_paid_gate_quota_stage15_and_routing()
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn test_v030_redteam_hop2_filter_nan_price_and_open_paid_monid_gates() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wrr::sources::monid::{
+        is_monid_budget_exceeded, is_monid_paid_blocked, MonidClient, MonidExecutionPolicy,
+    };
+    use wrr::sources::web_extract::CaptchaRequiredError;
+    use wrr::types::OpenOptions;
+
+    // Shared mock server covering judge + Monid REST + Stage 1 pages + Exa/Composio error counters
+    let monid_search_run_calls = Arc::new(AtomicUsize::new(0));
+    let monid_sft_run_calls = Arc::new(AtomicUsize::new(0));
+    let free_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let paid_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let hop_num_seen = Arc::new(AtomicUsize::new(0));
+    let allow_free_fetch = Arc::new(AtomicBool::new(false));
+
+    let msr = monid_search_run_calls.clone();
+    let msft = monid_sft_run_calls.clone();
+    let ffc = free_fetch_calls.clone();
+    let pfc = paid_fetch_calls.clone();
+    let hns = hop_num_seen.clone();
+    let aff = allow_free_fetch.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..80 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let msr = msr.clone();
+            let msft = msft.clone();
+            let ffc = ffc.clone();
+            let pfc = pfc.clone();
+            let hns = hns.clone();
+            let aff = aff.clone();
+            tokio::spawn(async move {
+                let (target, body_part) = read_mock_http_request(&mut stream).await;
+                let (status, ct, body) = if target.ends_with("/chat/completions") {
+                    let content = if body_part.contains("research depth controller") {
+                        let hop_call = hns.fetch_add(1, Ordering::SeqCst);
+                        if hop_call == 0 {
+                            r#"{"should_continue":true,"sufficient":false,"sufficiency":0.35,"answerable":0.45,"next_queries":["hop2 followup query"],"next_sources":["monid:tinyfish_fetch","composio:firecrawl","monid:tiktok","monid:instagram","obsidian_qmd"],"open_gaps":[],"checkpoint":null,"rationale":"need hop2"}"#
+                        } else {
+                            r#"{"should_continue":false,"sufficient":true,"sufficiency":0.88,"answerable":0.90,"next_queries":[],"next_sources":[],"open_gaps":[],"checkpoint":null,"rationale":"verified on hop2"}"#
+                        }
+                    } else if body_part.contains("evidence reranker") {
+                        r#"{"scores":{},"dropped_injection_ids":[],"answerable":0.85}"#
+                    } else if body_part.contains("fact-verification judge") {
+                        r#"{"supported":true,"contradicted":false,"confidence":0.85,"rationale":"supported"}"#
+                    } else if body_part.contains("multi-source QueryPlanner") {
+                        r#"{"queries":{"obsidian_qmd":["local note topic"]}}"#
+                    } else if body_part.contains("Extract up to 3 core factual claims") {
+                        r#"{"claims":["Local architecture note check"],"leads":[],"gaps":[]}"#
+                    } else {
+                        r#"{"selected_sources":["obsidian_qmd"],"rationale":"local primary only"}"#
+                    };
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({"choices": [{"message": {"content": content}}]}).to_string(),
+                    )
+                } else if target == "/monid/v1/inspect" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body_part).unwrap_or_default();
+                    let provider = parsed["provider"].as_str().unwrap_or("");
+                    let ep = parsed["endpoint"].as_str().unwrap_or("");
+                    if ep == "/nan-price" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/nan-price",
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": null, "currency": "USD" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "query": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else if ep == "/neg-price" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/neg-price",
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": -0.05, "currency": "USD" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "query": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else if ep == "/eur-price" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/eur-price",
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.01, "currency": "EUR" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "query": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else if ep == "/free/fetch" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/free/fetch",
+                                "tags": ["free", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.0, "currency": "USD" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "urls": { "type": "array" }, "format": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else if ep == "/fetch" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/fetch",
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.03, "currency": "USD" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "urls": { "type": "array" }, "format": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": provider,
+                                "endpoint": ep,
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.03, "currency": "USD" } },
+                                "method": "GET",
+                                "input": { "queryParams": { "properties": { "query": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if target == "/monid/v1/wallet/balance" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "balance": { "value": 1.0, "currency": "USD" },
+                            "held": { "value": 0.0, "currency": "USD" }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/monid/v1/run" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body_part).unwrap_or_default();
+                    let provider = parsed["provider"].as_str().unwrap_or("");
+                    let ep = parsed["endpoint"].as_str().unwrap_or("");
+                    if provider == "sft" {
+                        msft.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if ep == "/free/fetch" {
+                        ffc.fetch_add(1, Ordering::SeqCst);
+                        if aff.load(Ordering::SeqCst) {
+                            (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "runId": "run_tf_free_ok",
+                                    "status": "COMPLETED",
+                                    "providerResponse": {
+                                        "httpStatus": 200,
+                                        "data": {
+                                            "results": [{
+                                                "title": "Free SPA Ok",
+                                                "markdown": "Free Stage 1.5 tinyfish fetch succeeded with well over 180 characters of substantive primary markdown so that paid /fetch fallback must never be invoked afterward even when allow_paid_monid is enabled."
+                                            }]
+                                        }
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "application/json",
+                                json!({
+                                    "runId": "run_tf_free_fail",
+                                    "status": "FAILED",
+                                    "error": "free quota temporarily exhausted"
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else if ep == "/fetch" {
+                        pfc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "runId": "run_tf_paid_ok",
+                                "status": "COMPLETED",
+                                "providerResponse": {
+                                    "httpStatus": 200,
+                                    "data": {
+                                        "results": [{
+                                            "title": "Paid TinyFish Fetch Result",
+                                            "markdown": "Paid Stage 1.5 tinyfish /fetch returned complete rendered content well beyond 180 characters after explicit --allow-paid-monid authorization and budget check passed cleanly."
+                                        }]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if ep == "/search" {
+                        msr.fetch_add(1, Ordering::SeqCst);
+                        let q_echo = parsed
+                            .pointer("/input/queryParams/query")
+                            .or_else(|| parsed.pointer("/input/body/query"))
+                            .or_else(|| parsed.pointer("/input/query"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default");
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "runId": "run_tf_search_ok",
+                                "status": "COMPLETED",
+                                "providerResponse": {
+                                    "httpStatus": 200,
+                                    "data": {
+                                        "results": [{
+                                            "url": "https://example.org/monid-search",
+                                            "title": format!("Explicit Search {}", q_echo),
+                                            "description": "Authorized explicit paid Monid open execution result."
+                                        }]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            "application/json",
+                            json!({"error": "unexpected endpoint run"}).to_string(),
+                        )
+                    }
+                } else if target == "/spa-thin" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<html><body><div id='app'>Loading...</div></body></html>".to_string(),
+                    )
+                } else if target == "/wechat-wall" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<html><body>当前环境异常，完成验证后即可继续访问 wappoc_appmsgcaptcha</body></html>".to_string(),
+                    )
+                } else {
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    ct,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_dir = tmp.path().join("vault");
+    std::fs::create_dir_all(vault_dir.join("20-Areas")).unwrap();
+    std::fs::write(
+        vault_dir.join("20-Areas/Local_Note.md"),
+        "---\ntitle: Local Architecture Note\n---\n# Local Note\nOffline primary evidence for hop-2 filter test.\n",
+    )
+    .unwrap();
+
+    let mut secret_map = HashMap::new();
+    secret_map.insert("MONID_API_KEY".into(), "monid_mock_key_redteam".into());
+    let secrets = SecretStore::from_in_memory(secret_map);
+
+    let monid = Arc::new(
+        MonidClient::with_config(secrets.clone(), format!("{}/monid", base), tmp.path().join("cache"))
+            .with_poll_interval_ms(5),
+    );
+    let obs = ObsidianQmdAdapter::with_vault_root_and_remote(
+        Some(vault_dir),
+        RemoteHubClient::disabled(secrets.clone()),
+    );
+    let mut health_map = HashMap::new();
+    for id in [
+        "exa",
+        "tavily",
+        "brave",
+        "composio:yousearch",
+        "github",
+        "academic",
+        "packages",
+        "linear",
+        "model_search:gemini",
+        "model_search:gpt",
+        "model_search:deepseek",
+        "model_search:grok",
+    ] {
+        health_map.insert(id.to_string(), HealthStatus::UpstreamError);
+    }
+    let reg = SourceRegistry::with_custom_obsidian(
+        secrets.clone(),
+        health_map,
+        RemoteHubClient::disabled(secrets.clone()),
+        obs,
+    )
+    .with_monid(monid.clone());
+
+    let mut router = DecisionRouter::new(JudgeMode::Local, secrets.clone());
+    let mock_local = Arc::new(LocalOpenAiJudge::with_endpoint(
+        &base,
+        "MockRedTeamJudge",
+        Some("mock-judge-key".into()),
+        secrets.clone(),
+    ));
+    router.local = mock_local.clone();
+    router.planner = mock_local;
+
+    let engine = ResearchEngine::with_components(JudgeMode::Local, secrets, reg)
+        .with_router(router)
+        .with_cache_dir(tmp.path().join("cache"));
+
+    // 1. Hop-2 `next_sources` filtering: strip `monid:tinyfish_fetch`, `composio:firecrawl`, and unrequested `monid:sft` channels
+    let hop2_resp = engine
+        .run_query(QueryOptions {
+            question: "local architecture topic".into(),
+            session_id: Some("redteam_hop2_filter".into()),
+            judge_mode: JudgeMode::Local,
+            delivery_mode: DeliveryMode::Batch,
+            explicit_sources: None,
+            max_hops: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hop2_resp.hops_executed, 2);
+    let hop2_selected = &hop2_resp.hop_trace[1].selected_sources;
+    assert!(!hop2_selected.contains(&"monid:tinyfish_fetch".to_string()));
+    assert!(!hop2_selected.contains(&"composio:firecrawl".to_string()));
+    assert!(!hop2_selected.contains(&"monid:tiktok".to_string()));
+    assert!(!hop2_selected.contains(&"monid:instagram".to_string()));
+    assert_eq!(monid_sft_run_calls.load(Ordering::SeqCst), 0);
+
+    // 2. NaN / non-USD / negative pricing MUST fail-closed at HeavyActionGate even with allow_paid_monid=true & large max_monid_usd
+    for (idx, bad_spec) in [
+        "monid:tinyfish:/nan-price",
+        "monid:tinyfish:/eur-price",
+        "monid:tinyfish:/neg-price",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cp = engine
+            .run_query(QueryOptions {
+                question: "explicit bad price check".into(),
+                session_id: Some(format!("redteam_bad_price_{}", idx)),
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Fast,
+                explicit_sources: Some(vec![(*bad_spec).to_string()]),
+                max_hops: 1,
+                allow_paid_monid: true,
+                max_monid_usd: 1.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cp.status, "checkpoint", "failed for {}", bad_spec);
+        assert_eq!(cp.hops_executed, 0);
+        assert!(matches!(cp.checkpoint, Some(HostCheckpoint::HeavyActionGate { .. })));
+    }
+    assert_eq!(monid_search_run_calls.load(Ordering::SeqCst), 0);
+
+    // 3. `wrr open` explicit `monid:tinyfish:/search?query=rust`:
+    //    - allow_paid_monid=false => MonidPaidGateError (0 /v1/run calls)
+    let open_paid_err = engine
+        .sources()
+        .open_locator_with_options(
+            "monid:tinyfish:/search?query=rust",
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(is_monid_paid_blocked(&open_paid_err));
+    assert_eq!(monid_search_run_calls.load(Ordering::SeqCst), 0);
+
+    //    - allow_paid_monid=true & max_monid_usd=0.01 (< $0.03) => MonidBudgetExceededError (0 /v1/run calls)
+    let open_budget_err = engine
+        .sources()
+        .open_locator_with_options(
+            "monid:tinyfish:/search?query=rust",
+            OpenOptions {
+                allow_paid_monid: true,
+                max_monid_usd: 0.01,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(is_monid_budget_exceeded(&open_budget_err));
+    assert_eq!(monid_search_run_calls.load(Ordering::SeqCst), 0);
+
+    //    - allow_paid_monid=true & max_monid_usd=0.05 => executes /search once and keeps locator free of query params
+    let open_ok = engine
+        .sources()
+        .open_locator_with_options(
+            "monid:tinyfish:/search?query=rust",
+            OpenOptions {
+                allow_paid_monid: true,
+                max_monid_usd: 0.05,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_ok.source, "monid:tinyfish:/search");
+    assert_eq!(open_ok.locator, "monid:tinyfish:/search");
+    assert_eq!(open_ok.metadata["allow_paid_monid"], json!(true));
+    assert!(open_ok.content.contains("Explicit Search rust"));
+    assert_eq!(monid_search_run_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Stage 1.5 paid `/fetch` gate in `open_http_waterfall`:
+    //    - Without --allow-paid-monid, failed `/free/fetch` must NOT call paid `/fetch`
+    let free_only_res = engine
+        .sources()
+        .open_locator_with_options(&format!("{}/spa-thin", base), OpenOptions::default())
+        .await;
+    assert!(free_only_res.is_err());
+    assert_eq!(free_fetch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(paid_fetch_calls.load(Ordering::SeqCst), 0);
+
+    //    - `tinyfish_fetch_paid` direct unit guard also blocks when allow_paid=false
+    let direct_paid_block = monid
+        .tinyfish_fetch_paid(
+            &format!("{}/spa-thin", base),
+            None,
+            &MonidExecutionPolicy::free_only(),
+        )
+        .await
+        .unwrap_err();
+    assert!(is_monid_paid_blocked(&direct_paid_block));
+    assert_eq!(paid_fetch_calls.load(Ordering::SeqCst), 0);
+
+    //    - With allow_paid_monid=true & max_monid_usd=0.05, failed `/free/fetch` falls back to paid `/fetch` once
+    let paid_stage15 = engine
+        .sources()
+        .open_locator_with_options(
+            &format!("{}/spa-thin", base),
+            OpenOptions {
+                allow_paid_monid: true,
+                max_monid_usd: 0.05,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid_stage15.source, "monid:tinyfish_fetch");
+    assert_eq!(paid_stage15.metadata["endpoint"], json!("/fetch"));
+    assert_eq!(paid_stage15.metadata["paid_monid"], json!(true));
+    assert_eq!(free_fetch_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(paid_fetch_calls.load(Ordering::SeqCst), 1);
+
+    //    - If `/free/fetch` already yields >= 180 chars, paid `/fetch` must NOT be called even when allow_paid_monid=true
+    allow_free_fetch.store(true, Ordering::SeqCst);
+    let free_wins = engine
+        .sources()
+        .open_locator_with_options(
+            &format!("{}/spa-thin", base),
+            OpenOptions {
+                allow_paid_monid: true,
+                max_monid_usd: 0.05,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(free_wins.metadata["endpoint"], json!("/free/fetch"));
+    assert_eq!(paid_fetch_calls.load(Ordering::SeqCst), 1);
+
+    //    - Verification wall on Stage 1 MUST still abort fail-closed with CaptchaRequiredError before Stage 1.5 even with allow_paid_monid=true
+    let captcha_err = engine
+        .sources()
+        .open_locator_with_options(
+            &format!("{}/wechat-wall", base),
+            OpenOptions {
+                allow_paid_monid: true,
+                max_monid_usd: 0.05,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(captcha_err.downcast_ref::<CaptchaRequiredError>().is_some());
+    assert_eq!(free_fetch_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(paid_fetch_calls.load(Ordering::SeqCst), 1);
+
+    srv.abort();
+}

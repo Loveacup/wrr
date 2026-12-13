@@ -1339,7 +1339,7 @@ impl MonidClient {
             )
             .await?;
 
-        parse_tinyfish_fetch_response(url, &output, line_range)
+        parse_tinyfish_fetch_response_for_endpoint(url, "/free/fetch", &output, line_range, false)
     }
 
     pub async fn tinyfish_fetch_free(
@@ -1349,6 +1349,120 @@ impl MonidClient {
     ) -> Result<OpenResponse> {
         self.tinyfish_fetch(url, line_range, &MonidExecutionPolicy::default())
             .await
+    }
+
+    /// Stage 1.5 paid fallback using Monid `tinyfish /fetch` ONLY when `policy.allow_paid` is true.
+    /// Rejects fail-closed with `MonidPaidGateError` / `MonidBudgetExceededError` and never calls
+    /// `/v1/run` when unauthorized or exceeding `policy.max_usd`.
+    pub async fn tinyfish_fetch_paid(
+        &self,
+        url: &str,
+        line_range: Option<(usize, usize)>,
+        policy: &MonidExecutionPolicy,
+    ) -> Result<OpenResponse> {
+        if !policy.allow_paid {
+            return Err(MonidPaidGateError {
+                provider: "tinyfish".to_string(),
+                endpoint: "/fetch".to_string(),
+                price_usd: f64::NAN,
+                reason: "paid tinyfish /fetch requires --allow-paid-monid".to_string(),
+            }
+            .into());
+        }
+        let (meta, schema) = self.inspect_endpoint_with_schema("tinyfish", "/fetch").await?;
+        let mut input = build_input_from_schema(
+            schema.as_ref(),
+            &[
+                ("urls", json!([url])),
+                ("url", json!(url)),
+                ("format", json!("markdown")),
+            ],
+            "urls",
+            json!([url]),
+        );
+        if let Some(obj) = input.as_object_mut() {
+            obj.entry("format".to_string())
+                .or_insert_with(|| json!("markdown"));
+        }
+        let output = self
+            .run_endpoint_with_verified_meta(&meta, input, policy)
+            .await?;
+
+        parse_tinyfish_fetch_response_for_endpoint(url, "/fetch", &output, line_range, true)
+    }
+
+    /// Opens an explicit `monid:<provider>:<endpoint>[?k=v...]` locator with fail-closed paid & budget gates.
+    pub async fn open_explicit_endpoint(
+        &self,
+        provider: &str,
+        raw_endpoint: &str,
+        line_range: Option<(usize, usize)>,
+        policy: &MonidExecutionPolicy,
+    ) -> Result<OpenResponse> {
+        let (ep_path, query_opt) = match raw_endpoint.trim().split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_endpoint.trim(), None),
+        };
+        let ep = normalize_endpoint(ep_path);
+        if ep.is_empty() || ep == "/" {
+            return Err(anyhow!(
+                "invalid explicit Monid endpoint '{}'",
+                raw_endpoint.trim()
+            ));
+        }
+        let (meta, schema) = self.inspect_endpoint_with_schema(provider, &ep).await?;
+        let input = if let Some(q) = query_opt.filter(|s| !s.trim().is_empty()) {
+            let mut map = serde_json::Map::new();
+            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                map.insert(k.into_owned(), json!(v.into_owned()));
+            }
+            if let Some(props) = schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(|v| v.as_object())
+            {
+                if props.contains_key("urls") && !props.contains_key("url") {
+                    if let Some(single_url) = map.remove("url") {
+                        map.insert("urls".to_string(), json!([single_url]));
+                    }
+                }
+            }
+            Value::Object(map)
+        } else {
+            json!({})
+        };
+
+        let output = self
+            .run_endpoint_with_verified_meta(&meta, input, policy)
+            .await?;
+        let source = format!("monid:{}:{}", meta.provider, meta.endpoint);
+        let rendered = render_generic_markdown(&source, &output);
+        let (sliced, range, total_lines, read_depth) = slice_lines(&rendered, line_range, 160);
+        Ok(OpenResponse {
+            locator: source.clone(),
+            canonical_key: canonicalize_locator(&source),
+            source,
+            title: format!("{} {}", meta.provider, meta.endpoint),
+            tier: EvidenceTier::Primary,
+            read_depth,
+            line_range: Some(range),
+            total_lines,
+            content: sliced,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: json!({
+                "provider": format!("monid:{}", meta.provider),
+                "endpoint": meta.endpoint,
+                "price_usd": meta.price_usd,
+                "allow_paid_monid": policy.allow_paid,
+            }),
+            published_at: None,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+        })
     }
 
     pub async fn probe_doctor_channels(&self, live: bool) -> Vec<ChannelHealth> {
@@ -1958,6 +2072,16 @@ pub fn parse_tinyfish_fetch_response(
     output: &Value,
     line_range: Option<(usize, usize)>,
 ) -> Result<OpenResponse> {
+    parse_tinyfish_fetch_response_for_endpoint(url, "/free/fetch", output, line_range, false)
+}
+
+fn parse_tinyfish_fetch_response_for_endpoint(
+    url: &str,
+    endpoint: &str,
+    output: &Value,
+    line_range: Option<(usize, usize)>,
+    paid_monid: bool,
+) -> Result<OpenResponse> {
     let results_arr = output
         .get("results")
         .and_then(|v| v.as_array())
@@ -2016,9 +2140,12 @@ pub fn parse_tinyfish_fetch_response(
     let (sliced, range, total_lines, read_depth) = slice_lines(&content, line_range, 160);
     let mut metadata = json!({
         "provider": "monid:tinyfish",
-        "endpoint": "/free/fetch",
+        "endpoint": endpoint,
         "open_fallback_stage": 1.5
     });
+    if paid_monid {
+        metadata["paid_monid"] = json!(true);
+    }
     if !error_summary.is_empty() {
         metadata["warnings"] = json!(error_summary);
     }

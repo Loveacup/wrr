@@ -657,6 +657,15 @@ impl SourceRegistry {
                 return pkg.open(loc, line_range).await;
             }
         }
+        if !is_http_url {
+            if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
+                let policy = monid::MonidExecutionPolicy::from_open_options(&opts);
+                return self
+                    .monid
+                    .open_explicit_endpoint(&provider, &endpoint, line_range, &policy)
+                    .await;
+            }
+        }
 
         if is_http_url {
             if opts.l0_only {
@@ -1101,7 +1110,7 @@ impl SourceRegistry {
             }
         }
 
-        // Stage 1.5: $0 Monid `tinyfish /free/fetch` ONLY when Stage 1 failed or yielded < 180 chars
+        // Stage 1.5: $0 Monid `tinyfish /free/fetch` first; optional paid `/fetch` ONLY when `opts.allow_paid_monid`
         let mut tinyfish_fallback: Option<OpenResponse> = None;
         if http_fallback.is_none() && self.monid.has_api_key().await {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
@@ -1116,6 +1125,26 @@ impl SourceRegistry {
                 }
                 if !tf_resp.content.trim().is_empty() {
                     tinyfish_fallback = Some(tf_resp);
+                }
+            }
+            if opts.allow_paid_monid {
+                let paid_policy = monid::MonidExecutionPolicy::from_open_options(opts);
+                if let Ok(paid_resp) = self
+                    .monid
+                    .tinyfish_fetch_paid(url, line_range, &paid_policy)
+                    .await
+                {
+                    if let Some(captcha_err) =
+                        web_extract::detect_verification_wall(&paid_resp.content, url, 200)
+                    {
+                        return Err(captcha_err.into());
+                    }
+                    if paid_resp.content.trim().chars().count() >= 180 {
+                        return Ok(paid_resp);
+                    }
+                    if !paid_resp.content.trim().is_empty() && tinyfish_fallback.is_none() {
+                        tinyfish_fallback = Some(paid_resp);
+                    }
                 }
             }
         }

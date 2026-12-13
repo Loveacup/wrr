@@ -587,6 +587,7 @@ impl ResearchEngine {
         if let Some(ref explicit) = opts.explicit_sources {
             let mut paid_specs: Vec<(String, String, String, f64)> = Vec::new();
             let mut total_estimated_usd = 0.0_f64;
+            let mut has_invalid_price = false;
             let mut candidate_specs: Vec<(String, String, String)> = Vec::new();
 
             for raw_spec in explicit {
@@ -596,7 +597,11 @@ impl ResearchEngine {
                         .monid()
                         .inspect_endpoint(&provider, &endpoint)
                         .await?;
-                    total_estimated_usd += meta.price_usd.max(0.0);
+                    if !meta.price_usd.is_finite() || meta.price_usd < 0.0 {
+                        has_invalid_price = true;
+                    } else {
+                        total_estimated_usd += meta.price_usd;
+                    }
                     if !meta.is_strictly_free() {
                         paid_specs.push((
                             raw_spec.trim().to_string(),
@@ -609,7 +614,8 @@ impl ResearchEngine {
                 }
             }
 
-            let exceeds_budget = !opts.max_monid_usd.is_finite()
+            let exceeds_budget = has_invalid_price
+                || !opts.max_monid_usd.is_finite()
                 || opts.max_monid_usd < 0.0
                 || total_estimated_usd > opts.max_monid_usd;
 
@@ -620,19 +626,33 @@ impl ResearchEngine {
                 };
                 let endpoints_summary: Vec<String> = paid_specs
                     .iter()
-                    .map(|(_, p, e, price)| format!("{}:{} (${:.5}/call)", p, e, price))
+                    .map(|(_, p, e, price)| {
+                        if price.is_finite() && *price >= 0.0 {
+                            format!("{}:{} (${:.5}/call)", p, e, price)
+                        } else {
+                            format!("{}:{} (unknown/invalid price)", p, e)
+                        }
+                    })
                     .collect();
+                let estimated_total_str = if has_invalid_price {
+                    "unknown/invalid USD".to_string()
+                } else {
+                    format!("${:.5} USD", total_estimated_usd)
+                };
                 let cp = HostCheckpoint::HeavyActionGate {
                     action: format!(
                         "Paid Monid endpoint authorization required: {}",
                         endpoints_summary.join(", ")
                     ),
                     estimated_scope: format!(
-                        "estimated_total=${:.5} USD, max_monid_usd=${:.5} USD, wallet_balance={}",
-                        total_estimated_usd, opts.max_monid_usd, balance_str
+                        "estimated_total={}, max_monid_usd=${:.5} USD, wallet_balance={}",
+                        estimated_total_str, opts.max_monid_usd, balance_str
                     ),
                     rationale: if !opts.allow_paid_monid {
                         "Paid Monid endpoints are fail-closed by default; pass --allow-paid-monid within --max-monid-usd (and confirm via --steering) to execute."
+                            .to_string()
+                    } else if has_invalid_price {
+                        "Monid endpoint returned unknown/non-finite/negative pricing; failing closed at HeavyActionGate."
                             .to_string()
                     } else {
                         "Estimated Monid call cost exceeds --max-monid-usd cap; raise --max-monid-usd (and confirm via --steering) to execute."
@@ -754,6 +774,11 @@ impl ResearchEngine {
                 }
             } else {
                 let mut srcs = pending_next_sources.clone();
+                crate::decision::filter_unrequested_monid_fanout(
+                    &opts.question,
+                    opts.context.as_deref(),
+                    &mut srcs,
+                );
                 for fallback in [
                     "exa",
                     "tavily",
