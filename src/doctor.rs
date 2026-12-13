@@ -11,6 +11,7 @@ use crate::profile::{
 use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::session::{atomic_write_bytes, cache_root};
+use crate::sources::bilibili_public::DEFAULT_BILIBILI_API_BASE;
 use crate::sources::composio::ComposioClient;
 use crate::sources::exa::DEFAULT_EXA_API_BASE;
 use crate::sources::github::{DEFAULT_GITHUB_API_BASE, GITHUB_USER_AGENT};
@@ -18,10 +19,12 @@ use crate::sources::model_search::{
     parse_opencli_grok_status, DEEPSEEK_SEARCH_MODEL, DEFAULT_XAI_RESPONSES_URL,
     GEMINI_GROUNDING_MODEL, GPT_WEB_SEARCH_MODEL, XAI_GROK_MODEL,
 };
+use crate::sources::monid::MonidClient;
 use crate::sources::optional_local::HindsightAdapter;
 use crate::sources::web_apis::{
     DEFAULT_BOCHA_API_BASE, DEFAULT_BRAVE_API_BASE, DEFAULT_TAVILY_API_BASE,
 };
+use crate::sources::x_public::FXEMBED_BASE_URL;
 use crate::types::{now_rfc3339, ChannelHealth, DoctorReport, HealthStatus};
 use anyhow::Result;
 use serde_json::Value;
@@ -87,7 +90,10 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         agent_reach_h,
         sag_h,
         hindsight_h,
+        x_public_h,
+        bilibili_public_h,
         composio_h,
+        monid_h,
         mcporter_h,
     ) = tokio::join!(
         probe_jev(live),
@@ -111,7 +117,10 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_agent_reach(live),
         probe_sag(live, &secrets, &lan_client),
         probe_hindsight(live, &lan_client),
+        probe_x_public(live, &client),
+        probe_bilibili_public(live, &client),
         probe_composio(live, &secrets),
+        probe_monid(live, &secrets),
         probe_mcporter(live),
     );
 
@@ -146,8 +155,11 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         agent_reach_h,
         sag_h,
         hindsight_h,
+        x_public_h,
+        bilibili_public_h,
     ];
     channels.extend(composio_h);
+    channels.extend(monid_h);
     channels.extend(mcporter_h);
 
     let cache_path = health_cache_path();
@@ -1129,6 +1141,113 @@ async fn probe_composio(live: bool, secrets: &SecretStore) -> Vec<ChannelHealth>
     ComposioClient::new(secrets.clone())
         .probe_doctor_channels(live)
         .await
+}
+
+async fn probe_monid(live: bool, secrets: &SecretStore) -> Vec<ChannelHealth> {
+    MonidClient::new(secrets.clone())
+        .probe_doctor_channels(live)
+        .await
+}
+
+async fn probe_x_public(live: bool, client: &reqwest::Client) -> ChannelHealth {
+    if !live {
+        return ChannelHealth {
+            id: "x_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(0),
+            endpoint: Some(FXEMBED_BASE_URL.to_string()),
+            models: vec!["fxembed-v2-5layer".to_string()],
+            detail: "$0 native FxEmbed v2 extractor for X posts, articles, replies & profiles (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let probe_url = format!("{}/2/status/20", FXEMBED_BASE_URL);
+    match client
+        .get(&probe_url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => ChannelHealth {
+            id: "x_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(FXEMBED_BASE_URL.to_string()),
+            models: vec!["fxembed-v2-5layer".to_string()],
+            detail: "HTTP 200 FxEmbed v2 public endpoint reachable ($0)".to_string(),
+        },
+        Ok(r) => ChannelHealth {
+            id: "x_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Degraded,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(FXEMBED_BASE_URL.to_string()),
+            models: vec!["fxembed-v2-5layer".to_string()],
+            detail: format!("FxEmbed v2 probe returned HTTP {}", r.status().as_u16()),
+        },
+        Err(e) => ChannelHealth {
+            id: "x_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(FXEMBED_BASE_URL.to_string()),
+            models: vec![],
+            detail: format!("FxEmbed v2 unreachable: {}", e),
+        },
+    }
+}
+
+async fn probe_bilibili_public(live: bool, client: &reqwest::Client) -> ChannelHealth {
+    let ep = format!("{}/x/web-interface/view", DEFAULT_BILIBILI_API_BASE);
+    if !live {
+        return ChannelHealth {
+            id: "bilibili_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(0),
+            endpoint: Some(ep),
+            models: vec!["bilibili-web-interface".to_string()],
+            detail: "$0 native Bilibili public video detail extractor (pass --live to probe)".to_string(),
+        };
+    }
+    let t0 = Instant::now();
+    let probe_url = format!("{}?bvid=BV1GJ411x7h7", ep);
+    match client
+        .get(&probe_url)
+        .header("Referer", "https://www.bilibili.com/")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => ChannelHealth {
+            id: "bilibili_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec!["bilibili-web-interface".to_string()],
+            detail: "HTTP 200 Bilibili public API reachable ($0)".to_string(),
+        },
+        Ok(r) => ChannelHealth {
+            id: "bilibili_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Degraded,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec!["bilibili-web-interface".to_string()],
+            detail: format!("Bilibili public API probe returned HTTP {}", r.status().as_u16()),
+        },
+        Err(e) => ChannelHealth {
+            id: "bilibili_public".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: Some(t0.elapsed().as_millis() as u64),
+            endpoint: Some(ep),
+            models: vec![],
+            detail: format!("Bilibili public API unreachable: {}", e),
+        },
+    }
 }
 
 pub async fn probe_tavily_with_base(

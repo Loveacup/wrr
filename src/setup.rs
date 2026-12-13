@@ -132,6 +132,27 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
             ],
             vec!["COMPOSIO_API_KEY".into()],
         ),
+        "monid:tinyfish_fetch" => (
+            vec![
+                "Configure `MONID_API_KEY` via env, `.env`, configured SOPS+age bundle, or `op_secret_refs` (never persist plaintext keys to ~/.config/monid/credentials.yaml).".into(),
+                "This channel runs ONLY as $0 Stage 1.5 open() fallback (`tinyfish /free/fetch`) and is strictly excluded from query fan-out.".into(),
+            ],
+            vec!["MONID_API_KEY".into()],
+        ),
+        _ if id.starts_with("monid:") => (
+            vec![
+                "Configure `MONID_API_KEY` via env, `.env`, configured SOPS+age bundle, or `op_secret_refs` (never persist plaintext keys to ~/.config/monid/credentials.yaml).".into(),
+                "Default execution is fail-closed $0 free-tier only (`tags` contains `free` and price == $0). Paid Monid endpoints require explicit `--allow-paid-monid --max-monid-usd <USD>`.".into(),
+                "Run `wrr doctor --live --json` to probe wallet balance, discovery cache, and shared `sft` quota counters.".into(),
+            ],
+            vec!["MONID_API_KEY".into()],
+        ),
+        "x_public" | "bilibili_public" => (
+            vec![
+                "Built-in $0 public extractor; requires no API keys, cookies, or browser automation.".into(),
+            ],
+            vec![],
+        ),
         "tavily" => (
             vec![
                 "Add `TAVILY_API_KEY` to your environment, `.env`, or configured SOPS+age bundle.".into(),

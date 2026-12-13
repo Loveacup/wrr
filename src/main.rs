@@ -9,7 +9,8 @@ use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
 use wrr::setup::run_setup;
-use wrr::types::{DeliveryMode, OpenResponse, QueryResponse};
+use wrr::sources::web_extract::CaptchaRequiredError;
+use wrr::types::{DeliveryMode, OpenDepth, OpenOptions, OpenResponse, QueryResponse};
 use wrr::verify::{QueryOptions, ResearchEngine};
 
 #[derive(Parser, Debug)]
@@ -50,6 +51,12 @@ enum Commands {
         /// Maximum autonomous escalation hops
         #[arg(long, default_value_t = 3)]
         max_hops: usize,
+        /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
+        #[arg(long, default_value_t = false)]
+        allow_paid_monid: bool,
+        /// Per-run USD spend cap when executing Monid endpoints
+        #[arg(long, default_value_t = 0.05)]
+        max_monid_usd: f64,
         /// Forward query to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
@@ -64,6 +71,24 @@ enum Commands {
         /// Optional 1-based inclusive line window formatted as start:end (e.g., 1:60)
         #[arg(long)]
         lines: Option<String>,
+        /// Perform L0 URL normalization & short-link resolution ONLY (zero body fetch, zero paid calls)
+        #[arg(long, default_value_t = false)]
+        l0_only: bool,
+        /// Extraction depth for vertical public extractors (e.g. x_public): standard|deep
+        #[arg(long, default_value = "standard")]
+        depth: String,
+        /// Explicit CSV subset of layers (detail,article,comments,author_profile,author_works)
+        #[arg(long)]
+        layers: Option<String>,
+        /// Optional enclosing X status ID (for resolving opaque /i/article/{id} URLs)
+        #[arg(long)]
+        source_status_id: Option<String>,
+        /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
+        #[arg(long, default_value_t = false)]
+        allow_paid_monid: bool,
+        /// Per-run USD spend cap when executing Monid endpoints
+        #[arg(long, default_value_t = 0.05)]
+        max_monid_usd: f64,
         /// Forward open request to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
@@ -123,6 +148,43 @@ fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
         );
     }
     Ok((start, end))
+}
+
+fn parse_open_layers(raw: &str) -> Result<Vec<String>> {
+    const ALLOWED: &[&str] = &[
+        "detail",
+        "article",
+        "comments",
+        "author_profile",
+        "author_works",
+    ];
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let name = part.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if !ALLOWED.contains(&name.as_str()) {
+            anyhow::bail!(
+                "unknown --layers entry '{}'; expected subset of detail,article,comments,author_profile,author_works",
+                name
+            );
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("--layers must specify at least one valid layer");
+    }
+    Ok(out)
+}
+
+fn validate_max_monid_usd(max_monid_usd: f64) -> Result<f64> {
+    if !max_monid_usd.is_finite() || max_monid_usd < 0.0 {
+        anyhow::bail!("--max-monid-usd must be a non-negative finite USD amount");
+    }
+    Ok(max_monid_usd)
 }
 
 fn build_explicit_remote_hub(raw_url: &str, secrets: SecretStore) -> Result<RemoteHubClient> {
@@ -193,11 +255,14 @@ async fn main() -> Result<()> {
             mode,
             sources,
             max_hops,
+            allow_paid_monid,
+            max_monid_usd,
             remote,
             json,
         } => {
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
             let delivery_mode = DeliveryMode::from_str_cli(&mode)?;
+            let max_monid_usd = validate_max_monid_usd(max_monid_usd)?;
             let explicit_sources = sources.map(|csv| {
                 csv.split(',')
                     .map(|s| s.trim().to_string())
@@ -218,6 +283,8 @@ async fn main() -> Result<()> {
                         mode: Some(delivery_mode.as_str().to_string()),
                         sources: explicit_sources,
                         max_hops: Some(max_hops),
+                        allow_paid_monid: Some(allow_paid_monid),
+                        max_monid_usd: Some(max_monid_usd),
                     })
                     .await?;
                 if delivery_mode == DeliveryMode::Staged {
@@ -243,6 +310,8 @@ async fn main() -> Result<()> {
                 delivery_mode,
                 explicit_sources,
                 max_hops,
+                allow_paid_monid,
+                max_monid_usd,
             };
 
             if delivery_mode == DeliveryMode::Staged {
@@ -262,6 +331,12 @@ async fn main() -> Result<()> {
         Commands::Open {
             locator,
             lines,
+            l0_only,
+            depth,
+            layers,
+            source_status_id,
+            allow_paid_monid,
+            max_monid_usd,
             remote,
             json,
         } => {
@@ -269,16 +344,46 @@ async fn main() -> Result<()> {
                 Some(ref s) => Some(parse_line_range(s)?),
                 None => None,
             };
-            if let Some(remote_target) = remote {
+            let parsed_depth = OpenDepth::from_str_cli(&depth)?;
+            let parsed_layers = match layers {
+                Some(ref s) => Some(parse_open_layers(s)?),
+                None => None,
+            };
+            let max_monid_usd = validate_max_monid_usd(max_monid_usd)?;
+            let open_opts = OpenOptions {
+                line_range,
+                l0_only,
+                depth: parsed_depth,
+                layers: parsed_layers,
+                source_status_id: source_status_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                allow_paid_monid,
+                max_monid_usd,
+            };
+            let res = if let Some(remote_target) = remote {
                 let secrets = SecretStore::new();
                 let hub = build_explicit_remote_hub(&remote_target, secrets)?;
-                let resp = hub.open(&locator, line_range).await?;
-                print_open_response(&resp, json)?;
-                return Ok(());
+                hub.open_with_options(&locator, &open_opts).await
+            } else {
+                let engine = ResearchEngine::new(JudgeMode::Heuristic);
+                engine
+                    .sources()
+                    .open_locator_with_options(&locator, open_opts)
+                    .await
+            };
+            match res {
+                Ok(resp) => print_open_response(&resp, json)?,
+                Err(err) => {
+                    if json {
+                        if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
+                            println!("{}", serde_json::to_string_pretty(&ce.to_error_json())?);
+                            std::process::exit(2);
+                        }
+                    }
+                    return Err(err);
+                }
             }
-            let engine = ResearchEngine::new(JudgeMode::Heuristic);
-            let resp = engine.sources().open_locator(&locator, line_range).await?;
-            print_open_response(&resp, json)?;
         }
         Commands::Doctor { live, json } => {
             let report = run_doctor(live).await?;

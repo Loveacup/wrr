@@ -5,23 +5,96 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use url::Url;
 
-/// Pure tracking query parameters allowed to be stripped ONLY when computing `canonical_key`.
+/// Pure tracking query parameters allowed to be stripped when computing canonical URLs / `canonical_key`.
 /// Business parameters like `ref`, `source`, `content`, `sessionid`, `id`, `v`, `q`, `page`
 /// are strictly preserved in both `locator` and `canonical_key`.
 const TRACKING_PARAMS: &[&str] = &[
+    "r",
     "fbclid",
     "gclid",
-    "yclid",
-    "msclkid",
     "mc_cid",
     "mc_eid",
+    "triedredirect",
+    "igshid",
+    "si",
     "spm",
+    "_hsenc",
+    "_hsmi",
+    "mkt_tok",
+    "ref_src",
+    "ref_url",
+    "yclid",
+    "msclkid",
+    "dclid",
+    "twclid",
+    "s_cid",
     "vd_source",
     "_ga",
     "_gl",
-    "igshid",
-    "si",
 ];
+
+/// Sensitive query parameters that MUST NEVER persist into `canonical_url`, `canonical_key`,
+/// `EvidenceItem.locator`, `operations.jsonl`, logs, or `wrr feedback`.
+pub const SENSITIVE_PARAMS: &[&str] = &[
+    "xsec_token",
+    "xsec_source",
+    "token",
+    "access_token",
+    "sig",
+    "signature",
+    "cookie",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenDepth {
+    #[default]
+    Standard,
+    Deep,
+}
+
+impl OpenDepth {
+    pub fn from_str_cli(s: &str) -> anyhow::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "deep" => Ok(Self::Deep),
+            other => anyhow::bail!("unknown --depth '{}'; expected standard|deep", other),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenOptions {
+    pub line_range: Option<(usize, usize)>,
+    pub l0_only: bool,
+    pub depth: OpenDepth,
+    pub layers: Option<Vec<String>>,
+    pub source_status_id: Option<String>,
+    pub allow_paid_monid: bool,
+    pub max_monid_usd: f64,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            line_range: None,
+            l0_only: false,
+            depth: OpenDepth::Standard,
+            layers: None,
+            source_status_id: None,
+            allow_paid_monid: false,
+            max_monid_usd: 0.05,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,9 +258,48 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
+pub fn url_has_sensitive_params(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed
+        .query_pairs()
+        .any(|(k, _)| SENSITIVE_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
+}
+
+/// Strips sensitive auth/session query parameters from HTTP(S) URLs before persisting.
+/// Preserves non-sensitive URLs byte-for-byte (apart from outer whitespace trimming).
+pub fn strip_sensitive_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if !url_has_sensitive_params(trimmed) {
+        return trimmed.to_string();
+    }
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !SENSITIVE_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
 /// Computes a deduplication key for a locator (URL or file path).
 /// Preserves ALL business query parameters (`ref`, `source`, `content`, `sessionid`, etc.);
-/// strips ONLY `utm_*` and known pure ad/analytics tracking params.
+/// strips ONLY `utm_*`, known pure ad/analytics tracking params, and sensitive auth/session params.
 pub fn canonicalize_locator(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(mut parsed) = Url::parse(trimmed) {
@@ -198,12 +310,14 @@ pub fn canonicalize_locator(raw: &str) -> String {
             let _ = parsed.set_host(Some(&lower_host));
         }
 
-        // Filter only pure tracking parameters; keep all business params intact!
+        // Filter pure tracking and sensitive parameters; keep all business params intact!
         let mut kept: Vec<(String, String)> = parsed
             .query_pairs()
             .filter(|(k, _)| {
                 let kl = k.to_ascii_lowercase();
-                !kl.starts_with("utm_") && !TRACKING_PARAMS.contains(&kl.as_str())
+                !kl.starts_with("utm_")
+                    && !TRACKING_PARAMS.contains(&kl.as_str())
+                    && !SENSITIVE_PARAMS.contains(&kl.as_str())
             })
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
@@ -440,7 +554,7 @@ impl EvidenceItem {
         read_depth: ReadDepth,
     ) -> Self {
         let source_s = source.into();
-        let locator_s = locator.into();
+        let locator_s = strip_sensitive_query(&locator.into());
         let url = if locator_s.starts_with("http://") || locator_s.starts_with("https://") {
             Some(locator_s.clone())
         } else {

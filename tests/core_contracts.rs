@@ -668,6 +668,7 @@ async fn test_staged_ndjson_event_sequence_and_delivery_modes() {
                 delivery_mode: DeliveryMode::Staged,
                 explicit_sources: Some(vec![]),
                 max_hops: 1,
+                ..Default::default()
             },
             Some(&mut |ev| events.push(ev)),
         )
@@ -771,7 +772,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     .await;
     assert_eq!(st_unauth, 401);
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.2.4
+    // Valid Bearer token => 200 OK on /v1/health with version 0.3.0
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -780,7 +781,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.2.4"));
+    assert_eq!(health_json["version"], json!("0.3.0"));
 
     // POST /v1/open on a temporary local .md file
     let note = tmp.path().join("serve_open_test.md");
@@ -883,6 +884,7 @@ async fn test_fast_mode_caps_single_hop_and_records_delivery_mode() {
             delivery_mode: DeliveryMode::Fast,
             explicit_sources: Some(vec![]),
             max_hops: 5,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1326,6 +1328,8 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
             mode: Some("fast".to_string()),
             sources: Some(vec!["obsidian_qmd".to_string()]),
             max_hops: Some(1),
+            allow_paid_monid: None,
+            max_monid_usd: None,
         })
         .await
         .unwrap();
@@ -1470,6 +1474,7 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
             delivery_mode: DeliveryMode::Fast,
             explicit_sources: Some(vec!["obsidian_qmd".to_string()]),
             max_hops: 1,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2193,6 +2198,7 @@ async fn test_v022_agent_reach_flags_stdout_json_error_and_single_telemetry_writ
             delivery_mode: DeliveryMode::Fast,
             explicit_sources: Some(vec!["tavily".into()]),
             max_hops: 1,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2406,6 +2412,7 @@ async fn test_v022_verify_premise_guard_sufficiency_fidelity_outbound_leads_nois
             delivery_mode: DeliveryMode::Fast,
             explicit_sources: Some(vec!["obsidian_qmd".into()]),
             max_hops: 1,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4191,6 +4198,7 @@ async fn test_v024_evidence_item_url_and_query_response_status_and_sources_used(
                 delivery_mode: DeliveryMode::Batch,
                 explicit_sources: Some(vec![]),
                 max_hops: 1,
+                ..Default::default()
             },
             None,
         )
@@ -4211,6 +4219,7 @@ async fn test_v024_evidence_item_url_and_query_response_status_and_sources_used(
                 delivery_mode: DeliveryMode::Batch,
                 explicit_sources: Some(vec![]),
                 max_hops: 8,
+                ..Default::default()
             },
             None,
         )
@@ -4221,4 +4230,896 @@ async fn test_v024_evidence_item_url_and_query_response_status_and_sources_used(
         cp_resp.checkpoint,
         Some(HostCheckpoint::HeavyActionGate { .. })
     ));
+}
+
+// === v0.3.0 Contract Tests: L0/SSRF, FxEmbed x_public, bilibili_public, web_extract guard, Monid REST ===
+
+async fn read_mock_http_request(stream: &mut TcpStream) -> (String, String) {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let target = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let body = header_end
+        .map(|end| {
+            let body_end = (end + content_len).min(buf.len());
+            String::from_utf8_lossy(&buf[end..body_end]).into_owned()
+        })
+        .unwrap_or_default();
+    (target, body)
+}
+
+#[tokio::test]
+async fn test_v030_l0_22_platforms_ssrf_tun_and_sensitive_param_redaction() {
+    use wrr::sources::l0;
+    use wrr::types::OpenOptions;
+
+    async fn mock_short_resolver(url: String) -> Result<String, l0::L0Error> {
+        if url.contains("b23.tv/demo123") {
+            Ok("https://www.bilibili.com/video/BV1GJ411x7h7?p=2&vd_source=secret_track".into())
+        } else if url.contains("substack.com/home/post/") {
+            Ok("https://stratechery.substack.com/p/ai-and-hardware?utm_source=digest".into())
+        } else {
+            Err(l0::L0Error::RedirectFailed("offline resolver".into()))
+        }
+    }
+
+    // 1. All 22 platforms recognition + Substack + X article + Bilibili ?p=
+    let cases = [
+        ("https://www.bilibili.com/video/BV1GJ411x7h7?p=2&vd_source=abc&spm_id_from=333", "bilibili", "BV1GJ411x7h7", "https://www.bilibili.com/video/BV1GJ411x7h7?p=2"),
+        ("https://b23.tv/demo123", "bilibili", "BV1GJ411x7h7", "https://www.bilibili.com/video/BV1GJ411x7h7?p=2"),
+        ("https://www.douyin.com/video/7312345678901234567", "douyin", "7312345678901234567", "https://www.douyin.com/video/7312345678901234567"),
+        ("https://www.instagram.com/p/DUajw4YkorV/?igshid=track", "instagram", "DUajw4YkorV", "https://www.instagram.com/p/DUajw4YkorV/"),
+        ("https://www.kuaishou.com/short-video/3x73wr9tdt7nxqy?shareMethod=copy", "kuaishou", "3x73wr9tdt7nxqy", "https://www.kuaishou.com/short-video/3x73wr9tdt7nxqy"),
+        ("https://www.lemon8-app.com/7361926875709129222", "lemon8", "7361926875709129222", "https://www.lemon8-app.com/7361926875709129222"),
+        ("https://www.linkedin.com/posts/satyanadella_copilot-activity-7042173521503830016-yQJl", "linkedin", "posts/satyanadella_copilot-activity-7042173521503830016-yQJl", "https://www.linkedin.com/posts/satyanadella_copilot-activity-7042173521503830016-yQJl/"),
+        ("https://arxiv.org/pdf/2401.00001.pdf?utm_source=x", "pdf", "https://arxiv.org/pdf/2401.00001.pdf", "https://arxiv.org/pdf/2401.00001.pdf"),
+        ("https://h5.pipix.com/item/7411193113223371043", "pipixia", "7411193113223371043", "https://h5.pipix.com/item/7411193113223371043"),
+        ("https://old.reddit.com/r/rust/comments/1ojnh50/title/?utm_medium=web", "reddit", "1ojnh50", "https://www.reddit.com/comments/1ojnh50"),
+        ("https://t.me/durov/510", "telegram", "durov/510", "https://t.me/durov/510"),
+        ("https://www.threads.com/@taylorswift/post/DPVUglOjOUu", "threads", "DPVUglOjOUu", "https://www.threads.com/post/DPVUglOjOUu"),
+        ("https://www.tiktok.com/@angelinazhq/video/7339393672959757570?utm_source=t", "tiktok", "7339393672959757570", "https://www.tiktok.com/@_/video/7339393672959757570"),
+        ("https://www.toutiao.com/article/7450114952884503059/", "toutiao", "7450114952884503059", "https://www.toutiao.com/article/7450114952884503059/"),
+        ("https://mp.weixin.qq.com/s/TSNQKkRpN1qbKsT7BvzqIw?utm_source=wx#rd", "wechat", "TSNQKkRpN1qbKsT7BvzqIw", "https://mp.weixin.qq.com/s/TSNQKkRpN1qbKsT7BvzqIw"),
+        ("https://channels.weixin.qq.com/platform/post/feed/14941130915890399732", "wechat_channels", "14941130915890399732", "https://channels.weixin.qq.com/platform/post/feed/14941130915890399732"),
+        ("https://weibo.com/1404376560/z0JH2lOMb?utm_source=wb", "weibo", "z0JH2lOMb", "https://m.weibo.cn/status/z0JH2lOMb"),
+        ("https://x.com/alice/status/1900000000000000001?s=20&twclid=99", "x", "1900000000000000001", "https://x.com/i/web/status/1900000000000000001"),
+        ("https://www.xiaohongshu.com/discovery/item/64a1b2c3d4e5f60718293a4b?xsec_token=SECRET_XHS_TOK&xsec_source=pc_share&utm_source=share", "xiaohongshu", "64a1b2c3d4e5f60718293a4b", "https://www.xiaohongshu.com/explore/64a1b2c3d4e5f60718293a4b"),
+        ("https://www.ixigua.com/7354954305222377999", "xigua", "7354954305222377999", "https://www.ixigua.com/7354954305222377999"),
+        ("https://youtu.be/dQw4w9WgXcQ?si=track123", "youtube", "dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+        ("https://zhuanlan.zhihu.com/p/678901234?utm_psn=123", "zhihu", "article:678901234", "https://zhuanlan.zhihu.com/p/678901234"),
+        ("https://open.substack.com/pub/stratechery/p/ai-and-hardware?utm_source=newsletter", "generic_web", "https://stratechery.substack.com/p/ai-and-hardware", "https://stratechery.substack.com/p/ai-and-hardware"),
+    ];
+    let mut seen_platforms = std::collections::HashSet::new();
+    for (raw, expected_src, expected_id, expected_canon) in cases {
+        let rec = l0::recognize_url_with_resolver(raw, true, mock_short_resolver)
+            .await
+            .unwrap();
+        assert_eq!(rec.source_id, expected_src, "mismatch for {}", raw);
+        assert_eq!(rec.canonical_id, expected_id, "id mismatch for {}", raw);
+        assert_eq!(rec.canonical_url, expected_canon, "canon mismatch for {}", raw);
+        seen_platforms.insert(rec.source_id);
+    }
+    assert_eq!(seen_platforms.len(), 22, "expected all 22 L0 platforms");
+
+    // 2. XHS sensitive params isolated from canonical_url/disk metadata, retained ONLY in ephemeral fetch_url
+    let xhs_rec = l0::recognize_url_with_resolver(
+        "https://www.xiaohongshu.com/discovery/item/64a1b2c3d4e5f60718293a4b?xsec_token=SECRET_XHS_TOK&xsec_source=pc_share&utm_source=x",
+        false,
+        mock_short_resolver,
+    )
+    .await
+    .unwrap();
+    assert!(xhs_rec.has_sensitive_params);
+    assert!(xhs_rec.fetch_url.contains("xsec_token=SECRET_XHS_TOK"));
+    assert!(!xhs_rec.fetch_url.contains("utm_source"));
+    let disk_meta = xhs_rec.to_metadata_json(false);
+    assert!(!disk_meta.to_string().contains("SECRET_XHS_TOK"));
+    assert!(!disk_meta.to_string().contains("xsec_source"));
+    let ephemeral_meta = xhs_rec.to_metadata_json(true);
+    assert!(ephemeral_meta["fetch_url"]
+        .as_str()
+        .unwrap()
+        .contains("SECRET_XHS_TOK"));
+
+    // 3. SSRF blocking vs TUN 198.18.0.0/15 allowance + single-label block
+    for bad in [
+        "http://127.0.0.1/secret",
+        "http://localhost:18991/v1/health",
+        "http://internal-nas/admin",
+        "https://user:pass@x.com/alice/status/1",
+        "http://169.254.169.254/latest/meta-data",
+    ] {
+        assert!(
+            matches!(l0::validate_public_url_sync(bad), Err(l0::L0Error::SsrfBlocked(_))),
+            "expected SSRF block for {}",
+            bad
+        );
+    }
+    assert!(l0::is_tun_fake_ip("198.18.0.1".parse().unwrap()));
+    assert!(!l0::is_public_ip("198.18.0.1".parse().unwrap()));
+
+    // 4. `open_locator_with_options` with `--l0-only` returns `source: "l0_normalize"` and zero network body fetch
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let reg = SourceRegistry::new_local_only(empty_secrets.clone(), std::collections::HashMap::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loopback_url = format!("http://{}/article?xsec_token=TOP_SECRET&keep=1", listener.local_addr().unwrap());
+    assert!(
+        reg.open_locator_with_options(
+            "http://127.0.0.1:18991/private",
+            OpenOptions {
+                l0_only: true,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err(),
+        "production SourceRegistry must block loopback SSRF even in --l0-only"
+    );
+    let test_reg = SourceRegistry::new_local_only(
+        empty_secrets,
+        std::collections::HashMap::new(),
+    )
+    .with_allow_loopback_http(true);
+    let l0_resp = test_reg
+        .open_locator_with_options(
+            &loopback_url,
+            OpenOptions {
+                l0_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(l0_resp.source, "l0_normalize");
+    assert!(!l0_resp.locator.contains("TOP_SECRET"));
+    assert!(!l0_resp.canonical_key.contains("TOP_SECRET"));
+    assert_eq!(l0_resp.metadata["l0"]["source_id"], json!("generic_web"));
+    assert_eq!(l0_resp.metadata["l0"]["has_sensitive_params"], json!(true));
+    assert!(l0_resp.metadata["l0"]["canonical_url"]
+        .as_str()
+        .unwrap()
+        .contains("keep=1"));
+    assert!(!l0_resp.metadata["l0"]["fetch_url"]
+        .as_str()
+        .unwrap()
+        .contains("TOP_SECRET"));
+
+    // 5. Feedback sanitizer scrubs monid keys + xsec_token/xsec_source + bearer tokens
+    let scrubbed = sanitize_feedback_text(
+        "Failed with Authorization: Bearer monid_secret_mock_token_12345 on https://www.xiaohongshu.com/explore/abc?xsec_token=SECRET_TK&xsec_source=pc_feed",
+    );
+    assert!(!scrubbed.contains("monid_secret_mock_token_12345"));
+    assert!(!scrubbed.contains("SECRET_TK"));
+    assert!(!scrubbed.contains("pc_feed"));
+}
+
+#[tokio::test]
+async fn test_v030_x_public_5_layers_draftjs_and_identity_binding() {
+    use wrr::sources::x_public::{
+        XPublicClient, FXEMBED_COMPLETENESS_PROOF, FXEMBED_EVIDENCE_SEMANTICS,
+    };
+    use wrr::types::{OpenDepth, OpenOptions};
+
+    let tid = "2131293738903433657";
+    let aid = "987654321000";
+    let wrong_aid = "111111111111";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..24 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (target, _) = read_mock_http_request(&mut stream).await;
+                let (status, body) = if target == format!("/2/status/{}", tid) {
+                    (
+                        "200 OK",
+                        json!({
+                            "code": 200,
+                            "status": {
+                                "id": tid,
+                                "url": format!("https://x.com/alice_dev/status/{}", tid),
+                                "text": "Full architectural analysis.",
+                                "author": {
+                                    "id": "42",
+                                    "name": "Alice Dev",
+                                    "screen_name": "alice_dev",
+                                    "avatar_url": "https://pbs.twimg.com/profile_images/1/a.jpg"
+                                },
+                                "replies": 12,
+                                "reposts": 5,
+                                "likes": 88,
+                                "views": 4200,
+                                "created_at": "Fri Dec 11 04:02:14 +0000 2026",
+                                "created_timestamp": 1765425734,
+                                "article": {
+                                    "id": aid,
+                                    "title": "Rust WRR Social Fusion Architecture",
+                                    "content": {
+                                        "blocks": [
+                                            {"type": "header-one", "text": "Overview", "entityRanges": []},
+                                            {
+                                                "type": "unstyled",
+                                                "text": "🚀 Bold link here.",
+                                                "entityRanges": [{"offset": 8, "length": 4, "key": 0}],
+                                                "inlineStyleRanges": [{"offset": 3, "length": 4, "style": "BOLD"}]
+                                            }
+                                        ],
+                                        "entityMap": [
+                                            {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.org/wrr"}}}
+                                        ]
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with(&format!("/2/conversation/{}", tid)) {
+                    (
+                        "200 OK",
+                        json!({
+                            "code": 200,
+                            "replies": [
+                                {"id": "701", "text": "Great writeup!", "author": {"id": "91", "name": "Bob", "screen_name": "bob_reader"}, "likes": 9}
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/2/profile/alice_dev" {
+                    (
+                        "200 OK",
+                        json!({
+                            "code": 200,
+                            "user": {
+                                "id": "42",
+                                "screen_name": "alice_dev",
+                                "name": "Alice Dev",
+                                "description": "Systems engineer.",
+                                "followers": 3200,
+                                "following": 140,
+                                "verification": {"verified": true}
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with("/2/profile/alice_dev/statuses") {
+                    (
+                        "200 OK",
+                        json!({
+                            "code": 200,
+                            "results": [
+                                {"id": "801", "text": "Earlier systems note", "author": {"id": "42", "screen_name": "alice_dev"}, "likes": 15}
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"code": 404}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let xp = Arc::new(XPublicClient::with_mock_base(&base));
+    let reg = SourceRegistry::new_local_only(empty_secrets, std::collections::HashMap::new())
+        .with_x_public(xp.clone());
+
+    // 1. Standard depth opens detail + article + page-1 comments
+    let std_resp = reg
+        .open_locator_with_options(
+            &format!("https://x.com/alice_dev/status/{}", tid),
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std_resp.source, "x_public");
+    assert_eq!(std_resp.metadata["provider"], json!("x_public"));
+    assert_eq!(std_resp.metadata["platform"], json!("x"));
+    assert_eq!(std_resp.metadata["depth"], json!("standard"));
+    assert!(std_resp.metadata["layers"].get("detail").is_some());
+    assert!(std_resp.metadata["layers"].get("article").is_some());
+    assert!(std_resp.metadata["layers"].get("comments").is_some());
+    assert!(std_resp.metadata["layers"].get("author_profile").is_none());
+    assert_eq!(
+        std_resp.metadata["layers"]["article"]["coverage"]["evidence_semantics"],
+        json!(FXEMBED_EVIDENCE_SEMANTICS)
+    );
+    assert_eq!(
+        std_resp.metadata["layers"]["article"]["coverage"]["completeness_proof"],
+        json!(FXEMBED_COMPLETENESS_PROOF)
+    );
+    assert!(std_resp.content.contains("**Bold**"));
+    assert!(std_resp.content.contains("[link](https://example.org/wrr)"));
+    assert!(std_resp.content.contains("Great writeup!"));
+
+    // 2. Deep depth fetches all 5 layers
+    let deep_resp = reg
+        .open_locator_with_options(
+            &format!("https://x.com/i/status/{}", tid),
+            OpenOptions {
+                depth: OpenDepth::Deep,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(deep_resp.metadata["depth"], json!("deep"));
+    for layer in [
+        "detail",
+        "article",
+        "comments",
+        "author_profile",
+        "author_works",
+    ] {
+        assert!(
+            deep_resp.metadata["layers"].get(layer).is_some(),
+            "missing deep layer {}",
+            layer
+        );
+    }
+    assert!(deep_resp.content.contains("Earlier systems note"));
+
+    // 3. Opaque `/i/article/{id}` with explicit `--source-status-id` succeeds for matching ID, rejects mismatch
+    let art_ok = reg
+        .open_locator_with_options(
+            &format!("https://x.com/i/article/{}", aid),
+            OpenOptions {
+                layers: Some(vec!["article".to_string()]),
+                source_status_id: Some(tid.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(art_ok.metadata["layers"].get("article").is_some());
+
+    let art_mismatch = reg
+        .open_locator_with_options(
+            &format!("https://x.com/i/article/{}", wrong_aid),
+            OpenOptions {
+                layers: Some(vec!["article".to_string()]),
+                source_status_id: Some(tid.to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        art_mismatch.is_err(),
+        "mismatched article_id MUST fail closed"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v030_bilibili_public_multipart_and_fallback() {
+    use wrr::sources::bilibili_public::BilibiliPublicClient;
+    use wrr::types::OpenOptions;
+
+    let bvid_ok = "BV1GJ411x7h7";
+    let bvid_fail = "BV1xx411c7mD";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (target, _) = read_mock_http_request(&mut stream).await;
+                let (status, ct, body) = if target.contains(bvid_ok) {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "bvid": bvid_ok,
+                                "aid": 170001,
+                                "cid": 1001,
+                                "title": "Bilibili Multi-Part Demo",
+                                "desc": "Public video description",
+                                "pubdate": 1700000000,
+                                "duration": 210,
+                                "owner": { "mid": 555, "name": "UP_Master" },
+                                "pages": [
+                                    { "page": 1, "cid": 1001, "part": "Intro", "duration": 90 },
+                                    { "page": 2, "cid": 1002, "part": "Deep Dive", "duration": 120 }
+                                ],
+                                "stat": {
+                                    "view": 9000,
+                                    "like": 400,
+                                    "reply": 35,
+                                    "favorite": 120,
+                                    "share": 18,
+                                    "danmaku": 60,
+                                    "coin": 85
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.contains(bvid_fail) {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({ "code": -404, "message": "not found" }).to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/plain",
+                        "<html><body><h1>Fallback Body</h1><p>This is a fallback response used when API fails.</p></body></html>".to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    ct,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let empty_secrets = SecretStore::from_in_memory(std::collections::HashMap::new());
+    let bp = Arc::new(BilibiliPublicClient::with_api_base(&base));
+    let reg = SourceRegistry::new_local_only(empty_secrets, std::collections::HashMap::new())
+        .with_bilibili_public(bp.clone());
+
+    let res = reg
+        .open_locator_with_options(
+            &format!("https://www.bilibili.com/video/{}?p=2&vd_source=track", bvid_ok),
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.source, "bilibili_public");
+    assert_eq!(res.metadata["provider"], json!("bilibili_public"));
+    assert_eq!(res.metadata["platform"], json!("bilibili"));
+    assert_eq!(res.metadata["layers"]["detail"]["kind"], json!("video"));
+    assert_eq!(res.metadata["layers"]["detail"]["part"]["number"], json!(2));
+    assert_eq!(res.metadata["layers"]["detail"]["part"]["cid"], json!(1002));
+    assert_eq!(res.metadata["layers"]["detail"]["parts"], json!(2));
+    assert_eq!(res.metadata["layers"]["detail"]["ids"]["aid"], json!(170001));
+    assert!(res.content.contains("Deep Dive"));
+
+    // Non-zero Bilibili JSON code must fail cleanly without panicking (and never write private secrets)
+    let err_res = bp
+        .open_bilibili(
+            &wrr::sources::l0::L0Recognition {
+                source_id: "bilibili".into(),
+                canonical_id: bvid_fail.into(),
+                canonical_url: format!("https://www.bilibili.com/video/{}", bvid_fail),
+                fetch_url: format!("https://www.bilibili.com/video/{}", bvid_fail),
+                content_kind: "video".into(),
+                resolved_from: String::new(),
+                has_sensitive_params: false,
+            },
+            &OpenOptions::default(),
+        )
+        .await;
+    assert!(err_res.is_err());
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v030_web_extract_verification_wall_fail_closed_and_no_og_updated_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrr::sources::monid::MonidClient;
+    use wrr::sources::web_extract::{parse_html_document, CaptchaRequiredError};
+    use wrr::types::OpenOptions;
+
+    // 1. Strict published_at precedence: NEVER adopt `og:updated_time` or `article:modified_time`
+    let html_updated_only = r#"
+        <html><head>
+            <meta property="og:title" content="Strict Time Test">
+            <meta property="og:updated_time" content="2026-12-10T10:00:00Z">
+            <meta property="article:modified_time" content="2026-12-11T10:00:00Z">
+        </head><body><article><p>Body text long enough for article extraction checks.</p></article></body></html>
+    "#;
+    let doc = parse_html_document(html_updated_only, "https://example.org/posts/note");
+    assert_eq!(doc.published_at, None, "og:updated_time MUST NEVER be adopted as published_at");
+
+    // 2. Verification wall fail-closed: 0 calls to Monid tinyfish, Exa, or Composio Firecrawl
+    let monid_calls = Arc::new(AtomicUsize::new(0));
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let fc_calls = Arc::new(AtomicUsize::new(0));
+    let mc = monid_calls.clone();
+    let ec = exa_calls.clone();
+    let fcc = fc_calls.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mc = mc.clone();
+            let ec = ec.clone();
+            let fcc = fcc.clone();
+            tokio::spawn(async move {
+                let (target, _) = read_mock_http_request(&mut stream).await;
+                let (status, ct, body) = if target == "/wechat-wall" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<html><head><title>验证</title></head><body><div class='weui-msg'>当前环境异常，完成验证后即可继续访问。wappoc_appmsgcaptcha</div></body></html>".to_string(),
+                    )
+                } else if target.starts_with("/monid/") {
+                    mc.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else if target.starts_with("/exa/") {
+                    ec.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else if target.starts_with("/composio/") {
+                    fcc.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    ct,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = std::collections::HashMap::new();
+    map.insert("EXA_API_KEY".into(), "mock-exa-key".into());
+    map.insert("COMPOSIO_API_KEY".into(), "mock-composio-key".into());
+    map.insert("MONID_API_KEY".into(), "monid_mock_key_0001".into());
+    let secrets = SecretStore::from_in_memory(map);
+
+    let monid = Arc::new(MonidClient::with_config(
+        secrets.clone(),
+        format!("{}/monid", base),
+        tmp.path().to_path_buf(),
+    ));
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        format!("{}/composio", base),
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(
+        ExaDirectAdapter::with_api_base(secrets.clone(), format!("{}/exa", base))
+            .with_mcporter_fallback(false),
+    );
+    let reg = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets),
+        composio,
+        exa,
+    )
+    .with_monid(monid);
+
+    let err = reg
+        .open_locator_with_options(&format!("{}/wechat-wall", base), OpenOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<CaptchaRequiredError>().is_some(),
+        "expected CaptchaRequiredError, got {:?}",
+        err
+    );
+    assert_eq!(monid_calls.load(Ordering::SeqCst), 0, "tinyfish must NOT run after captcha wall");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "Exa must NOT run after captcha wall");
+    assert_eq!(fc_calls.load(Ordering::SeqCst), 0, "Firecrawl must NOT run after captcha wall");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_v030_monid_zero_silent_spend_paid_gate_quota_stage15_and_routing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrr::decision::filter_unrequested_monid_fanout;
+    use wrr::sources::monid::MonidClient;
+    use wrr::types::OpenOptions;
+
+    let run_calls = Arc::new(AtomicUsize::new(0));
+    let free_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let fc_calls = Arc::new(AtomicUsize::new(0));
+    let rc = run_calls.clone();
+    let ffc = free_fetch_calls.clone();
+    let ec = exa_calls.clone();
+    let fcc = fc_calls.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..40 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let rc = rc.clone();
+            let ffc = ffc.clone();
+            let ec = ec.clone();
+            let fcc = fcc.clone();
+            tokio::spawn(async move {
+                let (target, body_part) = read_mock_http_request(&mut stream).await;
+                let (status, ct, body) = if target == "/monid/v1/inspect" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body_part).unwrap_or_default();
+                    let ep = parsed["endpoint"].as_str().unwrap_or("");
+                    if ep == "/free/fetch" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": "/free/fetch",
+                                "tags": ["free", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.0, "currency": "USD" } },
+                                "method": "POST",
+                                "input": { "body": { "properties": { "url": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "provider": "tinyfish",
+                                "endpoint": ep,
+                                "tags": ["paid", "web"],
+                                "price": { "type": "fixed", "amount": { "value": 0.03, "currency": "USD" } },
+                                "method": "GET",
+                                "input": { "queryParams": { "properties": { "query": { "type": "string" } } } }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if target == "/monid/v1/wallet/balance" {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "balance": { "value": 1.0, "currency": "USD" },
+                            "held": { "value": 0.0, "currency": "USD" }
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/monid/v1/run" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&body_part).unwrap_or_default();
+                    let ep = parsed["endpoint"].as_str().unwrap_or("");
+                    if ep == "/free/fetch" {
+                        ffc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "runId": "run_tf_free_1",
+                                "status": "COMPLETED",
+                                "providerResponse": {
+                                    "httpStatus": 200,
+                                    "data": {
+                                        "results": [{
+                                            "title": "Rendered JS SPA",
+                                            "markdown": "This is rich JavaScript-rendered page content recovered by Stage 1.5 tinyfish free fetch exceeding the 180-character completeness gate without consuming paid Exa or Firecrawl credits during open execution."
+                                        }]
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "application/json", json!({"runId": "run_unexpected", "status": "FAILED"}).to_string())
+                    }
+                } else if target == "/spa-thin" {
+                    (
+                        "200 OK",
+                        "text/html",
+                        "<html><body><div id='app'>Loading...</div></body></html>".to_string(),
+                    )
+                } else if target == "/rich.md" {
+                    (
+                        "200 OK",
+                        "text/markdown",
+                        "# Plain Markdown\n\nShort\n".to_string(),
+                    )
+                } else if target.starts_with("/exa/") {
+                    ec.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else if target.starts_with("/composio/") {
+                    fcc.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "application/json", "{}".to_string())
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    ct,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut map = std::collections::HashMap::new();
+    map.insert("EXA_API_KEY".into(), "mock-exa-key".into());
+    map.insert("COMPOSIO_API_KEY".into(), "mock-composio-key".into());
+    map.insert("MONID_API_KEY".into(), "monid_mock_key_0002".into());
+    let secrets = SecretStore::from_in_memory(map);
+
+    let monid = Arc::new(
+        MonidClient::with_config(secrets.clone(), format!("{}/monid", base), tmp.path().to_path_buf())
+            .with_poll_interval_ms(5),
+    );
+    let composio = Arc::new(ComposioClient::with_config(
+        secrets.clone(),
+        format!("{}/composio", base),
+        tmp.path().to_path_buf(),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(
+        ExaDirectAdapter::with_api_base(secrets.clone(), format!("{}/exa", base))
+            .with_mcporter_fallback(false),
+    );
+    let reg = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        std::collections::HashMap::new(),
+        RemoteHubClient::disabled(secrets.clone()),
+        composio,
+        exa,
+    )
+    .with_monid(monid);
+
+    // 1. monid:tinyfish_fetch & composio:firecrawl must NEVER appear in query source descriptors
+    let desc_ids: Vec<String> = reg.descriptors().into_iter().map(|d| d.id).collect();
+    assert!(!desc_ids.contains(&"monid:tinyfish_fetch".to_string()));
+    assert!(!desc_ids.contains(&"composio:firecrawl".to_string()));
+    assert!(desc_ids.contains(&"monid:x".to_string()));
+
+    // 2. filter_unrequested_monid_fanout blocks indiscriminate fanout on generic/broad-social queries, preserves explicit platform cues
+    let mut broad = vec![
+        "exa".to_string(),
+        "tikhub-xiaohongshu".to_string(),
+        "monid:x".to_string(),
+        "monid:reddit".to_string(),
+        "monid:youtube".to_string(),
+        "monid:tiktok".to_string(),
+        "monid:instagram".to_string(),
+        "monid:linkedin".to_string(),
+        "monid:tinyfish_fetch".to_string(),
+    ];
+    filter_unrequested_monid_fanout("最新社交媒体出海运营总结", None, &mut broad);
+    assert_eq!(broad, vec!["exa", "tikhub-xiaohongshu"]);
+
+    let mut targeted = vec!["exa".to_string(), "monid:youtube".to_string(), "monid:tiktok".to_string()];
+    filter_unrequested_monid_fanout("YouTube keynote comparison", None, &mut targeted);
+    assert_eq!(targeted, vec!["exa", "monid:youtube"]);
+
+    // 3. Explicit paid Monid endpoint without `--allow-paid-monid` pauses at HeavyActionGate (0 `/v1/run` calls)
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(tmp.path());
+    for spec in ["monid:tinyfish:/search", "monid:tinyfish:search"] {
+        let cp = engine
+            .run_query(QueryOptions {
+                question: "rust async".into(),
+                session_id: Some("monid_paid_gate_1".into()),
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Fast,
+                explicit_sources: Some(vec![spec.into()]),
+                max_hops: 1,
+                allow_paid_monid: false,
+                max_monid_usd: 0.05,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cp.status, "checkpoint");
+        assert_eq!(cp.hops_executed, 0);
+        assert!(matches!(cp.checkpoint, Some(HostCheckpoint::HeavyActionGate { .. })));
+        let summary_text = cp.summary;
+        assert!(summary_text.contains("$1.0000 USD"));
+    }
+
+    // 4. `allow_paid_monid: true` with budget cap below endpoint price ALSO pauses at HeavyActionGate
+    let cp_budget = engine
+        .run_query(QueryOptions {
+            question: "rust async".into(),
+            session_id: Some("monid_paid_gate_2".into()),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["monid:tinyfish:/search".into()]),
+            max_hops: 1,
+            allow_paid_monid: true,
+            max_monid_usd: 0.01,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cp_budget.status, "checkpoint");
+    assert_eq!(run_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Plain-text `.md` short doc skips Stage 1.5 tinyfish; thin SPA HTML triggers Stage 1.5 without Exa/Firecrawl
+    let md_resp = engine
+        .sources()
+        .open_locator_with_options(&format!("{}/rich.md", base), OpenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(md_resp.source, "http_fetch");
+    assert_eq!(free_fetch_calls.load(Ordering::SeqCst), 0);
+
+    let spa_resp = engine
+        .sources()
+        .open_locator_with_options(&format!("{}/spa-thin", base), OpenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.source, "monid:tinyfish_fetch");
+    assert_eq!(free_fetch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fc_calls.load(Ordering::SeqCst), 0);
+
+    srv.abort();
 }

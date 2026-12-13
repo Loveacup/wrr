@@ -232,6 +232,14 @@ impl DecisionJudge for HeuristicJudge {
         if has("bocha") {
             push_unique(&mut selected, "bocha");
         }
+        if !has("exa")
+            && !has("tavily")
+            && !has("brave")
+            && !has("composio:yousearch")
+            && has("monid:tinyfish_search")
+        {
+            push_unique(&mut selected, "monid:tinyfish_search");
+        }
 
         // Always consider internal vault alongside external sources (equal-rights routing)
         if has("obsidian_qmd") {
@@ -352,6 +360,7 @@ impl DecisionJudge for HeuristicJudge {
         if combined.contains("reddit")
             || combined.contains("subreddit")
             || combined.contains("r/")
+            || combined.contains("redd.it")
             || combined.contains("discussion")
             || combined.contains("社区讨论")
         {
@@ -361,6 +370,9 @@ impl DecisionJudge for HeuristicJudge {
             }
             if has("composio:reddit") {
                 push_unique(&mut selected, "composio:reddit");
+            }
+            if has("monid:reddit") {
+                push_unique(&mut selected, "monid:reddit");
             }
         }
         if combined.contains("twitter")
@@ -375,8 +387,12 @@ impl DecisionJudge for HeuristicJudge {
             if has("composio:twitter") {
                 push_unique(&mut selected, "composio:twitter");
             }
+            if has("monid:x") {
+                push_unique(&mut selected, "monid:x");
+            }
         }
         if combined.contains("youtube")
+            || combined.contains("youtu.be")
             || combined.contains("youtuber")
             || combined.contains("conference talk")
             || combined.contains("video demo")
@@ -387,6 +403,33 @@ impl DecisionJudge for HeuristicJudge {
             }
             if has("composio:youtube") {
                 push_unique(&mut selected, "composio:youtube");
+            }
+            if has("monid:youtube") {
+                push_unique(&mut selected, "monid:youtube");
+            }
+        }
+        if combined.contains("tiktok")
+            || combined.contains("vm.tiktok.com")
+            || combined.contains("vt.tiktok.com")
+        {
+            matched_social_platform = true;
+            if has("monid:tiktok") {
+                push_unique(&mut selected, "monid:tiktok");
+            }
+        }
+        if combined.contains("instagram")
+            || combined.contains("instagr.am")
+            || combined.contains("reels")
+        {
+            matched_social_platform = true;
+            if has("monid:instagram") {
+                push_unique(&mut selected, "monid:instagram");
+            }
+        }
+        if combined.contains("linkedin") || combined.contains("领英") {
+            matched_social_platform = true;
+            if has("monid:linkedin") {
+                push_unique(&mut selected, "monid:linkedin");
             }
         }
         let broad_social_cue = combined.contains("social media")

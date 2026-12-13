@@ -41,6 +41,9 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     static RE_VOLUMES_PATH: OnceLock<Regex> = OnceLock::new();
     static RE_LAN_IP: OnceLock<Regex> = OnceLock::new();
     static RE_MD_FILE: OnceLock<Regex> = OnceLock::new();
+    static RE_MONID: OnceLock<Regex> = OnceLock::new();
+    static RE_SENSITIVE_PARAM: OnceLock<Regex> = OnceLock::new();
+    static RE_XSEC_KV: OnceLock<Regex> = OnceLock::new();
 
     let re_auth_bearer = RE_AUTH_BEARER
         .get_or_init(|| Regex::new(r"(?i)Authorization\s*:\s*Bearer\s+[^\s,;'\x22]+").unwrap());
@@ -71,6 +74,13 @@ pub fn sanitize_feedback_text(input: &str) -> String {
             .unwrap()
     });
     let re_md_file = RE_MD_FILE.get_or_init(|| Regex::new(r"[^\s/\\'\x22]+\.md\b").unwrap());
+    let re_monid = RE_MONID.get_or_init(|| Regex::new(r"\bmonid_[A-Za-z0-9_-]{8,}\b").unwrap());
+    let re_sensitive_param = RE_SENSITIVE_PARAM.get_or_init(|| {
+        Regex::new(r#"(?i)([?&])(xsec_token|xsec_source|access_token|token|sig|signature|cookie)=[^&\s'"\x22,;)]+"#).unwrap()
+    });
+    let re_xsec_kv = RE_XSEC_KV.get_or_init(|| {
+        Regex::new(r#"(?i)\b(xsec_token|xsec_source)\s*[=:]\s*[^\s&'"\x22,;)]+"#).unwrap()
+    });
 
     let s = re_auth_bearer.replace_all(input, "Authorization: Bearer <REDACTED>");
     let s = re_bearer.replace_all(&s, "Bearer <REDACTED>");
@@ -87,11 +97,17 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     let s = re_volumes.replace_all(&s, "<VOLUME>");
     let s = re_lan_ip.replace_all(&s, "<LAN_IP>");
     let s = re_md_file.replace_all(&s, "<NOTE.md>");
+    let s = re_monid.replace_all(&s, "<REDACTED_MONID_KEY>");
+    let s = re_sensitive_param.replace_all(&s, "$1$2=<REDACTED>");
+    let s = re_xsec_kv.replace_all(&s, "$1=<REDACTED>");
     s.into_owned()
 }
 
 pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     let low = err_text.to_ascii_lowercase();
+    if low.contains("captcha_required") || low.contains("verification wall") {
+        return (FaultClass::UpstreamDegraded, "captcha_required".to_string());
+    }
     if low.contains("optional_unconfigured") || low.contains("not configured (optional)") {
         return (FaultClass::OptionalUnconfigured, "optional_unconfigured".to_string());
     }

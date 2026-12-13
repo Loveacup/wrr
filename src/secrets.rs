@@ -550,6 +550,21 @@ impl SecretStore {
         self.get_op_ref_for_names(&names).await.ok()
     }
 
+    pub async fn get_monid_api_key(&self) -> Option<String> {
+        let names = ["MONID_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     fn read_sops_top_level_keys(path: &Path) -> HashSet<String> {
         let mut keys = HashSet::new();
         let Ok(raw) = std::fs::read_to_string(path) else {

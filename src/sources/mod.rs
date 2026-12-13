@@ -1,23 +1,33 @@
 pub mod academic;
+pub mod bilibili_public;
 pub mod composio;
 pub mod exa;
 pub mod github;
+pub mod l0;
 pub mod linear;
 pub mod mcporter;
 pub mod model_search;
+pub mod monid;
 pub mod obsidian_qmd;
 pub mod opencli;
 pub mod optional_local;
 pub mod packages;
 pub mod web_apis;
+pub mod web_extract;
+pub mod x_public;
+
+pub use web_extract::{
+    extract_html_title, extract_markdown_heading_title, html_to_clean_text,
+    is_plain_text_or_markdown_response,
+};
 
 use crate::decision::SourceDescriptor;
 use crate::profile::{resolve_binary, resolved_mcporter_catalog_path};
 use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
-    canonicalize_locator, now_rfc3339, EvidenceItem, EvidenceTier, HealthStatus, OpenResponse,
-    ReadDepth,
+    canonicalize_locator, now_rfc3339, strip_sensitive_query, EvidenceItem, EvidenceTier,
+    HealthStatus, OpenOptions, OpenResponse, ReadDepth,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -53,6 +63,10 @@ pub struct SourceRegistry {
     health_map: HashMap<String, HealthStatus>,
     secrets: SecretStore,
     composio: Arc<composio::ComposioClient>,
+    monid: Arc<monid::MonidClient>,
+    x_public: Arc<x_public::XPublicClient>,
+    bilibili_public: Arc<bilibili_public::BilibiliPublicClient>,
+    allow_loopback_http: bool,
     http: reqwest::Client,
 }
 
@@ -77,7 +91,21 @@ impl SourceRegistry {
         let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
         let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
         let exa_adapter = Arc::new(exa::ExaDirectAdapter::new(secrets.clone()));
-        Self::build_with_components(secrets, health_map, remote_hub, obs, composio, exa_adapter)
+        let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
+        let x_public = Arc::new(x_public::XPublicClient::new());
+        let bilibili_public = Arc::new(bilibili_public::BilibiliPublicClient::new());
+        Self::build_with_components_full(
+            secrets,
+            health_map,
+            remote_hub,
+            obs,
+            composio,
+            exa_adapter,
+            monid,
+            x_public,
+            bilibili_public,
+            false,
+        )
     }
 
     pub fn with_custom_obsidian(
@@ -88,13 +116,20 @@ impl SourceRegistry {
     ) -> Self {
         let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
         let exa_adapter = Arc::new(exa::ExaDirectAdapter::new(secrets.clone()));
-        Self::build_with_components(
+        let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
+        let x_public = Arc::new(x_public::XPublicClient::new());
+        let bilibili_public = Arc::new(bilibili_public::BilibiliPublicClient::new());
+        Self::build_with_components_full(
             secrets,
             health_map,
             remote_hub,
             Arc::new(obsidian_adapter),
             composio,
             exa_adapter,
+            monid,
+            x_public,
+            bilibili_public,
+            true,
         )
     }
 
@@ -106,9 +141,24 @@ impl SourceRegistry {
         exa_adapter: Arc<exa::ExaDirectAdapter>,
     ) -> Self {
         let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
-        Self::build_with_components(secrets, health_map, remote_hub, obs, composio, exa_adapter)
+        let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
+        let x_public = Arc::new(x_public::XPublicClient::new());
+        let bilibili_public = Arc::new(bilibili_public::BilibiliPublicClient::new());
+        Self::build_with_components_full(
+            secrets,
+            health_map,
+            remote_hub,
+            obs,
+            composio,
+            exa_adapter,
+            monid,
+            x_public,
+            bilibili_public,
+            true,
+        )
     }
 
+    #[allow(dead_code)]
     fn build_with_components(
         secrets: SecretStore,
         health_map: HashMap<String, HealthStatus>,
@@ -117,8 +167,38 @@ impl SourceRegistry {
         composio: Arc<composio::ComposioClient>,
         exa_adapter: Arc<dyn SourceAdapter>,
     ) -> Self {
+        let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
+        let x_public = Arc::new(x_public::XPublicClient::new());
+        let bilibili_public = Arc::new(bilibili_public::BilibiliPublicClient::new());
+        Self::build_with_components_full(
+            secrets,
+            health_map,
+            remote_hub,
+            obsidian_adapter,
+            composio,
+            exa_adapter,
+            monid,
+            x_public,
+            bilibili_public,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_components_full(
+        secrets: SecretStore,
+        health_map: HashMap<String, HealthStatus>,
+        remote_hub: RemoteHubClient,
+        obsidian_adapter: Arc<dyn SourceAdapter>,
+        composio: Arc<composio::ComposioClient>,
+        exa_adapter: Arc<dyn SourceAdapter>,
+        monid: Arc<monid::MonidClient>,
+        x_public: Arc<x_public::XPublicClient>,
+        bilibili_public: Arc<bilibili_public::BilibiliPublicClient>,
+        allow_loopback_http: bool,
+    ) -> Self {
         // Place paid primary Exa Direct REST early so bounded scorer slices never drop it.
-        // Note: composio:firecrawl is STRICTLY excluded from search adapters (open() Stage 3 only).
+        // Note: composio:firecrawl and monid:tinyfish_fetch are STRICTLY excluded from search adapters (open() fallback only).
         let mut adapters: Vec<Arc<dyn SourceAdapter>> = vec![
             exa_adapter,
             obsidian_adapter,
@@ -134,6 +214,13 @@ impl SourceRegistry {
             Arc::new(composio::ComposioYouTubeAdapter::new(composio.clone())),
             Arc::new(composio::ComposioKaggleAdapter::new(composio.clone())),
             Arc::new(composio::ComposioTwitterAdapter::new(composio.clone())),
+            Arc::new(monid::MonidXAdapter::new(monid.clone())),
+            Arc::new(monid::MonidRedditAdapter::new(monid.clone())),
+            Arc::new(monid::MonidYouTubeAdapter::new(monid.clone())),
+            Arc::new(monid::MonidTikTokAdapter::new(monid.clone())),
+            Arc::new(monid::MonidInstagramAdapter::new(monid.clone())),
+            Arc::new(monid::MonidLinkedInAdapter::new(monid.clone())),
+            Arc::new(monid::MonidTinyFishSearchAdapter::new(monid.clone())),
             Arc::new(mcporter::Context7Adapter::new()),
             Arc::new(mcporter::TikHubAdapter::xiaohongshu()),
             Arc::new(mcporter::TikHubAdapter::bilibili()),
@@ -176,12 +263,58 @@ impl SourceRegistry {
             health_map,
             secrets,
             composio,
+            monid,
+            x_public,
+            bilibili_public,
+            allow_loopback_http,
             http,
         }
     }
 
+    pub fn with_allow_loopback_http(mut self, allow: bool) -> Self {
+        self.allow_loopback_http = allow;
+        self
+    }
+
+    pub fn with_monid(mut self, monid: Arc<monid::MonidClient>) -> Self {
+        let replacement: Vec<Arc<dyn SourceAdapter>> = vec![
+            Arc::new(monid::MonidXAdapter::new(monid.clone())),
+            Arc::new(monid::MonidRedditAdapter::new(monid.clone())),
+            Arc::new(monid::MonidYouTubeAdapter::new(monid.clone())),
+            Arc::new(monid::MonidTikTokAdapter::new(monid.clone())),
+            Arc::new(monid::MonidInstagramAdapter::new(monid.clone())),
+            Arc::new(monid::MonidLinkedInAdapter::new(monid.clone())),
+            Arc::new(monid::MonidTinyFishSearchAdapter::new(monid.clone())),
+        ];
+        for adapter in replacement {
+            let id = adapter.id().to_string();
+            if let Some(slot) = self.adapters.iter_mut().find(|a| a.id() == id) {
+                *slot = adapter.clone();
+            } else {
+                self.adapters.push(adapter.clone());
+            }
+            self.by_id.insert(id, adapter);
+        }
+        self.monid = monid;
+        self
+    }
+
+    pub fn with_x_public(mut self, x_public: Arc<x_public::XPublicClient>) -> Self {
+        self.x_public = x_public;
+        self
+    }
+
+    pub fn with_bilibili_public(
+        mut self,
+        bilibili_public: Arc<bilibili_public::BilibiliPublicClient>,
+    ) -> Self {
+        self.bilibili_public = bilibili_public;
+        self
+    }
+
     pub fn set_cache_dir(&self, dir: PathBuf) {
-        self.composio.set_cache_dir(dir);
+        self.composio.set_cache_dir(dir.clone());
+        self.monid.set_cache_dir(dir);
         let refreshed = self
             .composio
             .load_cached_snapshot_sync()
@@ -194,6 +327,10 @@ impl SourceRegistry {
 
     pub fn composio(&self) -> &Arc<composio::ComposioClient> {
         &self.composio
+    }
+
+    pub fn monid(&self) -> &Arc<monid::MonidClient> {
+        &self.monid
     }
 
     fn has_exa_mcporter_fallback() -> bool {
@@ -285,6 +422,13 @@ impl SourceRegistry {
                     }
                     id if id.starts_with("composio:") => {
                         if self.composio.has_api_key_fast() {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::OptionalUnconfigured
+                        }
+                    }
+                    id if id.starts_with("monid:") => {
+                        if self.monid.has_api_key_fast() {
                             HealthStatus::Ok
                         } else {
                             HealthStatus::OptionalUnconfigured
@@ -434,6 +578,13 @@ impl SourceRegistry {
                         HealthStatus::MissingConfig
                     };
                 }
+                id if id.starts_with("monid:") => {
+                    d.health = if self.monid.has_api_key().await {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::OptionalUnconfigured
+                    };
+                }
                 _ => {}
             }
         }
@@ -452,15 +603,40 @@ impl SourceRegistry {
         None
     }
 
-    /// Universal locator opener: dispatches structured vertical adapters FIRST
-    /// (Obsidian, Linear, Packages, GitHub, Academic 4D, Composio Reddit / TikHub Reddit)
-    /// before falling back to the 3-stage HTTP -> Exa `/contents` -> Composio Firecrawl waterfall.
+    /// Universal locator opener (default options).
     pub async fn open_locator(
         &self,
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
+        self.open_locator_with_options(
+            locator,
+            OpenOptions {
+                line_range,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Universal locator opener with v0.3.0 options (`--l0-only`, `--depth`, `--layers`,
+    /// `--source-status-id`, and explicit Monid paid/budget controls).
+    ///
+    /// Dispatches structured & `$0` vertical extractors FIRST (`Obsidian`, `Linear`, `Packages`,
+    /// `GitHub`, `Academic`, `x_public` -> `monid:x`, `bilibili_public`, `composio:reddit` ->
+    /// `monid:reddit` -> `tikhub-reddit`, `monid:youtube`, `monid:tiktok`, `monid:instagram`)
+    /// before falling back to the 4-stage web waterfall:
+    ///   Stage 1 (direct HTTP + verification-wall fail-closed circuit breaker)
+    ///   -> Stage 1.5 (`$0` `monid:tinyfish /free/fetch`)
+    ///   -> Stage 2 (`exa` `/contents`)
+    ///   -> Stage 3 (`composio:firecrawl`).
+    pub async fn open_locator_with_options(
+        &self,
+        locator: &str,
+        opts: OpenOptions,
+    ) -> Result<OpenResponse> {
         let loc = locator.trim();
+        let line_range = opts.line_range;
         let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
         if !is_http_url
             && (std::path::Path::new(loc).is_absolute()
@@ -481,40 +657,251 @@ impl SourceRegistry {
                 return pkg.open(loc, line_range).await;
             }
         }
-        let mut upstream_errors: Vec<String> = Vec::new();
-        if loc.contains("github.com/") || loc.contains("raw.githubusercontent.com/") {
-            if let Some(gh) = self.get("github") {
-                match gh.open(loc, line_range).await {
-                    Ok(res) => return Ok(res),
-                    Err(e) => upstream_errors.push(format!("github: {}", e)),
-                }
-            }
-        }
-        if academic::AcademicAdapter::is_academic_locator(loc) {
-            if let Some(ac) = self.get("academic") {
-                if let Ok(res) = ac.open(loc, line_range).await {
-                    return Ok(res);
-                }
-            }
-        }
-        if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
-            if let Some(reddit) = self.get("composio:reddit") {
-                match reddit.open(loc, line_range).await {
-                    Ok(res) => return Ok(res),
-                    Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
-                }
-            }
-            if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                match tikhub_reddit.open(loc, line_range).await {
-                    Ok(res) => return Ok(res),
-                    Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
-                }
-            }
-        }
+
         if is_http_url {
-            return match self.open_http_or_exa(loc, line_range).await {
-                Ok(res) => Ok(res),
+            if opts.l0_only {
+                let bypass_ssrf = self.allow_loopback_http && l0::is_loopback_literal(loc);
+                if !bypass_ssrf {
+                    l0::validate_public_url(loc, true)
+                        .await
+                        .map_err(|e| anyhow!("{}", e))?;
+                }
+                let rec = l0::recognize_url_for_open(loc, self.allow_loopback_http)
+                    .await
+                    .map_err(|e| anyhow!("{}", e))?;
+                let content = rec.canonical_url.clone();
+                return Ok(OpenResponse {
+                    locator: rec.canonical_url.clone(),
+                    canonical_key: canonicalize_locator(&rec.canonical_url),
+                    source: "l0_normalize".to_string(),
+                    title: format!("[{}] {}", rec.source_id, rec.canonical_id),
+                    tier: EvidenceTier::Primary,
+                    read_depth: ReadDepth::SnippetOnly,
+                    line_range: Some((1, 1)),
+                    total_lines: 1,
+                    content,
+                    vault_zone: None,
+                    vault_status: None,
+                    wikilinks: Vec::new(),
+                    backlinks: Vec::new(),
+                    extracted_leads: Vec::new(),
+                    metadata: serde_json::json!({
+                        "l0": rec.to_metadata_json(true),
+                    }),
+                    published_at: None,
+                    updated_at: None,
+                    observed_at: now_rfc3339(),
+                });
+            }
+
+            let rec = l0::recognize_url_for_open(loc, self.allow_loopback_http)
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            let effective_url = rec.fetch_url.clone();
+            let public_locator = rec.canonical_url.clone();
+            let sanitized_l0 = rec.to_metadata_json(false);
+
+            let mut upstream_errors: Vec<String> = Vec::new();
+            if effective_url.contains("github.com/")
+                || effective_url.contains("raw.githubusercontent.com/")
+            {
+                if let Some(gh) = self.get("github") {
+                    match gh.open(&effective_url, line_range).await {
+                        Ok(res) => {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                        }
+                        Err(e) => upstream_errors.push(format!("github: {}", e)),
+                    }
+                }
+            }
+            if academic::AcademicAdapter::is_academic_locator(&effective_url) {
+                if let Some(ac) = self.get("academic") {
+                    if let Ok(res) = ac.open(&effective_url, line_range).await {
+                        return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                    }
+                }
+            }
+
+            // Vertical social & $0 public extractors
+            match rec.source_id.as_str() {
+                "x" => {
+                    match self.x_public.open_x(&rec, &opts).await {
+                        Ok(res) => return Ok(res),
+                        Err(e) => upstream_errors.push(format!("x_public: {}", e)),
+                    }
+                    if let Some(mx) = self.get("monid:x") {
+                        match mx.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(
+                                    res,
+                                    &public_locator,
+                                    &sanitized_l0,
+                                ));
+                            }
+                            Err(e) => upstream_errors.push(format!("monid:x: {}", e)),
+                        }
+                    }
+                }
+                "bilibili" => {
+                    match self.bilibili_public.open_bilibili(&rec, &opts).await {
+                        Ok(res) => return Ok(res),
+                        Err(e) => upstream_errors.push(format!("bilibili_public: {}", e)),
+                    }
+                }
+                "reddit" => {
+                    let reddit_loc = if composio::ComposioRedditAdapter::is_reddit_post_locator(loc)
+                    {
+                        strip_sensitive_query(loc)
+                    } else {
+                        effective_url.clone()
+                    };
+                    if composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
+                        if let Some(reddit) = self.get("composio:reddit") {
+                            match reddit.open(&reddit_loc, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
+                            }
+                        }
+                    }
+                    if let Some(mr) = self.get("monid:reddit") {
+                        let mr_target = if composio::ComposioRedditAdapter::is_reddit_post_locator(
+                            &reddit_loc,
+                        ) {
+                            reddit_loc.as_str()
+                        } else {
+                            effective_url.as_str()
+                        };
+                        match mr.open(mr_target, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(
+                                    res,
+                                    &public_locator,
+                                    &sanitized_l0,
+                                ));
+                            }
+                            Err(e) => upstream_errors.push(format!("monid:reddit: {}", e)),
+                        }
+                    }
+                    if composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
+                        if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
+                            match tikhub_reddit.open(&reddit_loc, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
+                            }
+                        }
+                    }
+                }
+                "youtube" => {
+                    if let Some(my) = self.get("monid:youtube") {
+                        match my.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(
+                                    res,
+                                    &public_locator,
+                                    &sanitized_l0,
+                                ));
+                            }
+                            Err(e) => upstream_errors.push(format!("monid:youtube: {}", e)),
+                        }
+                    }
+                }
+                "tiktok" => {
+                    if let Some(mt) = self.get("monid:tiktok") {
+                        match mt.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(
+                                    res,
+                                    &public_locator,
+                                    &sanitized_l0,
+                                ));
+                            }
+                            Err(e) => upstream_errors.push(format!("monid:tiktok: {}", e)),
+                        }
+                    }
+                }
+                "instagram" => {
+                    if let Some(mi) = self.get("monid:instagram") {
+                        match mi.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(
+                                    res,
+                                    &public_locator,
+                                    &sanitized_l0,
+                                ));
+                            }
+                            Err(e) => upstream_errors.push(format!("monid:instagram: {}", e)),
+                        }
+                    }
+                }
+                _ => {
+                    // Preserve legacy Reddit locator detection (including loopback mock URLs)
+                    if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
+                        let safe_loc = strip_sensitive_query(loc);
+                        if let Some(reddit) = self.get("composio:reddit") {
+                            match reddit.open(&safe_loc, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
+                            }
+                        }
+                        if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
+                            match tikhub_reddit.open(&safe_loc, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
+                            }
+                        }
+                    } else if let Some(monid_id) =
+                        detect_social_profile_adapter_id(&effective_url)
+                    {
+                        if let Some(adapter) = self.get(monid_id) {
+                            match adapter.open(&effective_url, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("{}: {}", monid_id, e)),
+                            }
+                        }
+                    }
+                }
+            }
+
+            return match self.open_http_waterfall(&effective_url, &opts).await {
+                Ok(res) => Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0)),
                 Err(http_err) => {
+                    if http_err
+                        .downcast_ref::<web_extract::CaptchaRequiredError>()
+                        .is_some()
+                        || l0::is_ssrf_error(&http_err)
+                    {
+                        return Err(http_err);
+                    }
                     if upstream_errors.is_empty() {
                         Err(http_err)
                     } else {
@@ -527,13 +914,7 @@ impl SourceRegistry {
                 }
             };
         }
-        if !upstream_errors.is_empty() {
-            return Err(anyhow!(
-                "failed to open '{}'; upstream errors: {}",
-                locator,
-                upstream_errors.join(" | ")
-            ));
-        }
+
         // Fallback: try obsidian relative path
         if let Some(obs) = self.get("obsidian_qmd") {
             return obs.open(loc, line_range).await;
@@ -541,99 +922,200 @@ impl SourceRegistry {
         Err(anyhow!("unsupported locator '{}'", locator))
     }
 
-    /// 3-stage web page reader waterfall:
+    async fn fetch_stage1_http(&self, url: &str) -> Result<(reqwest::StatusCode, String, String, String)> {
+        if self.allow_loopback_http && l0::is_loopback_literal(url) {
+            let resp = self.http.get(url).send().await?;
+            let status = resp.status();
+            let final_url = resp.url().to_string();
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let raw = resp.text().await.unwrap_or_default();
+            return Ok((status, final_url, ct, raw));
+        }
+
+        // SSRF-validated hop-by-hop HTTP fetch (max 8 hops, DNS+TUN checked on every hop)
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        let mut current = url.to_string();
+        for hop in 0..=8 {
+            l0::validate_public_url(&current, true)
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            let resp = client.get(&current).send().await?;
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop == 8 {
+                    anyhow::bail!("too many HTTP redirects (> 8)");
+                }
+                let loc_hdr = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow!("redirect missing Location header"))?;
+                let base = url::Url::parse(&current)?;
+                let next = base.join(loc_hdr)?.to_string();
+                l0::validate_public_url(&next, true)
+                    .await
+                    .map_err(|e| anyhow!("{}", e))?;
+                current = next;
+                continue;
+            }
+            let final_url = resp.url().to_string();
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let raw = resp.text().await.unwrap_or_default();
+            return Ok((status, final_url, ct, raw));
+        }
+        unreachable!()
+    }
+
+    /// 4-stage web page reader waterfall:
     ///   - Stage 1: direct HTTP fetch (plain-text/Markdown returned untouched whenever non-empty;
+    ///     verification walls abort fail-closed immediately via `CaptchaRequiredError`;
     ///     HTML immediate success if cleaned text >= 240 chars, keep fallback if >= 180 chars)
+    ///   - Stage 1.5: `$0` `monid:tinyfish /free/fetch` ONLY when Stage 1 failed or `< 180` chars
+    ///     and no verification wall was detected
     ///   - Stage 2: paid `exa` `/contents` (`ExaDirectAdapter::open()`)
     ///   - Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
-    ///     Stages 1 & 2 failed or yielded insufficient content (< 180 chars)
-    async fn open_http_or_exa(
+    ///     Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars)
+    async fn open_http_waterfall(
         &self,
         url: &str,
-        line_range: Option<(usize, usize)>,
+        opts: &OpenOptions,
     ) -> Result<OpenResponse> {
+        let line_range = opts.line_range;
         let mut http_fallback: Option<OpenResponse> = None;
 
         // Stage 1: Direct HTTP fetch (fast & zero extra quota)
-        if let Ok(resp) = self.http.get(url).send().await {
-            if resp.status().is_success() {
-                let final_url = resp.url().to_string();
-                let content_type_header = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
+        match self.fetch_stage1_http(url).await {
+            Ok((status, final_url, content_type_header, raw)) => {
                 let mime = content_type_header
                     .split(';')
                     .next()
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                let raw = resp.text().await.unwrap_or_default();
 
-                if is_plain_text_or_markdown_response(&mime, url, &final_url, &raw) {
-                    let text = raw.replace("\r\n", "\n");
-                    if !text.trim().is_empty() {
-                        let title = extract_markdown_heading_title(&text)
-                            .unwrap_or_else(|| final_url.clone());
-                        let (sliced, actual_range, total_lines, depth) =
-                            slice_lines(&text, line_range, 160);
-                        return Ok(OpenResponse {
-                            locator: url.to_string(),
-                            canonical_key: canonicalize_locator(url),
-                            source: "http_fetch".to_string(),
-                            title,
-                            tier: EvidenceTier::Primary,
-                            read_depth: depth,
-                            line_range: Some(actual_range),
-                            total_lines,
-                            content: sliced,
-                            vault_zone: None,
-                            vault_status: None,
-                            wikilinks: Vec::new(),
-                            backlinks: Vec::new(),
-                            extracted_leads: Vec::new(),
-                            metadata: serde_json::json!({
-                                "content_type": if mime.is_empty() { "text/plain" } else { mime.as_str() },
-                                "plain_text": true
-                            }),
-                            published_at: None,
-                            updated_at: None,
-                            observed_at: now_rfc3339(),
-                        });
+                if web_extract::is_plain_text_or_markdown_response(&mime, url, &final_url, &raw) {
+                    if status.is_success() {
+                        let text = raw.replace("\r\n", "\n");
+                        if !text.trim().is_empty() {
+                            let title = web_extract::extract_markdown_heading_title(&text)
+                                .unwrap_or_else(|| final_url.clone());
+                            let (sliced, actual_range, total_lines, depth) =
+                                slice_lines(&text, line_range, 160);
+                            return Ok(OpenResponse {
+                                locator: url.to_string(),
+                                canonical_key: canonicalize_locator(url),
+                                source: "http_fetch".to_string(),
+                                title,
+                                tier: EvidenceTier::Primary,
+                                read_depth: depth,
+                                line_range: Some(actual_range),
+                                total_lines,
+                                content: sliced,
+                                vault_zone: None,
+                                vault_status: None,
+                                wikilinks: Vec::new(),
+                                backlinks: Vec::new(),
+                                extracted_leads: Vec::new(),
+                                metadata: serde_json::json!({
+                                    "content_type": if mime.is_empty() { "text/plain" } else { mime.as_str() },
+                                    "plain_text": true
+                                }),
+                                published_at: None,
+                                updated_at: None,
+                                observed_at: now_rfc3339(),
+                            });
+                        }
                     }
                 } else {
-                    let title = extract_html_title(&raw).unwrap_or_else(|| final_url.clone());
-                    let text = html_to_clean_text(&raw);
-                    if text.len() >= 180 {
-                        let (sliced, actual_range, total_lines, depth) =
-                            slice_lines(&text, line_range, 160);
-                        let opened = OpenResponse {
-                            locator: url.to_string(),
-                            canonical_key: canonicalize_locator(url),
-                            source: "http_fetch".to_string(),
-                            title,
-                            tier: EvidenceTier::Primary,
-                            read_depth: depth,
-                            line_range: Some(actual_range),
-                            total_lines,
-                            content: sliced,
-                            vault_zone: None,
-                            vault_status: None,
-                            wikilinks: Vec::new(),
-                            backlinks: Vec::new(),
-                            extracted_leads: Vec::new(),
-                            metadata: serde_json::Value::Null,
-                            published_at: None,
-                            updated_at: None,
-                            observed_at: now_rfc3339(),
-                        };
-                        if text.len() >= 240 {
-                            return Ok(opened);
-                        }
-                        http_fallback = Some(opened);
+                    // Fail-closed circuit breaker: abort immediately on WeChat / Cloudflare / CAPTCHA walls!
+                    if let Some(captcha_err) =
+                        web_extract::detect_verification_wall(&raw, &final_url, status.as_u16())
+                    {
+                        return Err(captcha_err.into());
                     }
+
+                    if status.is_success() {
+                        let doc = web_extract::extract_web_document(&raw, &final_url).await;
+                        let title = if doc.title.trim().is_empty() {
+                            final_url.clone()
+                        } else {
+                            doc.title
+                        };
+                        let text = doc.content;
+                        if text.chars().count() >= 180 {
+                            let (sliced, actual_range, total_lines, depth) =
+                                slice_lines(&text, line_range, 160);
+                            let mut meta = serde_json::json!({
+                                "extractor": doc.extractor,
+                            });
+                            if let Some(ref author) = doc.author {
+                                meta["author"] = serde_json::json!(author);
+                            }
+                            let opened = OpenResponse {
+                                locator: url.to_string(),
+                                canonical_key: canonicalize_locator(url),
+                                source: "http_fetch".to_string(),
+                                title,
+                                tier: EvidenceTier::Primary,
+                                read_depth: depth,
+                                line_range: Some(actual_range),
+                                total_lines,
+                                content: sliced,
+                                vault_zone: None,
+                                vault_status: None,
+                                wikilinks: Vec::new(),
+                                backlinks: Vec::new(),
+                                extracted_leads: Vec::new(),
+                                metadata: meta,
+                                published_at: doc.published_at,
+                                updated_at: None,
+                                observed_at: now_rfc3339(),
+                            };
+                            if text.chars().count() >= 240 {
+                                return Ok(opened);
+                            }
+                            http_fallback = Some(opened);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if l0::is_ssrf_error(&e) {
+                    return Err(e);
+                }
+            }
+        }
+
+        // Stage 1.5: $0 Monid `tinyfish /free/fetch` ONLY when Stage 1 failed or yielded < 180 chars
+        let mut tinyfish_fallback: Option<OpenResponse> = None;
+        if http_fallback.is_none() && self.monid.has_api_key().await {
+            let tf_policy = monid::MonidExecutionPolicy::free_only();
+            if let Ok(tf_resp) = self.monid.tinyfish_fetch(url, line_range, &tf_policy).await {
+                if let Some(captcha_err) =
+                    web_extract::detect_verification_wall(&tf_resp.content, url, 200)
+                {
+                    return Err(captcha_err.into());
+                }
+                if tf_resp.content.trim().chars().count() >= 180 {
+                    return Ok(tf_resp);
+                }
+                if !tf_resp.content.trim().is_empty() {
+                    tinyfish_fallback = Some(tf_resp);
                 }
             }
         }
@@ -642,7 +1124,7 @@ impl SourceRegistry {
         let mut exa_fallback: Option<OpenResponse> = None;
         if let Some(exa) = self.get("exa") {
             if let Ok(exa_resp) = exa.open(url, line_range).await {
-                if exa_resp.content.trim().len() >= 180 {
+                if exa_resp.content.trim().chars().count() >= 180 {
                     return Ok(exa_resp);
                 }
                 if !exa_resp.content.trim().is_empty() {
@@ -657,18 +1139,64 @@ impl SourceRegistry {
         }
 
         // Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
-        // Stages 1 & 2 failed or yielded insufficient content (< 180 chars).
+        // Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars).
         if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
             if !fc_resp.content.trim().is_empty() {
                 return Ok(fc_resp);
             }
         }
 
+        if let Some(fb) = tinyfish_fallback {
+            return Ok(fb);
+        }
         if let Some(fb) = exa_fallback {
             return Ok(fb);
         }
         Err(anyhow!("failed to fetch primary document at {}", url))
     }
+}
+
+fn finalize_http_open_response(
+    mut resp: OpenResponse,
+    public_locator: &str,
+    sanitized_l0: &serde_json::Value,
+) -> OpenResponse {
+    let safe_loc = strip_sensitive_query(public_locator);
+    resp.locator = safe_loc.clone();
+    resp.canonical_key = canonicalize_locator(&safe_loc);
+    let mut meta = if resp.metadata.is_object() {
+        resp.metadata
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(obj) = meta.as_object_mut() {
+        obj.entry("l0".to_string())
+            .or_insert_with(|| sanitized_l0.clone());
+    }
+    resp.metadata = meta;
+    resp
+}
+
+fn detect_social_profile_adapter_id(raw_url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let bare = host.strip_prefix("www.").unwrap_or(&host);
+    if matches!(bare, "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com") {
+        return Some("monid:x");
+    }
+    if bare == "reddit.com" || bare.ends_with(".reddit.com") {
+        return Some("monid:reddit");
+    }
+    if matches!(bare, "youtube.com" | "m.youtube.com" | "music.youtube.com") {
+        return Some("monid:youtube");
+    }
+    if bare == "tiktok.com" || bare == "m.tiktok.com" {
+        return Some("monid:tiktok");
+    }
+    if bare == "instagram.com" || bare == "instagr.am" {
+        return Some("monid:instagram");
+    }
+    None
 }
 
 pub fn slice_lines(
@@ -692,121 +1220,6 @@ pub fn slice_lines(
         ReadDepth::PartialWindow
     };
     (sliced, (start_1, end_1), total, depth)
-}
-
-pub fn extract_html_title(html: &str) -> Option<String> {
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TITLE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
-    re.captures(html)
-        .and_then(|c| c.get(1))
-        .map(|m| collapse_ws(m.as_str()))
-        .filter(|s| !s.is_empty())
-}
-
-fn looks_like_html_document(raw: &str) -> bool {
-    let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let prefix: String = trimmed
-        .chars()
-        .take(32)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
-}
-
-fn has_plain_text_url_extension(url: &str) -> bool {
-    const PLAIN_EXTS: &[&str] = &[
-        ".md",
-        ".markdown",
-        ".txt",
-        ".rst",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".json",
-        ".rs",
-        ".py",
-        ".sh",
-        ".patch",
-    ];
-    let path = url::Url::parse(url)
-        .map(|u| u.path().to_ascii_lowercase())
-        .unwrap_or_else(|_| {
-            url.split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        });
-    PLAIN_EXTS.iter().any(|ext| path.ends_with(ext))
-}
-
-fn is_plain_text_or_markdown_response(
-    mime: &str,
-    requested_url: &str,
-    final_url: &str,
-    raw: &str,
-) -> bool {
-    if looks_like_html_document(raw) {
-        return false;
-    }
-    let is_plain_mime = matches!(mime, "text/plain" | "text/markdown" | "text/x-markdown");
-    is_plain_mime
-        || has_plain_text_url_extension(final_url)
-        || has_plain_text_url_extension(requested_url)
-}
-
-fn extract_markdown_heading_title(text: &str) -> Option<String> {
-    let mut in_fence = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence {
-            if let Some(rest) = trimmed.strip_prefix("# ") {
-                let title = rest.trim();
-                if !title.is_empty() {
-                    return Some(title.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-pub fn html_to_clean_text(html: &str) -> String {
-    static RE_SCRIPT: OnceLock<Regex> = OnceLock::new();
-    static RE_STYLE: OnceLock<Regex> = OnceLock::new();
-    static RE_BLOCK: OnceLock<Regex> = OnceLock::new();
-    static RE_TAG: OnceLock<Regex> = OnceLock::new();
-
-    let re_script = RE_SCRIPT.get_or_init(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
-    let re_style = RE_STYLE.get_or_init(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap());
-    let re_block = RE_BLOCK.get_or_init(|| Regex::new(r"(?i)</?(p|div|br|li|h[1-6]|tr|section|article|pre|blockquote)[^>]*>").unwrap());
-    let re_tag = RE_TAG.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
-
-    let no_script = re_script.replace_all(html, " ");
-    let no_style = re_style.replace_all(&no_script, " ");
-    let with_breaks = re_block.replace_all(&no_style, "\n");
-    let stripped = re_tag.replace_all(&with_breaks, " ");
-    let decoded = stripped
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
-
-    decoded
-        .lines()
-        .map(collapse_ws)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Scans full raw text (prior to line-window truncation) for `https://github.com/<owner>/<repo>`
@@ -1093,7 +1506,9 @@ mod tests {
     async fn test_open_locator_reddit_fallback_chain() {
         let secrets = SecretStore::from_in_memory(HashMap::new());
         let remote = RemoteHubClient::disabled(secrets.clone());
-        let mut reg = SourceRegistry::with_remote_hub(secrets.clone(), HashMap::new(), remote);
+        let mut reg =
+            SourceRegistry::with_remote_hub(secrets.clone(), HashMap::new(), remote)
+                .with_allow_loopback_http(true);
 
         // Case 1: composio:reddit fails -> tikhub-reddit succeeds
         let c_fail: Arc<dyn SourceAdapter> =

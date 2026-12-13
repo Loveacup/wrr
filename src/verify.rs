@@ -10,18 +10,21 @@ use crate::session::{
 use crate::sources::academic::AcademicAdapter;
 use crate::sources::linear::LinearAdapter;
 use crate::sources::packages::PackagesAdapter;
-use crate::sources::SourceRegistry;
+use crate::sources::monid::{
+    parse_explicit_monid_endpoint, MonidDynamicEndpointAdapter, MonidExecutionPolicy,
+};
+use crate::sources::{SourceAdapter, SourceRegistry};
 use crate::telemetry::{classify_error, record_operation, record_operation_to};
 use crate::types::{
-    canonicalize_locator, CitationEntry, DeliveryMode, EvidenceItem, EvidenceTier, FaultClass,
-    HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth,
+    canonicalize_locator, strip_sensitive_query, CitationEntry, DeliveryMode, EvidenceItem,
+    EvidenceTier, FaultClass, HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth,
 };
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -35,6 +38,25 @@ pub struct QueryOptions {
     pub delivery_mode: DeliveryMode,
     pub explicit_sources: Option<Vec<String>>,
     pub max_hops: usize,
+    pub allow_paid_monid: bool,
+    pub max_monid_usd: f64,
+}
+
+impl Default for QueryOptions {
+    fn default() -> Self {
+        Self {
+            question: String::new(),
+            context: None,
+            session_id: None,
+            steering: None,
+            judge_mode: JudgeMode::Auto,
+            delivery_mode: DeliveryMode::Auto,
+            explicit_sources: None,
+            max_hops: 3,
+            allow_paid_monid: false,
+            max_monid_usd: 0.05,
+        }
+    }
 }
 
 /// Pure marginal-gain early-stop circuit breaker:
@@ -560,6 +582,139 @@ impl ResearchEngine {
             return Ok(resp);
         }
 
+        // Pre-flight explicit Monid endpoint inspection & HeavyActionGate (zero silent spend)
+        let mut explicit_monid_adapters: HashMap<String, Arc<dyn SourceAdapter>> = HashMap::new();
+        if let Some(ref explicit) = opts.explicit_sources {
+            let mut paid_specs: Vec<(String, String, String, f64)> = Vec::new();
+            let mut total_estimated_usd = 0.0_f64;
+            let mut candidate_specs: Vec<(String, String, String)> = Vec::new();
+
+            for raw_spec in explicit {
+                if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(raw_spec) {
+                    let meta = self
+                        .sources
+                        .monid()
+                        .inspect_endpoint(&provider, &endpoint)
+                        .await?;
+                    total_estimated_usd += meta.price_usd.max(0.0);
+                    if !meta.is_strictly_free() {
+                        paid_specs.push((
+                            raw_spec.trim().to_string(),
+                            provider.clone(),
+                            endpoint.clone(),
+                            meta.price_usd,
+                        ));
+                    }
+                    candidate_specs.push((raw_spec.trim().to_string(), provider, endpoint));
+                }
+            }
+
+            let exceeds_budget = !opts.max_monid_usd.is_finite()
+                || opts.max_monid_usd < 0.0
+                || total_estimated_usd > opts.max_monid_usd;
+
+            if !paid_specs.is_empty() && (!opts.allow_paid_monid || exceeds_budget) {
+                let balance_str = match self.sources.monid().get_balance().await {
+                    Ok(b) => format!("${:.4} {}", b.balance_usd, b.currency),
+                    Err(_) => "unavailable".to_string(),
+                };
+                let endpoints_summary: Vec<String> = paid_specs
+                    .iter()
+                    .map(|(_, p, e, price)| format!("{}:{} (${:.5}/call)", p, e, price))
+                    .collect();
+                let cp = HostCheckpoint::HeavyActionGate {
+                    action: format!(
+                        "Paid Monid endpoint authorization required: {}",
+                        endpoints_summary.join(", ")
+                    ),
+                    estimated_scope: format!(
+                        "estimated_total=${:.5} USD, max_monid_usd=${:.5} USD, wallet_balance={}",
+                        total_estimated_usd, opts.max_monid_usd, balance_str
+                    ),
+                    rationale: if !opts.allow_paid_monid {
+                        "Paid Monid endpoints are fail-closed by default; pass --allow-paid-monid within --max-monid-usd (and confirm via --steering) to execute."
+                            .to_string()
+                    } else {
+                        "Estimated Monid call cost exceeds --max-monid-usd cap; raise --max-monid-usd (and confirm via --steering) to execute."
+                            .to_string()
+                    },
+                };
+                if let Some(ref mut emit) = emitter {
+                    emit(json!({
+                        "event": "checkpoint",
+                        "hop": 0,
+                        "checkpoint": cp
+                    }));
+                }
+                let ledger_path = self
+                    .save_session_ledger(&mut ledger)?
+                    .to_string_lossy()
+                    .to_string();
+                let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
+                let resp = QueryResponse {
+                    session_id,
+                    status: "checkpoint".to_string(),
+                    question: opts.question,
+                    context: opts.context,
+                    steering: opts.steering,
+                    judge_mode: opts.judge_mode.as_str().to_string(),
+                    delivery_mode: opts.delivery_mode.as_str().to_string(),
+                    sources_used,
+                    hops_executed: 0,
+                    max_hops: effective_max_hops,
+                    summary: format!(
+                        "Paused at HostCheckpoint (HeavyActionGate) before running paid Monid endpoint(s): {} (wallet_balance={}).",
+                        endpoints_summary.join(", "),
+                        balance_str
+                    ),
+                    judgment: JudgmentSummary {
+                        backend_used: self.router.mode.as_str().to_string(),
+                        planner_used: "none".to_string(),
+                        screening: "none".to_string(),
+                        answerable: None,
+                        sufficient: false,
+                        sufficiency: None,
+                        dropped_injection_ids: Vec::new(),
+                        independent_primary_families: ledger.independent_primary_families(),
+                        scout_lead_count: 0,
+                        early_stop_reason: Some("monid_paid_heavy_action_gate".to_string()),
+                        rationale: "Paid Monid endpoint blocked pending explicit --allow-paid-monid authorization".to_string(),
+                    },
+                    citations: Vec::new(),
+                    evidence: ledger.evidence_items,
+                    open_gaps: ledger.open_gaps,
+                    counter_evidence_checked: ledger.counter_evidence_checked,
+                    checkpoint: Some(cp),
+                    hop_trace: ledger.hop_trace,
+                    ledger_path,
+                };
+                if let Some(ref mut emit) = emitter {
+                    emit(json!({
+                        "event": "final_report",
+                        "preliminary_unverified": false,
+                        "report": resp
+                    }));
+                }
+                return Ok(resp);
+            }
+
+            let policy = MonidExecutionPolicy {
+                allow_paid: opts.allow_paid_monid,
+                max_usd: opts.max_monid_usd,
+            };
+            for (raw_spec, provider, endpoint) in candidate_specs {
+                let adapter: Arc<dyn SourceAdapter> = Arc::new(MonidDynamicEndpointAdapter::new(
+                    self.sources.monid().clone(),
+                    provider,
+                    endpoint,
+                    policy,
+                ));
+                let norm_id = adapter.id().to_string();
+                explicit_monid_adapters.insert(raw_spec, adapter.clone());
+                explicit_monid_adapters.insert(norm_id, adapter);
+            }
+        }
+
         let all_descriptors = self.sources.descriptors_resolved().await;
         let mut last_judge_backend = self.router.mode.as_str().to_string();
         let mut last_planner_backend = "heuristic".to_string();
@@ -584,7 +739,10 @@ impl ResearchEngine {
                 if let Some(ref explicit) = opts.explicit_sources {
                     explicit
                         .iter()
-                        .filter(|id| self.sources.get(id).is_some())
+                        .filter(|id| {
+                            self.sources.get(id).is_some()
+                                || explicit_monid_adapters.contains_key(id.as_str())
+                        })
                         .cloned()
                         .collect()
                 } else {
@@ -665,11 +823,24 @@ impl ResearchEngine {
                 }
             }
 
-            let selected_descs: Vec<SourceDescriptor> = all_descriptors
+            let mut selected_descs: Vec<SourceDescriptor> = all_descriptors
                 .iter()
                 .filter(|d| selected_source_ids.contains(&d.id))
                 .cloned()
                 .collect();
+            for id in &selected_source_ids {
+                if !selected_descs.iter().any(|d| &d.id == id) {
+                    if let Some(adapter) = explicit_monid_adapters.get(id) {
+                        selected_descs.push(SourceDescriptor {
+                            id: id.clone(),
+                            display_name: adapter.display_name().to_string(),
+                            dialect_hint: adapter.dialect_hint().to_string(),
+                            is_scout: adapter.is_scout(),
+                            health: crate::types::HealthStatus::Ok,
+                        });
+                    }
+                }
+            }
 
             // 2. Plan dialect queries via decoupled QueryPlanner
             let dialect_queries: BTreeMap<String, Vec<String>> = if hop == 1 {
@@ -721,7 +892,11 @@ impl ResearchEngine {
             // 3. Concurrent source search fan-out with timeout + sanitized telemetry recording
             let mut search_futs = Vec::new();
             for (src_id, qs) in &dialect_queries {
-                if let Some(adapter) = self.sources.get(src_id) {
+                if let Some(adapter) = self
+                    .sources
+                    .get(src_id)
+                    .or_else(|| explicit_monid_adapters.get(src_id).cloned())
+                {
                     for q in qs.iter().take(1) {
                         ledger.record_query(q);
                         let q_owned = q.clone();
@@ -908,6 +1083,14 @@ impl ResearchEngine {
                         json!({})
                     };
                     if let Some(obj) = meta.as_object_mut() {
+                        if let Some(l0_obj) = obj.get_mut("l0").and_then(|v| v.as_object_mut()) {
+                            if let Some(fu) = l0_obj.get("fetch_url").and_then(|v| v.as_str()).map(String::from) {
+                                l0_obj.insert("fetch_url".to_string(), json!(strip_sensitive_query(&fu)));
+                            }
+                            if let Some(rf) = l0_obj.get("resolved_from").and_then(|v| v.as_str()).map(String::from) {
+                                l0_obj.insert("resolved_from".to_string(), json!(strip_sensitive_query(&rf)));
+                            }
+                        }
                         obj.insert("upgraded_via_open".to_string(), json!(true));
                         obj.insert("line_range".to_string(), json!(opened.line_range));
                         obj.insert("total_lines".to_string(), json!(opened.total_lines));

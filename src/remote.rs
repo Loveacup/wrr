@@ -2,7 +2,7 @@ use crate::profile::resolved_remote_serve_urls;
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
-    OpenResponse, QueryResponse,
+    OpenOptions, OpenResponse, QueryResponse,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
@@ -36,6 +36,10 @@ pub struct RemoteQueryRequest {
     pub sources: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_hops: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_paid_monid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_monid_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,20 +241,51 @@ impl RemoteHubClient {
         locator: &str,
         lines: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
+        self.open_with_options(
+            locator,
+            &OpenOptions {
+                line_range: lines,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn open_with_options(
+        &self,
+        locator: &str,
+        opts: &OpenOptions,
+    ) -> Result<OpenResponse> {
         let (hub, _) = self
             .probe_reachable_hub()
             .await
             .map_err(|e| anyhow!("{}", e))?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let url = format!("{}/v1/open", hub);
+        let mut body_obj = serde_json::Map::new();
+        body_obj.insert("locator".to_string(), json!(locator));
+        body_obj.insert("lines".to_string(), json!(opts.line_range));
+        if opts.l0_only {
+            body_obj.insert("l0_only".to_string(), json!(true));
+        }
+        if opts.depth != crate::types::OpenDepth::Standard {
+            body_obj.insert("depth".to_string(), json!(opts.depth.as_str()));
+        }
+        if let Some(ref layers) = opts.layers {
+            body_obj.insert("layers".to_string(), json!(layers));
+        }
+        if let Some(ref sid) = opts.source_status_id {
+            body_obj.insert("source_status_id".to_string(), json!(sid));
+        }
+        if opts.allow_paid_monid {
+            body_obj.insert("allow_paid_monid".to_string(), json!(true));
+            body_obj.insert("max_monid_usd".to_string(), json!(opts.max_monid_usd));
+        }
         let mut req = self
             .rpc_client
             .post(&url)
             .header("X-WRR-Hop", "1")
-            .json(&json!({
-                "locator": locator,
-                "lines": lines,
-            }));
+            .json(&serde_json::Value::Object(body_obj));
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
@@ -303,6 +338,8 @@ impl RemoteHubClient {
             mode: Some("fast".to_string()),
             sources: Some(vec![source_id.to_string()]),
             max_hops: Some(1),
+            allow_paid_monid: None,
+            max_monid_usd: None,
         };
         let resp = self.query(&payload).await?;
         Ok(map_remote_query_response_to_evidence(

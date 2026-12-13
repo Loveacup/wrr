@@ -113,6 +113,52 @@ pub fn enforce_exa_primary_priority(
     *selected = deduped;
 }
 
+/// Drops `open_fallback`-only adapters (`monid:tinyfish_fetch`, `composio:firecrawl`) and
+/// prevents any LLM or heuristic router from blindly fanning out shared-quota Monid `sft`
+/// channels (`monid:x`, `monid:reddit`, `monid:youtube`, `monid:tiktok`, `monid:instagram`,
+/// `monid:linkedin`) when the query/context does not explicitly name the target platform or domain.
+pub fn filter_unrequested_monid_fanout(
+    question: &str,
+    context: Option<&str>,
+    selected: &mut Vec<String>,
+) {
+    let combined = format!("{} {}", question, context.unwrap_or("")).to_ascii_lowercase();
+    let allow_x = combined.contains("twitter")
+        || combined.contains("x.com")
+        || combined.contains("推特")
+        || combined.contains("tweet")
+        || combined.contains("fxtwitter");
+    let allow_reddit = combined.contains("reddit")
+        || combined.contains("subreddit")
+        || combined.contains("r/")
+        || combined.contains("redd.it")
+        || combined.contains("discussion")
+        || combined.contains("社区讨论");
+    let allow_youtube = combined.contains("youtube")
+        || combined.contains("youtu.be")
+        || combined.contains("youtuber")
+        || combined.contains("conference talk")
+        || combined.contains("video demo");
+    let allow_tiktok = combined.contains("tiktok")
+        || combined.contains("vm.tiktok.com")
+        || combined.contains("vt.tiktok.com");
+    let allow_instagram = combined.contains("instagram")
+        || combined.contains("instagr.am")
+        || combined.contains("reels");
+    let allow_linkedin = combined.contains("linkedin") || combined.contains("领英");
+
+    selected.retain(|id| match id.as_str() {
+        "monid:tinyfish_fetch" | "composio:firecrawl" => false,
+        "monid:x" => allow_x,
+        "monid:reddit" => allow_reddit,
+        "monid:youtube" => allow_youtube,
+        "monid:tiktok" => allow_tiktok,
+        "monid:instagram" => allow_instagram,
+        "monid:linkedin" => allow_linkedin,
+        _ => true,
+    });
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceSelection {
     pub backend: String,
@@ -326,6 +372,7 @@ impl DecisionRouter {
         }
         for judge in self.ordered_judges_for_stage("select_sources") {
             if let Ok(mut sel) = judge.select_sources(question, context, available).await {
+                filter_unrequested_monid_fanout(question, context, &mut sel.selected_sources);
                 if !sel.selected_sources.is_empty() {
                     enforce_exa_primary_priority(&mut sel.selected_sources, available);
                     return sel;
@@ -337,6 +384,7 @@ impl DecisionRouter {
             .select_sources(question, context, available)
             .await
             .unwrap();
+        filter_unrequested_monid_fanout(question, context, &mut sel.selected_sources);
         enforce_exa_primary_priority(&mut sel.selected_sources, available);
         sel
     }

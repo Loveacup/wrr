@@ -2,7 +2,8 @@ use crate::decision::JudgeMode;
 use crate::doctor::{load_cached_doctor_report, run_doctor};
 use crate::profile::load_profile;
 use crate::secrets::SecretStore;
-use crate::types::DeliveryMode;
+use crate::sources::web_extract::CaptchaRequiredError;
+use crate::types::{DeliveryMode, OpenDepth, OpenOptions};
 use crate::verify::{QueryOptions, ResearchEngine};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -106,6 +107,10 @@ struct ServeQueryPayload {
     sources: Option<Vec<String>>,
     #[serde(default)]
     max_hops: Option<usize>,
+    #[serde(default)]
+    allow_paid_monid: Option<bool>,
+    #[serde(default)]
+    max_monid_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +118,18 @@ struct ServeOpenPayload {
     locator: String,
     #[serde(default)]
     lines: Option<(usize, usize)>,
+    #[serde(default)]
+    l0_only: Option<bool>,
+    #[serde(default)]
+    depth: Option<String>,
+    #[serde(default)]
+    layers: Option<Vec<String>>,
+    #[serde(default)]
+    source_status_id: Option<String>,
+    #[serde(default)]
+    allow_paid_monid: Option<bool>,
+    #[serde(default)]
+    max_monid_usd: Option<f64>,
 }
 
 pub async fn run_serve(bind_str: &str) -> Result<()> {
@@ -237,15 +254,49 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             }
         }
         ("POST", "/v1/open") => match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
-            Ok(payload) => match state
-                .engine
-                .sources()
-                .open_locator(&payload.locator, payload.lines)
-                .await
-            {
-                Ok(opened) => (200, "OK", serde_json::to_value(&opened).unwrap_or_default()),
-                Err(e) => (422, "Unprocessable Entity", json!({"error": e.to_string()})),
-            },
+            Ok(payload) => {
+                let parsed_depth = match payload.depth.as_deref() {
+                    Some(d) => match OpenDepth::from_str_cli(d) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            write_json_response(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &json!({"error": e.to_string()}),
+                            )
+                            .await?;
+                            drop(permit);
+                            return Ok(());
+                        }
+                    },
+                    None => None,
+                };
+                let open_opts = OpenOptions {
+                    line_range: payload.lines,
+                    l0_only: payload.l0_only.unwrap_or(false),
+                    depth: parsed_depth.unwrap_or(OpenDepth::Standard),
+                    layers: payload.layers,
+                    source_status_id: payload.source_status_id,
+                    allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                    max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
+                };
+                match state
+                    .engine
+                    .sources()
+                    .open_locator_with_options(&payload.locator, open_opts)
+                    .await
+                {
+                    Ok(opened) => (200, "OK", serde_json::to_value(&opened).unwrap_or_default()),
+                    Err(e) => {
+                        if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
+                            (422, "Unprocessable Entity", ce.to_error_json())
+                        } else {
+                            (422, "Unprocessable Entity", json!({"error": e.to_string()}))
+                        }
+                    }
+                }
+            }
             Err(e) => (
                 400,
                 "Bad Request",
@@ -283,6 +334,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     delivery_mode: dmode,
                     explicit_sources: payload.sources,
                     max_hops: payload.max_hops.unwrap_or(3),
+                    allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                    max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                 };
                 match eng_ref.run_query(opts).await {
                     Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),

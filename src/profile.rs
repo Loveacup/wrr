@@ -9,6 +9,8 @@ pub const DEFAULT_PUBLIC_HINDSIGHT_BANK: &str = "default";
 pub const DEFAULT_DEEPSEEK_ANTHROPIC_URL: &str = "https://api.deepseek.com/anthropic/v1/messages";
 pub const DEFAULT_GROK_RELAY_MODEL: &str = "grok-4.2";
 pub const DEFAULT_COMPOSIO_DISCOVERY_TTL_SECS: u64 = 900;
+pub const DEFAULT_MONID_API_BASE: &str = "https://api.monid.ai";
+pub const DEFAULT_MONID_DISCOVERY_TTL_SECS: u64 = 900;
 
 fn default_true() -> bool {
     true
@@ -83,6 +85,10 @@ pub struct ProfileConfig {
     pub composio_account_pins: BTreeMap<String, String>,
     #[serde(default)]
     pub composio_custom_sources: Vec<ComposioCustomSourceConfig>,
+    #[serde(default)]
+    pub monid_api_base: Option<String>,
+    #[serde(default)]
+    pub monid_discovery_ttl_secs: Option<u64>,
 }
 
 impl Default for ProfileConfig {
@@ -117,6 +123,8 @@ impl Default for ProfileConfig {
             composio_force_enable_toolkits: Vec::new(),
             composio_account_pins: BTreeMap::new(),
             composio_custom_sources: Vec::new(),
+            monid_api_base: None,
+            monid_discovery_ttl_secs: None,
         }
     }
 }
@@ -520,6 +528,27 @@ pub fn resolved_composio_account_pins() -> BTreeMap<String, String> {
 
 pub fn resolved_composio_custom_sources() -> Vec<ComposioCustomSourceConfig> {
     load_profile().composio_custom_sources
+}
+
+pub fn resolved_monid_api_base() -> String {
+    if let Some(v) = non_empty_env("MONID_API_BASE_URL") {
+        return v.trim_end_matches('/').to_string();
+    }
+    let profile = load_profile();
+    clean_opt(profile.monid_api_base)
+        .map(|v| v.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| DEFAULT_MONID_API_BASE.to_string())
+}
+
+pub fn resolved_monid_discovery_ttl_secs() -> u64 {
+    if let Some(v) = non_empty_env("WRR_MONID_DISCOVERY_TTL_SECS") {
+        if let Ok(parsed) = v.parse::<u64>() {
+            return parsed;
+        }
+    }
+    load_profile()
+        .monid_discovery_ttl_secs
+        .unwrap_or(DEFAULT_MONID_DISCOVERY_TTL_SECS)
 }
 
 fn default_platform_cache_dir() -> PathBuf {
