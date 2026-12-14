@@ -2,12 +2,12 @@ use crate::decision::google_decision::{
     build_decisions_request, GoogleNoulQuestion, GOOGLE_DECISIONS_ENDPOINT,
 };
 use crate::profile::{
-    is_source_disabled_in, resolved_disabled_sources,
+    is_source_disabled_in, is_source_family_disabled_in, resolved_disabled_sources,
     resolve_binary, resolve_orca_binary, resolved_deepseek_anthropic_url,
     resolved_grok_allow_opencli_fallback, resolved_grok_prefer_opencli, resolved_grok_relay_model,
     resolved_grok_relay_urls, resolved_local_judge_model, resolved_local_judge_url,
     resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
-    resolved_obsidian_vault_roots,
+    resolved_obsidian_isolation_enabled, resolved_obsidian_vault_roots,
 };
 use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
@@ -149,9 +149,11 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         gated(d, "hindsight", "optional_local", probe_hindsight(live, &lan_client)),
         gated(d, "x_public", "open_extractor", probe_x_public(live, &client)),
         gated(d, "bilibili_public", "open_extractor", probe_bilibili_public(live, &client)),
-        probe_composio(live, &secrets),
-        probe_monid(live, &secrets),
-        probe_mcporter(live),
+        // A family with any disabled member is probed offline only (no network); disabled IDs are
+        // then reported as disabled below.
+        probe_composio(live && !is_source_family_disabled_in(d, "composio"), &secrets),
+        probe_monid(live && !is_source_family_disabled_in(d, "monid"), &secrets),
+        probe_mcporter(live, d),
     );
 
     let mut channels = vec![
@@ -1703,7 +1705,15 @@ pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> Cha
         .find(|r| r.is_dir())
         .or_else(|| roots.first())
         .map(|r| r.to_string_lossy().to_string());
-    probe_obsidian_qmd_with_local(live, vault_root, resolve_binary("qmd"), remote_hub).await
+    // Isolation mode never falls back to (or probes) a remote hub for Obsidian.
+    let no_hub;
+    let hub = if resolved_obsidian_isolation_enabled() {
+        no_hub = RemoteHubClient::disabled(SecretStore::new());
+        &no_hub
+    } else {
+        remote_hub
+    };
+    probe_obsidian_qmd_with_local(live, vault_root, resolve_binary("qmd"), hub).await
 }
 
 pub async fn probe_github_with_base(
@@ -1903,12 +1913,12 @@ async fn probe_academic(live: bool, client: &reqwest::Client) -> ChannelHealth {
     }
 }
 
-async fn probe_mcporter(live: bool) -> Vec<ChannelHealth> {
+async fn probe_mcporter(live: bool, disabled: &[String]) -> Vec<ChannelHealth> {
     let bin = resolve_binary("mcporter");
     let catalog_path = resolved_mcporter_catalog_path();
     let catalog_str = catalog_path.to_string_lossy().to_string();
     let catalog_ok = catalog_path.is_file();
-    let targets = [
+    let all_targets = [
         "context7",
         "tikhub-xiaohongshu",
         "tikhub-bilibili",
@@ -1917,6 +1927,31 @@ async fn probe_mcporter(live: bool) -> Vec<ChannelHealth> {
         "tikhub-twitter",
         "tikhub-youtube",
     ];
+    // Disabled servers are never listed live; they are reported as disabled by `run_doctor`.
+    let mut out_disabled: Vec<ChannelHealth> = Vec::new();
+    let targets: Vec<&str> = all_targets
+        .iter()
+        .copied()
+        .filter(|id| {
+            let off = is_source_disabled_in(disabled, id);
+            if off {
+                out_disabled.push(disabled_channel(id, "primary_source"));
+            }
+            !off
+        })
+        .collect();
+    let mut out = probe_mcporter_targets(live, bin, catalog_str, catalog_ok, &targets).await;
+    out.extend(out_disabled);
+    out
+}
+
+async fn probe_mcporter_targets(
+    live: bool,
+    bin: Option<PathBuf>,
+    catalog_str: String,
+    catalog_ok: bool,
+    targets: &[&str],
+) -> Vec<ChannelHealth> {
     let Some(bin_path) = bin else {
         return targets
             .iter()

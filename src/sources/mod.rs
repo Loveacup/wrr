@@ -23,7 +23,8 @@ pub use web_extract::{
 
 use crate::decision::SourceDescriptor;
 use crate::profile::{
-    is_source_disabled_in, normalize_source_ids, resolve_binary, resolved_disabled_sources,
+    is_source_disabled_in, is_source_family_disabled_in, normalize_source_ids, resolve_binary,
+    resolved_disabled_sources,
     resolved_mcporter_catalog_path,
 };
 use crate::remote::RemoteHubClient;
@@ -545,7 +546,13 @@ impl SourceRegistry {
     /// Composio dynamic discovery when `COMPOSIO_API_KEY` is configured and cache is missing/stale,
     /// and falls back to async `SecretStore` lookup (env -> `.env` -> SOPS) for keyed adapters.
     pub async fn descriptors_resolved(&self) -> Vec<SourceDescriptor> {
-        let composio_snap = if self.secrets.get_composio_api_key().await.is_some() {
+        // Discovery is skipped (zero network calls) when `composio:*` or any member is disabled;
+        // the cached snapshot still serves the members that remain enabled.
+        let composio_family_blocked =
+            is_source_family_disabled_in(&self.disabled_sources, "composio");
+        let composio_snap = if composio_family_blocked {
+            self.composio.load_cached_snapshot_sync()
+        } else if self.secrets.get_composio_api_key().await.is_some() {
             match self.composio.discover(false).await {
                 Ok(snap) => {
                     let dyn_adapters = self.composio.build_dynamic_adapters_from_snapshot(&snap);

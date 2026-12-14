@@ -217,8 +217,24 @@ pub fn load_profile_from(path: &Path) -> ProfileConfig {
     serde_json::from_str::<ProfileConfig>(&raw).unwrap_or_default()
 }
 
+/// Explicit profile validated once at startup; every resolver reads this snapshot so a profile
+/// deleted or corrupted mid-run cannot silently degrade to `Default`.
+static VALIDATED_EXPLICIT_PROFILE: std::sync::OnceLock<ProfileConfig> = std::sync::OnceLock::new();
+
+/// Strictly validates the explicit profile (if any) and pins it for the rest of the process.
+pub fn install_explicit_profile() -> anyhow::Result<()> {
+    if let Some(path) = explicit_profile_path() {
+        let cfg = validate_profile_file(&path)?;
+        let _ = VALIDATED_EXPLICIT_PROFILE.set(cfg);
+    }
+    Ok(())
+}
+
 /// Loads the active `ProfileConfig` (always non-fatal: missing profile yields generic public-safe defaults).
 pub fn load_profile() -> ProfileConfig {
+    if let Some(cfg) = VALIDATED_EXPLICIT_PROFILE.get() {
+        return cfg.clone();
+    }
     match profile_path() {
         Some(p) if p.is_file() => load_profile_from(&p),
         _ => ProfileConfig::default(),
@@ -255,7 +271,7 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 /// A profile that declares isolation (`disable_remote_fallback` or `obsidian_vault_roots`) is
 /// authoritative for Obsidian scope: `WRR_OBSIDIAN_VAULT`, `WRR_OBSIDIAN_VAULT_ROOTS`, and
 /// `WRR_OBSIDIAN_COLLECTIONS` are ignored so an inherited environment cannot widen it.
-fn profile_locks_obsidian_scope(profile: &ProfileConfig) -> bool {
+pub fn profile_locks_obsidian_scope(profile: &ProfileConfig) -> bool {
     profile.disable_remote_fallback
         || profile
             .obsidian_vault_roots
@@ -340,10 +356,32 @@ pub fn normalize_source_ids(ids: impl IntoIterator<Item = String>) -> Vec<String
     out
 }
 
-/// Exact, case-insensitive match of `id` against a normalized `disabled_sources` list.
+/// Case-insensitive match of `id` against a normalized `disabled_sources` list. An entry matches
+/// the exact ID and every ID below it (`monid:x` covers `monid:x:/endpoint`); a trailing `:*`
+/// (`composio:*`) disables the whole family. Pass `<family>:*` as `id` to ask whether the whole
+/// family is disabled.
 pub fn is_source_disabled_in(disabled: &[String], id: &str) -> bool {
-    let needle = id.trim();
-    disabled.iter().any(|d| d.eq_ignore_ascii_case(needle))
+    let needle = id.trim().to_ascii_lowercase();
+    disabled.iter().any(|d| {
+        let d = d.trim().to_ascii_lowercase();
+        let base = d.strip_suffix(":*").unwrap_or(&d);
+        needle == base
+            || needle
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+/// True when the whole `<family>:*` or any member of it (`<family>:<id>...`) is disabled.
+/// Shared discovery/probe calls for that family are then skipped entirely.
+pub fn is_source_family_disabled_in(disabled: &[String], family: &str) -> bool {
+    let family = family.trim().to_ascii_lowercase();
+    disabled.iter().any(|d| {
+        let d = d.trim().to_ascii_lowercase();
+        d == family
+            || d.strip_prefix(family.as_str())
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 pub fn resolved_obsidian_collections() -> Vec<String> {
@@ -543,6 +581,11 @@ pub fn resolved_remote_serve_urls_from(profile: &ProfileConfig) -> Vec<String> {
 ///   1. `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS` environment variables (if either is set)
 ///   2. `profile.json` (`remote_serve_url` merged cleanly before `remote_serve_urls`)
 pub fn resolved_remote_serve_urls() -> Vec<String> {
+    let profile = load_profile();
+    // An isolation profile is authoritative: inherited hub env overrides are ignored.
+    if profile_locks_obsidian_scope(&profile) {
+        return resolved_remote_serve_urls_from(&profile);
+    }
     let env_single = non_empty_env("WRR_REMOTE_URL");
     let env_list = non_empty_env("WRR_REMOTE_SERVE_URLS");
     if env_single.is_some() || env_list.is_some() {
@@ -557,7 +600,6 @@ pub fn resolved_remote_serve_urls() -> Vec<String> {
         }
         return urls;
     }
-    let profile = load_profile();
     resolved_remote_serve_urls_from(&profile)
 }
 
@@ -838,4 +880,24 @@ pub fn resolve_orca_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod disabled_match_tests {
+    use super::*;
+
+    #[test]
+    fn test_disabled_source_matching_exact_prefix_and_family() {
+        let d = normalize_source_ids(["Linear ".into(), "monid:x".into(), "composio:*".into()]);
+        assert!(is_source_disabled_in(&d, " LINEAR"));
+        assert!(!is_source_disabled_in(&d, "linear-x"));
+        assert!(is_source_disabled_in(&d, "monid:x"));
+        assert!(is_source_disabled_in(&d, "MONID:x:/free/x/search"));
+        assert!(!is_source_disabled_in(&d, "monid:xy"));
+        assert!(!is_source_disabled_in(&d, "monid:reddit"));
+        assert!(is_source_disabled_in(&d, "composio:yousearch"));
+        assert!(is_source_family_disabled_in(&d, "monid"));
+        assert!(is_source_family_disabled_in(&d, "composio"));
+        assert!(!is_source_family_disabled_in(&normalize_source_ids(["monidx".into()]), "monid"));
+    }
 }

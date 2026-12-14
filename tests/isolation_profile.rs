@@ -571,3 +571,102 @@ async fn test_cli_explicit_profile_never_falls_back_to_default_profile_and_locks
     let t = run_wrr(&env, &[], &["--profile", typo.to_str().unwrap(), "doctor"]).await;
     assert!(String::from_utf8_lossy(&t.stderr).contains("unknown keys"));
 }
+
+#[tokio::test]
+async fn test_cli_vault_roots_alone_never_forward_to_remote_hub() {
+    let env = cli_env();
+    let (hub_url, hits) = spawn_counting_server().await;
+    // Roots configured (isolation) but disable_remote_fallback left false; roots do not exist.
+    let profile = write_profile(
+        &env.home,
+        "roots-only.json",
+        json!({
+            "obsidian_vault_roots": [env.home.join("no-such-root").to_string_lossy()],
+            "obsidian_collections": ["tenant-a"],
+            "remote_serve_urls": []
+        }),
+    );
+    let pp = profile.to_str().unwrap();
+    // Hostile inherited hub overrides.
+    let extra = [
+        ("WRR_PROFILE_PATH", pp),
+        ("WRR_REMOTE_URL", hub_url.as_str()),
+        ("WRR_REMOTE_SERVE_URLS", hub_url.as_str()),
+    ];
+    let q = run_wrr(
+        &env,
+        &extra,
+        &["query", "anything", "--sources", "obsidian_qmd", "--mode", "fast", "--judge", "heuristic", "--json"],
+    )
+    .await;
+    assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    let resp: Value = serde_json::from_slice(&q.stdout).unwrap();
+    assert!(resp["evidence"].as_array().unwrap().is_empty());
+    let o = run_wrr(&env, &extra, &["open", "notes/a.md"]).await;
+    assert!(!o.status.success());
+    let _ = run_wrr(&env, &extra, &["doctor", "--live", "--json"]).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "remote hub contacted in isolation mode");
+}
+
+#[tokio::test]
+async fn test_cli_disabled_dynamic_families_make_zero_discovery_inspect_or_probe_calls() {
+    let env = cli_env();
+    let (composio_api, composio_hits) = spawn_counting_server().await;
+    let (monid_api, monid_hits) = spawn_counting_server().await;
+    // Keep the live doctor off unrelated public networks.
+    let quiet = [
+        "github", "packages", "x_public", "bilibili_public", "opencli", "agent_reach",
+        "linear", "hindsight", "sag", "academic",
+    ];
+    let keys = [
+        ("COMPOSIO_API_KEY", "test-not-a-real-key"),
+        ("MONID_API_KEY", "test-not-a-real-key"),
+        ("WRR_COMPOSIO_API_BASE", composio_api.as_str()),
+        ("MONID_API_BASE_URL", monid_api.as_str()),
+    ];
+    let run = |disabled: Vec<&'static str>, name: &'static str| {
+        let mut list: Vec<&str> = quiet.to_vec();
+        list.extend(disabled);
+        write_profile(&env.home, name, json!({ "disabled_sources": list }))
+    };
+
+    // 1. One disabled Composio member: descriptor resolution never runs Composio discovery
+    //    (explicit local source, so no enabled Composio member is legitimately executed).
+    let member = run(vec!["composio:yousearch"], "composio-member.json");
+    let mut extra = keys.to_vec();
+    extra.push(("WRR_PROFILE_PATH", member.to_str().unwrap()));
+    let q = run_wrr(&env, &extra, &["query", "reddit 讨论 最新", "--sources", "obsidian_qmd", "--mode", "fast", "--judge", "heuristic", "--json"]).await;
+    assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    assert_eq!(composio_hits.load(Ordering::SeqCst), 0, "composio discovery called");
+
+    // 2. Provider prefix: `monid:x` blocks `monid:x:/endpoint` before `inspect`
+    //    (counter reset: step 1 may legitimately call the still-enabled Monid family).
+    monid_hits.store(0, Ordering::SeqCst);
+    let provider = run(vec!["monid:x"], "monid-provider.json");
+    let mut extra = keys.to_vec();
+    extra.push(("WRR_PROFILE_PATH", provider.to_str().unwrap()));
+    let r = run_wrr(&env, &extra, &["query", "x", "--sources", "MONID:X:/free/x/search", "--judge", "heuristic"]).await;
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("disabled"));
+    assert_eq!(monid_hits.load(Ordering::SeqCst), 0, "monid inspect called");
+
+    // 3. Whole families: doctor --live makes zero Composio/Monid calls and reports them disabled.
+    let fams = run(vec!["composio:*", "monid:*"], "families.json");
+    let mut extra = keys.to_vec();
+    extra.push(("WRR_PROFILE_PATH", fams.to_str().unwrap()));
+    let doc = run_wrr(&env, &extra, &["doctor", "--live", "--json"]).await;
+    assert!(doc.status.success(), "{}", String::from_utf8_lossy(&doc.stderr));
+    let report: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    let chans = report["channels"].as_array().unwrap();
+    let dynamic: Vec<&Value> = chans
+        .iter()
+        .filter(|c| {
+            let id = c["id"].as_str().unwrap();
+            id.starts_with("composio:") || id.starts_with("monid:")
+        })
+        .collect();
+    assert!(!dynamic.is_empty());
+    assert!(dynamic.iter().all(|c| c["status"] == json!("disabled")), "{:?}", dynamic);
+    assert_eq!(composio_hits.load(Ordering::SeqCst), 0, "composio contacted by doctor --live");
+    assert_eq!(monid_hits.load(Ordering::SeqCst), 0, "monid contacted by doctor --live");
+}

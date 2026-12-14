@@ -173,10 +173,7 @@ impl ObsidianQmdAdapter {
     /// Canonical `obsidian:<relative_path>` family relative to whichever allowed root contains `locator`.
     fn source_family_for(&self, locator: &str, roots: &[PathBuf]) -> Option<String> {
         let p = Path::new(locator);
-        let root = roots
-            .iter()
-            .find(|r| p.starts_with(r))
-            .or_else(|| roots.first());
+        let root = roots.iter().find(|r| p.starts_with(r));
         canonicalize_obsidian_source_family(locator, root.and_then(|r| r.to_str()))
     }
 
@@ -625,17 +622,18 @@ impl SourceAdapter for ObsidianQmdAdapter {
             if self.disable_remote_fallback {
                 return Err(self.local_unreachable_error());
             }
+            // Isolation never forwards: the hub's content is outside the allowed roots.
+            if self.isolated {
+                return Err(anyhow!(
+                    "obsidian_qmd isolation: no allowed vault root exists on disk (fail-closed, no remote fallback)"
+                ));
+            }
             // Transparent remote hub fallback when local Obsidian vault is unset or missing on disk
             if self.remote_hub.is_configured() {
                 return self
                     .remote_hub
                     .query_source_evidence("obsidian_qmd", query, max_results)
                     .await;
-            }
-            if self.isolated {
-                return Err(anyhow!(
-                    "obsidian_qmd isolation: no allowed vault root exists on disk (fail-closed)"
-                ));
             }
         }
 
@@ -797,7 +795,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
                     if self.disable_remote_fallback {
                         return Err(local_err.context(self.local_unreachable_error()));
                     }
-                    if self.remote_hub.is_configured() {
+                    if !self.isolated && self.remote_hub.is_configured() {
                         return self.remote_hub.open(locator, line_range).await;
                     }
                 }

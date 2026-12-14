@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
-use wrr::profile::{explicit_profile_path, resolved_disable_remote_fallback, validate_profile_file};
+use wrr::profile::{install_explicit_profile, resolved_disable_remote_fallback};
 use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
@@ -258,9 +258,7 @@ fn main() -> Result<()> {
     if let Some(p) = &cli.profile {
         std::env::set_var("WRR_PROFILE_PATH", p);
     }
-    if let Some(explicit) = explicit_profile_path() {
-        validate_profile_file(&explicit)?;
-    }
+    install_explicit_profile()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

@@ -596,6 +596,11 @@ impl ResearchEngine {
 
             for raw_spec in explicit {
                 if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(raw_spec) {
+                    // Refuse before `inspect`: a disabled endpoint/provider/family gets zero calls.
+                    let norm_id = format!("monid:{}:{}", provider, endpoint);
+                    if self.sources.is_disabled(&norm_id) {
+                        return Err(crate::sources::disabled_source_error(&norm_id));
+                    }
                     let meta = self
                         .sources
                         .monid()
