@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
-use wrr::profile::{install_explicit_profile, resolved_disable_remote_fallback};
+use wrr::profile::{
+    install_explicit_profile, reject_blank_explicit_profile, resolved_disable_remote_fallback,
+    resolved_obsidian_isolation_enabled,
+};
 use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
@@ -198,6 +201,11 @@ fn build_explicit_remote_hub(raw_url: &str, secrets: SecretStore) -> Result<Remo
             "--remote refused: profile sets disable_remote_fallback=true (fail-closed, no remote hub contacted)"
         );
     }
+    if resolved_obsidian_isolation_enabled() {
+        anyhow::bail!(
+            "--remote refused: profile sets obsidian_vault_roots (isolation mode, fail-closed, no remote hub contacted)"
+        );
+    }
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         let hub = RemoteHubClient::from_env_and_profile(secrets);
@@ -256,6 +264,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Set before the async runtime starts so no other thread observes the environment change.
     if let Some(p) = &cli.profile {
+        reject_blank_explicit_profile(Some(p.as_os_str()))?;
         std::env::set_var("WRR_PROFILE_PATH", p);
     }
     install_explicit_profile()?;

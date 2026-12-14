@@ -169,8 +169,50 @@ pub fn user_home_dir() -> Option<PathBuf> {
 }
 
 /// Explicitly selected profile (`WRR_PROFILE_PATH`, also set by the global `--profile` flag).
+/// The value is used verbatim (only a leading `~/` is expanded); a blank value yields `None`
+/// here and is rejected at startup by `install_explicit_profile`.
 pub fn explicit_profile_path() -> Option<PathBuf> {
-    non_empty_env("WRR_PROFILE_PATH").map(|p| expand_tilde(&p))
+    let raw = std::env::var_os("WRR_PROFILE_PATH")?;
+    let s = raw.to_string_lossy();
+    if s.trim().is_empty() {
+        return None;
+    }
+    match s.strip_prefix("~/") {
+        Some(rest) => user_home_dir().map(|h| h.join(rest)),
+        None => Some(PathBuf::from(raw)),
+    }
+}
+
+/// Rejects a set-but-blank explicit profile instead of silently using the default profile.
+pub fn reject_blank_explicit_profile(value: Option<&std::ffi::OsStr>) -> anyhow::Result<()> {
+    if let Some(v) = value {
+        if v.to_string_lossy().trim().is_empty() {
+            return Err(anyhow!(
+                "explicit profile path is empty or whitespace (--profile / WRR_PROFILE_PATH); refusing to fall back to the default profile"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `disabled_sources` entries: no inner whitespace, no trailing `:`, and `*` only as
+/// a trailing `:*` family wildcard with a non-empty family.
+fn validate_disabled_source_entry(entry: &str) -> Result<(), String> {
+    let t = entry.trim();
+    let base = t.strip_suffix(":*").unwrap_or(t);
+    if base.is_empty() {
+        return Err("empty source ID".into());
+    }
+    if base.chars().any(char::is_whitespace) {
+        return Err("contains whitespace".into());
+    }
+    if base.contains('*') {
+        return Err("`*` is only allowed as a trailing `:*` family wildcard".into());
+    }
+    if base.ends_with(':') {
+        return Err("must not end with `:`".into());
+    }
+    Ok(())
 }
 
 /// Resolves the active profile JSON file path from `WRR_PROFILE_PATH` or the default per-user location.
@@ -205,8 +247,19 @@ pub fn validate_profile_file(path: &Path) -> anyhow::Result<ProfileConfig> {
             unknown.join(", ")
         ));
     }
-    serde_json::from_value(value)
-        .with_context(|| format!("explicit profile {} has invalid field types", path.display()))
+    let cfg: ProfileConfig = serde_json::from_value(value)
+        .with_context(|| format!("explicit profile {} has invalid field types", path.display()))?;
+    for entry in &cfg.disabled_sources {
+        if let Err(why) = validate_disabled_source_entry(entry) {
+            return Err(anyhow!(
+                "explicit profile {}: invalid disabled_sources entry {:?}: {}",
+                path.display(),
+                entry,
+                why
+            ));
+        }
+    }
+    Ok(cfg)
 }
 
 /// Loads `ProfileConfig` from an explicit path (returning `Default` if missing or unreadable).
@@ -223,6 +276,7 @@ static VALIDATED_EXPLICIT_PROFILE: std::sync::OnceLock<ProfileConfig> = std::syn
 
 /// Strictly validates the explicit profile (if any) and pins it for the rest of the process.
 pub fn install_explicit_profile() -> anyhow::Result<()> {
+    reject_blank_explicit_profile(std::env::var_os("WRR_PROFILE_PATH").as_deref())?;
     if let Some(path) = explicit_profile_path() {
         let cfg = validate_profile_file(&path)?;
         let _ = VALIDATED_EXPLICIT_PROFILE.set(cfg);

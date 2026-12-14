@@ -670,3 +670,64 @@ async fn test_cli_disabled_dynamic_families_make_zero_discovery_inspect_or_probe
     assert_eq!(composio_hits.load(Ordering::SeqCst), 0, "composio contacted by doctor --live");
     assert_eq!(monid_hits.load(Ordering::SeqCst), 0, "monid contacted by doctor --live");
 }
+
+#[tokio::test]
+async fn test_cli_blank_profile_and_malformed_disabled_sources_are_hard_errors() {
+    let env = cli_env();
+    // A valid default profile exists: blank explicit values must not silently select it.
+    let default_dir = env.home.join(".config").join("wrr");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    write_profile(&default_dir, "profile.json", json!({ "hindsight_bank": "personal-bank" }));
+
+    // clap itself rejects an empty `--profile ""`; whitespace reaches our check.
+    let empty = run_wrr(&env, &[], &["--profile", "", "doctor", "--json"]).await;
+    assert!(!empty.status.success());
+    let flag = run_wrr(&env, &[], &["--profile", "   ", "doctor", "--json"]).await;
+    assert!(!flag.status.success());
+    assert!(String::from_utf8_lossy(&flag.stderr).contains("empty or whitespace"));
+    // `run_wrr` treats "" as "unset", so only the whitespace form is exercised for the env var.
+    let env_blank = run_wrr(&env, &[("WRR_PROFILE_PATH", "  \t")], &["doctor", "--json"]).await;
+    assert!(!env_blank.status.success());
+    assert!(String::from_utf8_lossy(&env_blank.stderr).contains("empty or whitespace"));
+
+    for bad in ["composio:", "monid :*", "composio*", "*", "monid:x:*:*"] {
+        let p = write_profile(&env.home, "bad.json", json!({ "disabled_sources": [bad] }));
+        let out = run_wrr(&env, &[], &["--profile", p.to_str().unwrap(), "doctor", "--json"]).await;
+        assert!(!out.status.success(), "disabled_sources {:?} must be refused", bad);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid disabled_sources entry"), "{}", bad);
+    }
+    let ok = write_profile(
+        &env.home,
+        "ok.json",
+        json!({ "disabled_sources": [" Linear ", "composio:*", "monid:x", "monid:x:/free/x/search"] }),
+    );
+    let out = run_wrr(&env, &[], &["--profile", ok.to_str().unwrap(), "doctor", "--json"]).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[tokio::test]
+async fn test_cli_roots_only_isolation_refuses_explicit_remote() {
+    let env = cli_env();
+    let (hub_url, hits) = spawn_counting_server().await;
+    let v = build_vaults();
+    let profile = write_profile(
+        &env.home,
+        "roots-only.json",
+        json!({
+            "obsidian_vault_roots": [v.tenant_a.to_string_lossy()],
+            "obsidian_collections": ["tenant-a"],
+            "remote_serve_urls": [hub_url]
+        }),
+    );
+    let pp = profile.to_str().unwrap();
+    for args in [
+        vec!["--profile", pp, "query", "x", "--remote", hub_url.as_str()],
+        vec!["--profile", pp, "query", "x", "--remote"],
+        vec!["--profile", pp, "open", "note.md", "--remote", hub_url.as_str()],
+    ] {
+        let r = run_wrr(&env, &[], &args).await;
+        assert!(!r.status.success(), "{:?}", args);
+        assert!(String::from_utf8_lossy(&r.stderr).contains("isolation mode"), "{:?}", args);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "explicit --remote contacted hub in isolation mode");
+}
