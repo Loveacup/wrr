@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
+use wrr::profile::{explicit_profile_path, resolved_disable_remote_fallback, validate_profile_file};
 use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
@@ -20,6 +21,10 @@ use wrr::verify::{QueryOptions, ResearchEngine};
     about = "WRR Next: Multi-backend decision-driven research router"
 )]
 struct Cli {
+    /// Profile JSON path (equivalent to WRR_PROFILE_PATH; takes precedence over it).
+    /// An explicit profile is validated strictly and never falls back to the default profile.
+    #[arg(long, global = true, value_name = "PATH")]
+    profile: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -188,6 +193,11 @@ fn validate_max_monid_usd(max_monid_usd: f64) -> Result<f64> {
 }
 
 fn build_explicit_remote_hub(raw_url: &str, secrets: SecretStore) -> Result<RemoteHubClient> {
+    if resolved_disable_remote_fallback() {
+        anyhow::bail!(
+            "--remote refused: profile sets disable_remote_fallback=true (fail-closed, no remote hub contacted)"
+        );
+    }
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         let hub = RemoteHubClient::from_env_and_profile(secrets);
@@ -242,9 +252,22 @@ fn print_open_response(resp: &OpenResponse, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Set before the async runtime starts so no other thread observes the environment change.
+    if let Some(p) = &cli.profile {
+        std::env::set_var("WRR_PROFILE_PATH", p);
+    }
+    if let Some(explicit) = explicit_profile_path() {
+        validate_profile_file(&explicit)?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Query {
             question,

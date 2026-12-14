@@ -115,6 +115,30 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
 - **Explicit Forwarding**: Run `wrr query "topic" --remote` (or `--remote http://hub.lan.example:18991`) and `wrr open "20-Areas/note.md" --remote` to forward full requests directly to the hub.
 - **Transparent Fallback**: When local `obsidian_vault_path` is unset/missing or local Linear credentials/CLIs are absent, `obsidian_qmd` and `linear` transparently forward to the hub while preserving canonical `obsidian:<relative_path>` and `linear:<key>` `source_family` identifiers. When offline/unreachable, probes degrade cleanly without breaking local queries.
 
+### Fail-Closed Isolation Profiles
+
+Run WRR against a scoped profile with `wrr --profile <path> <command>` (equivalent to `WRR_PROFILE_PATH=<path>`; the flag wins). An explicitly selected profile must exist, parse, and contain only known keys; a missing file or unknown key (e.g. a typo such as `disabled_source`) is a hard error. Fields left out of an explicit profile use the generic defaults and are never read from the default `~/.config/wrr/profile.json`.
+
+All isolation fields default to off, so existing profiles behave exactly as before:
+
+```json
+{
+  "obsidian_vault_path": null,
+  "obsidian_vault_roots": ["/data/vaults/tenant-a", "/data/vaults/shared"],
+  "obsidian_collections": ["tenant-a", "shared"],
+  "obsidian_query_all_collections": true,
+  "disable_remote_fallback": true,
+  "remote_serve_urls": [],
+  "disabled_sources": ["linear", "hindsight", "sag"]
+}
+```
+
+- `obsidian_vault_roots`: allowed vault roots, merged after `obsidian_vault_path` and deduplicated. Setting it enables **isolation mode**: every note read (`open`, search hit readback, local scan, backlinks) is resolved with `canonicalize` and must sit inside an allowed root, compared by path component (`/data/vaults/shared-evil` never matches `/data/vaults/shared`). Absolute paths outside the roots, `../` traversal, symlinks that resolve outside the roots, and paths that do not exist are refused. Relative paths are tried against each root in order. Without the profile field, `WRR_OBSIDIAN_VAULT_ROOTS` supplies the roots, separated by the OS path-list separator like `PATH` (`:` on Unix, `;` on Windows).
+- `obsidian_query_all_collections`: query every collection in `obsidian_collections` (BM25 and the sparse-hit `vsearch` fallback), interleave the results, and deduplicate across collections by canonical path.
+- `disable_remote_fallback`: `obsidian_qmd` and `linear` return a "local unreachable ... fail-closed" error instead of contacting `remote_serve_urls`; `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS` cannot re-enable the hub and `--remote` is refused. It also enables isolation mode.
+- `disabled_sources`: source IDs (case-insensitive) that are removed from default routing, refused when passed to `--sources` (the whole query fails before any call), refused by `open` identifier/URL detection (e.g. `ENG-123`, `linear.app/...` URLs), and reported by `doctor` with status `disabled` without being probed.
+- When a profile sets `disable_remote_fallback` or `obsidian_vault_roots`, it is authoritative for Obsidian scope: `WRR_OBSIDIAN_VAULT`, `WRR_OBSIDIAN_VAULT_ROOTS`, and `WRR_OBSIDIAN_COLLECTIONS` are ignored, so an inherited environment cannot widen the scope.
+
 ### Zero-Plaintext Secret Resolution
 
 `SecretStore` resolves credentials strictly in memory without writing decrypted secrets to disk:

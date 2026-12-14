@@ -56,6 +56,7 @@ impl HeuristicJudge {
                             | HealthStatus::UpstreamError
                             | HealthStatus::LocalOrAuthFault
                             | HealthStatus::OptionalUnconfigured
+                            | HealthStatus::Disabled
                     )
             })
         };

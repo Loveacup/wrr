@@ -782,6 +782,8 @@ pub enum HealthStatus {
     LocalOrAuthFault,
     UpstreamError,
     OptionalUnconfigured,
+    /// Hard-blocked by profile `disabled_sources`; never probed or called.
+    Disabled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

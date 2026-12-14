@@ -1,5 +1,5 @@
 use super::{slice_lines, SourceAdapter};
-use crate::profile::{resolve_binary, resolve_orca_binary};
+use crate::profile::{resolve_binary, resolve_orca_binary, resolved_disable_remote_fallback};
 use crate::remote::RemoteHubClient;
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::types::{
@@ -19,6 +19,7 @@ pub struct LinearAdapter {
     linear_bin: Option<String>,
     orca_bin: Option<String>,
     remote_hub: RemoteHubClient,
+    disable_remote_fallback: bool,
 }
 
 impl LinearAdapter {
@@ -36,6 +37,26 @@ impl LinearAdapter {
             linear_bin,
             orca_bin,
             remote_hub,
+            disable_remote_fallback: resolved_disable_remote_fallback(),
+        }
+    }
+
+    pub fn with_disable_remote_fallback(mut self, disable: bool) -> Self {
+        self.disable_remote_fallback = disable;
+        self
+    }
+
+    fn remote_fallback_allowed(&self) -> bool {
+        !self.disable_remote_fallback && self.remote_hub.is_configured()
+    }
+
+    fn fail_closed(&self, local_err: anyhow::Error) -> anyhow::Error {
+        if self.disable_remote_fallback {
+            local_err.context(
+                "linear local backends unreachable; disable_remote_fallback=true blocks remote hub fallback (fail-closed)",
+            )
+        } else {
+            local_err
         }
     }
 
@@ -52,6 +73,7 @@ impl LinearAdapter {
             linear_bin: None,
             orca_bin: None,
             remote_hub,
+            disable_remote_fallback: false,
         }
     }
 
@@ -458,13 +480,13 @@ impl SourceAdapter for LinearAdapter {
                 Ok(items)
             }
             Err(local_err) => {
-                if self.remote_hub.is_configured() {
+                if self.remote_fallback_allowed() {
                     return self
                         .remote_hub
                         .query_source_evidence("linear", query, max_results)
                         .await;
                 }
-                Err(local_err)
+                Err(self.fail_closed(local_err))
             }
         }
     }
@@ -479,10 +501,10 @@ impl SourceAdapter for LinearAdapter {
         let (issue, backend) = match self.fetch_issue_via_chain(&key).await {
             Ok(res) => res,
             Err(local_err) => {
-                if self.remote_hub.is_configured() {
+                if self.remote_fallback_allowed() {
                     return self.remote_hub.open(locator, line_range).await;
                 }
-                return Err(local_err);
+                return Err(self.fail_closed(local_err));
             }
         };
         let item = Self::format_issue_evidence(&issue, backend)

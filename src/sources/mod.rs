@@ -22,7 +22,10 @@ pub use web_extract::{
 };
 
 use crate::decision::SourceDescriptor;
-use crate::profile::{resolve_binary, resolved_mcporter_catalog_path};
+use crate::profile::{
+    is_source_disabled_in, normalize_source_ids, resolve_binary, resolved_disabled_sources,
+    resolved_mcporter_catalog_path,
+};
 use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
@@ -68,6 +71,16 @@ pub struct SourceRegistry {
     bilibili_public: Arc<bilibili_public::BilibiliPublicClient>,
     allow_loopback_http: bool,
     http: reqwest::Client,
+    /// Normalized `disabled_sources`: hard-blocked from routing, explicit sources, and `open`.
+    disabled_sources: Vec<String>,
+}
+
+/// Error message for a source blocked by `disabled_sources`.
+pub fn disabled_source_error(id: &str) -> anyhow::Error {
+    anyhow!(
+        "source '{}' is disabled by profile disabled_sources (hard-blocked, no call made)",
+        id
+    )
 }
 
 impl SourceRegistry {
@@ -268,7 +281,45 @@ impl SourceRegistry {
             bilibili_public,
             allow_loopback_http,
             http,
+            disabled_sources: resolved_disabled_sources(),
         }
+    }
+
+    pub fn with_disabled_sources(mut self, ids: Vec<String>) -> Self {
+        self.disabled_sources = normalize_source_ids(ids);
+        self
+    }
+
+    pub fn is_disabled(&self, id: &str) -> bool {
+        is_source_disabled_in(&self.disabled_sources, id)
+    }
+
+    pub fn disabled_sources(&self) -> &[String] {
+        &self.disabled_sources
+    }
+
+    /// Fails closed when any explicitly requested source ID is disabled.
+    pub fn reject_disabled<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let blocked: Vec<&str> = ids
+            .into_iter()
+            .map(|s| s.trim())
+            .filter(|s| self.is_disabled(s))
+            .collect();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "requested source(s) {} disabled by profile disabled_sources (hard-blocked, no call made)",
+            blocked.join(", ")
+        ))
+    }
+
+    /// Returns the adapter for an auto-detected `open` route, or a hard error when it is disabled.
+    fn routed_adapter(&self, id: &str) -> Result<Option<Arc<dyn SourceAdapter>>> {
+        if self.is_disabled(id) {
+            return Err(disabled_source_error(id));
+        }
+        Ok(self.get(id))
     }
 
     pub fn with_allow_loopback_http(mut self, allow: bool) -> Self {
@@ -378,6 +429,7 @@ impl SourceRegistry {
         }
         all_adapters
             .iter()
+            .filter(|a| !self.is_disabled(a.id()))
             .map(|a| {
                 let default_health = match a.id() {
                     "exa" => {
@@ -591,7 +643,11 @@ impl SourceRegistry {
         descs
     }
 
+    /// Adapter lookup; disabled sources are never returned.
     pub fn get(&self, id: &str) -> Option<Arc<dyn SourceAdapter>> {
+        if self.is_disabled(id) {
+            return None;
+        }
         if let Some(a) = self.by_id.get(id) {
             return Some(a.clone());
         }
@@ -643,22 +699,23 @@ impl SourceRegistry {
                 || loc.starts_with("obsidian://")
                 || loc.ends_with(".md"))
         {
-            if let Some(obs) = self.get("obsidian_qmd") {
+            if let Some(obs) = self.routed_adapter("obsidian_qmd")? {
                 return obs.open(loc, line_range).await;
             }
         }
         if linear::LinearAdapter::is_linear_locator(loc) {
-            if let Some(lin) = self.get("linear") {
+            if let Some(lin) = self.routed_adapter("linear")? {
                 return lin.open(loc, line_range).await;
             }
         }
         if packages::PackagesAdapter::is_package_locator(loc) {
-            if let Some(pkg) = self.get("packages") {
+            if let Some(pkg) = self.routed_adapter("packages")? {
                 return pkg.open(loc, line_range).await;
             }
         }
         if !is_http_url {
             if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
+                self.reject_disabled([&format!("monid:{}:{}", provider, endpoint)])?;
                 let policy = monid::MonidExecutionPolicy::from_open_options(&opts);
                 return self
                     .monid
@@ -734,9 +791,11 @@ impl SourceRegistry {
             // Vertical social & $0 public extractors
             match rec.source_id.as_str() {
                 "x" => {
-                    match self.x_public.open_x(&rec, &opts).await {
-                        Ok(res) => return Ok(res),
-                        Err(e) => upstream_errors.push(format!("x_public: {}", e)),
+                    if !self.is_disabled("x_public") {
+                        match self.x_public.open_x(&rec, &opts).await {
+                            Ok(res) => return Ok(res),
+                            Err(e) => upstream_errors.push(format!("x_public: {}", e)),
+                        }
                     }
                     if let Some(mx) = self.get("monid:x") {
                         match mx.open(&effective_url, line_range).await {
@@ -752,9 +811,11 @@ impl SourceRegistry {
                     }
                 }
                 "bilibili" => {
-                    match self.bilibili_public.open_bilibili(&rec, &opts).await {
-                        Ok(res) => return Ok(res),
-                        Err(e) => upstream_errors.push(format!("bilibili_public: {}", e)),
+                    if !self.is_disabled("bilibili_public") {
+                        match self.bilibili_public.open_bilibili(&rec, &opts).await {
+                            Ok(res) => return Ok(res),
+                            Err(e) => upstream_errors.push(format!("bilibili_public: {}", e)),
+                        }
                     }
                 }
                 "reddit" => {
@@ -925,7 +986,7 @@ impl SourceRegistry {
         }
 
         // Fallback: try obsidian relative path
-        if let Some(obs) = self.get("obsidian_qmd") {
+        if let Some(obs) = self.routed_adapter("obsidian_qmd")? {
             return obs.open(loc, line_range).await;
         }
         Err(anyhow!("unsupported locator '{}'", locator))
@@ -1112,7 +1173,10 @@ impl SourceRegistry {
 
         // Stage 1.5: $0 Monid `tinyfish /free/fetch` first; optional paid `/fetch` ONLY when `opts.allow_paid_monid`
         let mut tinyfish_fallback: Option<OpenResponse> = None;
-        if http_fallback.is_none() && self.monid.has_api_key().await {
+        if http_fallback.is_none()
+            && !self.is_disabled("monid:tinyfish_fetch")
+            && self.monid.has_api_key().await
+        {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
             if let Ok(tf_resp) = self.monid.tinyfish_fetch(url, line_range, &tf_policy).await {
                 if let Some(captcha_err) =
@@ -1169,9 +1233,11 @@ impl SourceRegistry {
 
         // Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
         // Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars).
-        if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
-            if !fc_resp.content.trim().is_empty() {
-                return Ok(fc_resp);
+        if !self.is_disabled("composio:firecrawl") {
+            if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
+                if !fc_resp.content.trim().is_empty() {
+                    return Ok(fc_resp);
+                }
             }
         }
 

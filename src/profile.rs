@@ -1,3 +1,4 @@
+use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,21 @@ pub struct ProfileConfig {
     pub monid_api_base: Option<String>,
     #[serde(default)]
     pub monid_discovery_ttl_secs: Option<u64>,
+    /// Additional allowed Obsidian vault roots (merged after `obsidian_vault_path`, deduplicated).
+    /// A non-empty list enables isolation mode: every note read is confined to these roots.
+    #[serde(default)]
+    pub obsidian_vault_roots: Vec<String>,
+    /// Query every configured `obsidian_collections` entry (including the `vsearch` fallback)
+    /// instead of the keyword-driven primary/secondary collection choice.
+    #[serde(default)]
+    pub obsidian_query_all_collections: bool,
+    /// Fail closed instead of forwarding to `remote_serve_urls` when a local source is unreachable.
+    /// Also refuses explicit `--remote` and enables Obsidian isolation mode.
+    #[serde(default)]
+    pub disable_remote_fallback: bool,
+    /// Source IDs hard-blocked from routing, explicit `--sources`, `open` auto-detection, and `doctor`.
+    #[serde(default)]
+    pub disabled_sources: Vec<String>,
 }
 
 impl Default for ProfileConfig {
@@ -125,6 +141,10 @@ impl Default for ProfileConfig {
             composio_custom_sources: Vec::new(),
             monid_api_base: None,
             monid_discovery_ttl_secs: None,
+            obsidian_vault_roots: Vec::new(),
+            obsidian_query_all_collections: false,
+            disable_remote_fallback: false,
+            disabled_sources: Vec::new(),
         }
     }
 }
@@ -148,15 +168,45 @@ pub fn user_home_dir() -> Option<PathBuf> {
     None
 }
 
+/// Explicitly selected profile (`WRR_PROFILE_PATH`, also set by the global `--profile` flag).
+pub fn explicit_profile_path() -> Option<PathBuf> {
+    non_empty_env("WRR_PROFILE_PATH").map(|p| expand_tilde(&p))
+}
+
 /// Resolves the active profile JSON file path from `WRR_PROFILE_PATH` or the default per-user location.
+/// An explicit path never falls back to the default per-user profile.
 pub fn profile_path() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("WRR_PROFILE_PATH") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    explicit_profile_path()
+        .or_else(|| user_home_dir().map(|h| h.join(".config").join("wrr").join("profile.json")))
+}
+
+/// Strictly validates an explicitly selected profile file: it must exist, parse as a JSON
+/// object, and contain only known `ProfileConfig` keys. A typo in an isolation field
+/// (e.g. `disabled_source`) would otherwise be silently ignored and fail open.
+pub fn validate_profile_file(path: &Path) -> anyhow::Result<ProfileConfig> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("explicit profile {} is not readable", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("explicit profile {} is not valid JSON", path.display()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("explicit profile {} must be a JSON object", path.display()))?;
+    let known = serde_json::to_value(ProfileConfig::default())?;
+    let known = known.as_object().expect("ProfileConfig serializes to an object");
+    let unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !known.contains_key(*k))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(anyhow!(
+            "explicit profile {} contains unknown keys: {}",
+            path.display(),
+            unknown.join(", ")
+        ));
     }
-    user_home_dir().map(|h| h.join(".config").join("wrr").join("profile.json"))
+    serde_json::from_value(value)
+        .with_context(|| format!("explicit profile {} has invalid field types", path.display()))
 }
 
 /// Loads `ProfileConfig` from an explicit path (returning `Default` if missing or unreadable).
@@ -202,26 +252,114 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// A profile that declares isolation (`disable_remote_fallback` or `obsidian_vault_roots`) is
+/// authoritative for Obsidian scope: `WRR_OBSIDIAN_VAULT`, `WRR_OBSIDIAN_VAULT_ROOTS`, and
+/// `WRR_OBSIDIAN_COLLECTIONS` are ignored so an inherited environment cannot widen it.
+fn profile_locks_obsidian_scope(profile: &ProfileConfig) -> bool {
+    profile.disable_remote_fallback
+        || profile
+            .obsidian_vault_roots
+            .iter()
+            .any(|r| !r.trim().is_empty())
+}
+
 pub fn resolved_obsidian_vault_path() -> Option<String> {
-    if let Some(v) = non_empty_env("WRR_OBSIDIAN_VAULT") {
-        return Some(expand_tilde(&v).to_string_lossy().to_string());
-    }
     let profile = load_profile();
+    if !profile_locks_obsidian_scope(&profile) {
+        if let Some(v) = non_empty_env("WRR_OBSIDIAN_VAULT") {
+            return Some(expand_tilde(&v).to_string_lossy().to_string());
+        }
+    }
     clean_opt(profile.obsidian_vault_path).map(|p| expand_tilde(&p).to_string_lossy().to_string())
 }
 
-pub fn resolved_obsidian_collections() -> Vec<String> {
-    if let Some(csv) = non_empty_env("WRR_OBSIDIAN_COLLECTIONS") {
-        let cols: Vec<String> = csv
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !cols.is_empty() {
-            return cols;
+/// Isolation roots: profile `obsidian_vault_roots`, or (only when the profile does not lock the
+/// Obsidian scope) `WRR_OBSIDIAN_VAULT_ROOTS` using the OS path-list separator like `PATH`
+/// (`:` on Unix, `;` on Windows).
+fn configured_obsidian_vault_roots(profile: &ProfileConfig) -> Vec<String> {
+    if !profile_locks_obsidian_scope(profile) {
+        if let Some(raw) = std::env::var_os("WRR_OBSIDIAN_VAULT_ROOTS").filter(|v| !v.is_empty())
+        {
+            return std::env::split_paths(&raw)
+                .map(|p| p.to_string_lossy().trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
     }
+    profile
+        .obsidian_vault_roots
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// All allowed Obsidian vault roots: `obsidian_vault_path` first, then the isolation roots, deduplicated.
+pub fn resolved_obsidian_vault_roots() -> Vec<PathBuf> {
     let profile = load_profile();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let primary = resolved_obsidian_vault_path().map(PathBuf::from);
+    for p in primary
+        .into_iter()
+        .chain(configured_obsidian_vault_roots(&profile).iter().map(|r| expand_tilde(r)))
+    {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Isolation mode: explicit vault roots configured, or remote fallback disabled.
+pub fn resolved_obsidian_isolation_enabled() -> bool {
+    let profile = load_profile();
+    profile.disable_remote_fallback || !configured_obsidian_vault_roots(&profile).is_empty()
+}
+
+pub fn resolved_obsidian_query_all_collections() -> bool {
+    load_profile().obsidian_query_all_collections
+}
+
+pub fn resolved_disable_remote_fallback() -> bool {
+    load_profile().disable_remote_fallback
+}
+
+/// Normalized (trimmed, lowercase) `disabled_sources`.
+pub fn resolved_disabled_sources() -> Vec<String> {
+    normalize_source_ids(load_profile().disabled_sources)
+}
+
+pub fn normalize_source_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let t = id.trim().to_ascii_lowercase();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Exact, case-insensitive match of `id` against a normalized `disabled_sources` list.
+pub fn is_source_disabled_in(disabled: &[String], id: &str) -> bool {
+    let needle = id.trim();
+    disabled.iter().any(|d| d.eq_ignore_ascii_case(needle))
+}
+
+pub fn resolved_obsidian_collections() -> Vec<String> {
+    let profile = load_profile();
+    if !profile_locks_obsidian_scope(&profile) {
+        if let Some(csv) = non_empty_env("WRR_OBSIDIAN_COLLECTIONS") {
+            let cols: Vec<String> = csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cols.is_empty() {
+                return cols;
+            }
+        }
+    }
     let cols: Vec<String> = profile
         .obsidian_collections
         .into_iter()

@@ -502,6 +502,10 @@ impl ResearchEngine {
         opts: QueryOptions,
         mut emitter: Option<&mut (dyn FnMut(Value) + Send)>,
     ) -> Result<QueryResponse> {
+        // Hard-block explicitly requested `disabled_sources` before any routing or network call.
+        if let Some(explicit) = &opts.explicit_sources {
+            self.sources.reject_disabled(explicit)?;
+        }
         let session_id = opts
             .session_id
             .clone()
@@ -730,6 +734,9 @@ impl ResearchEngine {
                     policy,
                 ));
                 let norm_id = adapter.id().to_string();
+                if self.sources.is_disabled(&norm_id) {
+                    return Err(crate::sources::disabled_source_error(&norm_id));
+                }
                 explicit_monid_adapters.insert(raw_spec, adapter.clone());
                 explicit_monid_adapters.insert(norm_id, adapter);
             }
@@ -774,6 +781,7 @@ impl ResearchEngine {
                 }
             } else {
                 let mut srcs = pending_next_sources.clone();
+                srcs.retain(|s| !self.sources.is_disabled(s));
                 crate::decision::filter_unrequested_monid_fanout(
                     &opts.question,
                     opts.context.as_deref(),

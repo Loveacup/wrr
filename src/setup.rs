@@ -25,6 +25,9 @@ pub struct SetupReport {
     pub expired_auth_or_session: Vec<SetupActionItem>,
     pub upstream_degraded: Vec<SetupActionItem>,
     pub optional_unconfigured: Vec<SetupActionItem>,
+    /// Channels hard-blocked by profile `disabled_sources`.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
@@ -52,6 +55,7 @@ pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
     let mut missing_config = Vec::new();
     let mut expired_auth_or_session = Vec::new();
     let mut upstream_degraded = Vec::new();
+    let mut disabled = Vec::new();
     let mut optional_unconfigured = Vec::new();
 
     for ch in doc.channels {
@@ -63,6 +67,7 @@ pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
         let (remediation, env_slots) = guidance_for_channel(&ch.id);
         match ch.status {
             HealthStatus::Ok => ready_channels.push(ch.id),
+            HealthStatus::Disabled => disabled.push(ch.id),
             HealthStatus::MissingConfig => missing_config.push(SetupActionItem {
                 channel: ch.id,
                 category: ch.category,
@@ -113,6 +118,7 @@ pub async fn run_setup(filter_channel: Option<&str>) -> Result<SetupReport> {
         expired_auth_or_session,
         upstream_degraded,
         optional_unconfigured,
+        disabled,
     })
 }
 

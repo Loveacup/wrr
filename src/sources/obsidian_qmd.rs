@@ -1,6 +1,8 @@
 use super::{slice_lines, SourceAdapter};
 use crate::profile::{
-    resolve_binary, resolved_obsidian_collections, resolved_obsidian_vault_path,
+    resolve_binary, resolved_disable_remote_fallback, resolved_obsidian_collections,
+    resolved_obsidian_isolation_enabled, resolved_obsidian_query_all_collections,
+    resolved_obsidian_vault_roots,
 };
 use crate::remote::RemoteHubClient;
 use crate::secrets::{sanitize_child_env, SecretStore};
@@ -17,8 +19,16 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tokio::process::Command;
 
+const REMOTE_FALLBACK_BLOCKED: &str =
+    "disable_remote_fallback=true blocks remote hub fallback (fail-closed)";
+
 pub struct ObsidianQmdAdapter {
-    vault_root: Option<PathBuf>,
+    /// Allowed vault roots in priority order (first = primary `obsidian_vault_path`).
+    vault_roots: Vec<PathBuf>,
+    /// Isolation mode: every note read is canonicalized and confined to `vault_roots`.
+    isolated: bool,
+    query_all_collections: bool,
+    disable_remote_fallback: bool,
     collections: Vec<String>,
     qmd_bin: Option<String>,
     remote_hub: RemoteHubClient,
@@ -26,20 +36,23 @@ pub struct ObsidianQmdAdapter {
 
 impl ObsidianQmdAdapter {
     pub fn new(remote_hub: RemoteHubClient) -> Self {
-        let vault_root = resolved_obsidian_vault_path().map(PathBuf::from);
-        let collections = resolved_obsidian_collections();
-        let qmd_bin = resolve_binary("qmd").map(|p| p.to_string_lossy().to_string());
         Self {
-            vault_root,
-            collections,
-            qmd_bin,
+            vault_roots: resolved_obsidian_vault_roots(),
+            isolated: resolved_obsidian_isolation_enabled(),
+            query_all_collections: resolved_obsidian_query_all_collections(),
+            disable_remote_fallback: resolved_disable_remote_fallback(),
+            collections: resolved_obsidian_collections(),
+            qmd_bin: resolve_binary("qmd").map(|p| p.to_string_lossy().to_string()),
             remote_hub,
         }
     }
 
     pub fn with_vault_root(vault_root: impl Into<PathBuf>) -> Self {
         Self {
-            vault_root: Some(vault_root.into()),
+            vault_roots: vec![vault_root.into()],
+            isolated: false,
+            query_all_collections: false,
+            disable_remote_fallback: false,
             collections: resolved_obsidian_collections(),
             qmd_bin: resolve_binary("qmd").map(|p| p.to_string_lossy().to_string()),
             remote_hub: RemoteHubClient::disabled(SecretStore::new()),
@@ -51,18 +64,136 @@ impl ObsidianQmdAdapter {
         remote_hub: RemoteHubClient,
     ) -> Self {
         Self {
-            vault_root,
+            vault_roots: vault_root.into_iter().collect(),
+            isolated: false,
+            query_all_collections: false,
+            disable_remote_fallback: false,
             collections: vec!["default".to_string()],
             qmd_bin: None,
             remote_hub,
         }
     }
 
+    /// Replaces the allowed roots and enables isolation mode (strict canonical containment).
+    pub fn with_isolated_vault_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.vault_roots = roots;
+        self.isolated = true;
+        self
+    }
+
+    /// `true` also enables isolation mode, mirroring the profile semantics.
+    pub fn with_disable_remote_fallback(mut self, disable: bool) -> Self {
+        self.disable_remote_fallback = disable;
+        self.isolated |= disable;
+        self
+    }
+
+    pub fn with_query_all_collections(mut self, all: bool) -> Self {
+        self.query_all_collections = all;
+        self
+    }
+
+    pub fn with_collections(mut self, collections: Vec<String>) -> Self {
+        self.collections = collections;
+        self
+    }
+
+    pub fn with_qmd_bin(mut self, qmd_bin: Option<String>) -> Self {
+        self.qmd_bin = qmd_bin;
+        self
+    }
+
+    fn primary_root(&self) -> Option<&Path> {
+        self.vault_roots.first().map(PathBuf::as_path)
+    }
+
     pub fn has_local_vault(&self) -> bool {
-        self.vault_root
-            .as_deref()
-            .map(|p| p.is_dir())
-            .unwrap_or(false)
+        self.vault_roots.iter().any(|p| p.is_dir())
+    }
+
+    /// Canonicalized allowed roots; roots that do not resolve on disk are dropped.
+    fn canonical_roots(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for root in &self.vault_roots {
+            if let Ok(c) = std::fs::canonicalize(root) {
+                if c.is_dir() && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Isolation-mode confinement: canonicalizes `candidate` and returns it with the canonical
+    /// root containing it. Containment is component-wise (`Path::starts_with`), so a sibling
+    /// directory sharing a string prefix with a root never matches. Unresolvable paths fail.
+    fn confine(candidate: &Path, roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+        let canon = std::fs::canonicalize(candidate).ok()?;
+        roots
+            .iter()
+            .find(|r| canon.starts_with(r))
+            .map(|r| (canon.clone(), r.clone()))
+    }
+
+    /// Resolves a note locator to `(path to read, root used for vault-relative paths)`.
+    fn resolve_note_path(&self, path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+        if !self.isolated {
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(root) = self.primary_root() {
+                root.join(path)
+            } else {
+                path.to_path_buf()
+            };
+            return Ok((resolved, self.primary_root().map(Path::to_path_buf)));
+        }
+        let roots = self.canonical_roots();
+        if roots.is_empty() {
+            return Err(anyhow!(
+                "obsidian_qmd isolation: no allowed vault root exists on disk; refusing {} (fail-closed)",
+                path.display()
+            ));
+        }
+        let candidates: Vec<PathBuf> = if path.is_absolute() {
+            vec![path.to_path_buf()]
+        } else {
+            self.vault_roots.iter().map(|r| r.join(path)).collect()
+        };
+        for cand in &candidates {
+            if let Some((canon, root)) = Self::confine(cand, &roots) {
+                return Ok((canon, Some(root)));
+            }
+        }
+        Err(anyhow!(
+            "obsidian_qmd isolation: refusing {} (does not resolve inside the allowed vault roots)",
+            path.display()
+        ))
+    }
+
+    /// Canonical `obsidian:<relative_path>` family relative to whichever allowed root contains `locator`.
+    fn source_family_for(&self, locator: &str, roots: &[PathBuf]) -> Option<String> {
+        let p = Path::new(locator);
+        let root = roots
+            .iter()
+            .find(|r| p.starts_with(r))
+            .or_else(|| roots.first());
+        canonicalize_obsidian_source_family(locator, root.and_then(|r| r.to_str()))
+    }
+
+    /// Roots used for scans and source families: canonical roots in isolation mode, else the primary root.
+    fn scan_roots(&self) -> Vec<PathBuf> {
+        if self.isolated {
+            self.canonical_roots()
+        } else {
+            self.primary_root().map(Path::to_path_buf).into_iter().collect()
+        }
+    }
+
+    fn local_unreachable_error(&self) -> anyhow::Error {
+        anyhow!(
+            "obsidian_qmd local vault unreachable (no allowed vault root exists on disk); {}",
+            REMOTE_FALLBACK_BLOCKED
+        )
     }
 
     /// Strictly READ-ONLY `qmd search` or `qmd vsearch`. Never writes to `~/.cache/qmd`.
@@ -113,10 +244,8 @@ impl ObsidianQmdAdapter {
     /// Bounded read-only local `.md` fallback used ONLY when `vault_root` exists on disk
     /// and local `qmd` is unavailable or fails to query a collection.
     fn scan_local_vault_readonly(&self, query: &str, max_results: usize) -> Vec<EvidenceItem> {
-        let Some(ref root) = self.vault_root else {
-            return Vec::new();
-        };
-        if !root.is_dir() {
+        let roots: Vec<PathBuf> = self.scan_roots().into_iter().filter(|r| r.is_dir()).collect();
+        if roots.is_empty() {
             return Vec::new();
         }
         let tokens: Vec<String> = query
@@ -126,7 +255,7 @@ impl ObsidianQmdAdapter {
             .collect();
 
         let mut scored: Vec<(usize, PathBuf, usize)> = Vec::new();
-        let mut stack = vec![root.clone()];
+        let mut stack = roots.clone();
         let mut scanned = 0usize;
         while let Some(dir) = stack.pop() {
             if scanned >= 500 {
@@ -141,6 +270,9 @@ impl ObsidianQmdAdapter {
                     if name.starts_with('.') {
                         continue;
                     }
+                }
+                if self.isolated && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                    continue;
                 }
                 if p.is_dir() {
                     stack.push(p);
@@ -190,10 +322,7 @@ impl ObsidianQmdAdapter {
                     EvidenceTier::Primary,
                     opened.read_depth,
                 );
-                if let Some(fam) = canonicalize_obsidian_source_family(
-                    &opened.locator,
-                    self.vault_root.as_deref().and_then(|p| p.to_str()),
-                ) {
+                if let Some(fam) = self.source_family_for(&opened.locator, &roots) {
                     item.source_family = fam;
                 }
                 item.relevance_score = (0.55 + (score as f64 * 0.05)).min(0.95);
@@ -227,7 +356,24 @@ impl ObsidianQmdAdapter {
             .unwrap_or_else(|| "default".to_string())
     }
 
+    /// Every configured collection, deduplicated in order.
+    fn all_collections(&self) -> Vec<String> {
+        let mut cols: Vec<String> = Vec::new();
+        for c in &self.collections {
+            if !cols.contains(c) {
+                cols.push(c.clone());
+            }
+        }
+        if cols.is_empty() {
+            cols.push(self.primary_collection());
+        }
+        cols
+    }
+
     fn choose_collections(&self, query: &str) -> Vec<String> {
+        if self.query_all_collections {
+            return self.all_collections();
+        }
         let q = query.to_lowercase();
         let mut cols = vec![self.primary_collection()];
         let push_matching = |cols: &mut Vec<String>, suffix: &str| {
@@ -259,18 +405,11 @@ impl ObsidianQmdAdapter {
         line_range: Option<(usize, usize)>,
         include_backlinks: bool,
     ) -> Result<OpenResponse> {
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Some(ref root) = self.vault_root {
-            root.join(path)
-        } else {
-            path.to_path_buf()
-        };
+        let (resolved, rel_root) = self.resolve_note_path(path)?;
         let raw = std::fs::read_to_string(&resolved)
             .with_context(|| format!("failed to read Obsidian markdown file {}", resolved.display()))?;
 
-        let rel = self
-            .vault_root
+        let rel = rel_root
             .as_ref()
             .and_then(|root| resolved.strip_prefix(root).ok())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -325,9 +464,10 @@ impl ObsidianQmdAdapter {
     }
 
     fn find_backlinks(&self, target: &Path, limit: usize) -> Vec<String> {
-        let Some(ref vault_root) = self.vault_root else {
+        let roots = self.scan_roots();
+        if roots.is_empty() {
             return Vec::new();
-        };
+        }
         let Some(stem) = target.file_stem().and_then(|s| s.to_str()) else {
             return Vec::new();
         };
@@ -339,7 +479,7 @@ impl ObsidianQmdAdapter {
         let needle_hash = format!("[[{}#", stem);
 
         let mut results = Vec::new();
-        let mut stack = vec![vault_root.clone()];
+        let mut stack = roots.clone();
         let mut scanned = 0usize;
         while let Some(dir) = stack.pop() {
             if results.len() >= limit || scanned > 1800 {
@@ -355,6 +495,9 @@ impl ObsidianQmdAdapter {
                         continue;
                     }
                 }
+                if self.isolated && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                    continue;
+                }
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().and_then(|e| e.to_str()) == Some("md") && p != target {
@@ -364,10 +507,11 @@ impl ObsidianQmdAdapter {
                             || content.contains(&needle_pipe)
                             || content.contains(&needle_hash)
                         {
-                            let rel = p
-                                .strip_prefix(vault_root)
+                            let rel = roots
+                                .iter()
+                                .find_map(|r| p.strip_prefix(r).ok())
                                 .map(|x| x.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+                                .unwrap_or_else(|| p.to_string_lossy().replace('\\', "/"));
                             results.push(rel);
                             if results.len() >= limit {
                                 break;
@@ -477,45 +621,104 @@ impl SourceAdapter for ObsidianQmdAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        // Transparent remote hub fallback when local Obsidian vault is unset or missing on disk
-        if !self.has_local_vault() && self.remote_hub.is_configured() {
-            return self
-                .remote_hub
-                .query_source_evidence("obsidian_qmd", query, max_results)
-                .await;
+        if !self.has_local_vault() {
+            if self.disable_remote_fallback {
+                return Err(self.local_unreachable_error());
+            }
+            // Transparent remote hub fallback when local Obsidian vault is unset or missing on disk
+            if self.remote_hub.is_configured() {
+                return self
+                    .remote_hub
+                    .query_source_evidence("obsidian_qmd", query, max_results)
+                    .await;
+            }
+            if self.isolated {
+                return Err(anyhow!(
+                    "obsidian_qmd isolation: no allowed vault root exists on disk (fail-closed)"
+                ));
+            }
         }
 
         let collections = self.choose_collections(query);
-        let mut raw_hits: Vec<Value> = Vec::new();
         let mut qmd_succeeded = false;
-        for col in &collections {
-            if let Ok(mut hits) = self.run_qmd_query("search", query, col, max_results).await {
+        let bm25 = futures::future::join_all(
+            collections
+                .iter()
+                .map(|col| self.run_qmd_query("search", query, col, max_results)),
+        )
+        .await;
+        let mut per_collection: Vec<Vec<Value>> = Vec::with_capacity(bm25.len());
+        for res in bm25 {
+            if let Ok(hits) = res {
                 qmd_succeeded = true;
-                raw_hits.append(&mut hits);
+                per_collection.push(hits);
             }
         }
 
         // Semantic fallback (`vsearch`) if BM25 returned fewer than 2 hits
-        if raw_hits.len() < 2 {
-            let primary_col = self.primary_collection();
-            if let Ok(mut vhits) = self
-                .run_qmd_query("vsearch", query, &primary_col, max_results)
-                .await
-            {
-                qmd_succeeded = true;
-                raw_hits.append(&mut vhits);
+        if per_collection.iter().map(Vec::len).sum::<usize>() < 2 {
+            let vsearch_cols = if self.query_all_collections {
+                collections.clone()
+            } else {
+                vec![self.primary_collection()]
+            };
+            let vres = futures::future::join_all(
+                vsearch_cols
+                    .iter()
+                    .map(|col| self.run_qmd_query("vsearch", query, col, max_results)),
+            )
+            .await;
+            for res in vres {
+                if let Ok(hits) = res {
+                    qmd_succeeded = true;
+                    per_collection.push(hits);
+                }
             }
         }
+
+        // Query-all: round-robin interleave so every collection with hits survives the `max_results` cut.
+        let raw_hits: Vec<Value> = if self.query_all_collections {
+            let mut iters: Vec<std::vec::IntoIter<Value>> =
+                per_collection.into_iter().map(Vec::into_iter).collect();
+            let mut out = Vec::new();
+            loop {
+                let mut progressed = false;
+                for it in iters.iter_mut() {
+                    if let Some(v) = it.next() {
+                        out.push(v);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            out
+        } else {
+            per_collection.into_iter().flatten().collect()
+        };
 
         if raw_hits.is_empty() && !qmd_succeeded && self.has_local_vault() {
             return Ok(self.scan_local_vault_readonly(query, max_results));
         }
 
+        let family_roots = self.scan_roots();
         let mut seen_paths = HashSet::new();
         let mut items = Vec::new();
         for hit in raw_hits {
-            let Some(file_path) = hit.get("file").and_then(|v| v.as_str()) else {
+            let Some(hit_path) = hit.get("file").and_then(|v| v.as_str()) else {
                 continue;
+            };
+            // Isolation: drop every hit that does not canonicalize inside an allowed root.
+            let confined_path;
+            let file_path: &str = if self.isolated {
+                let Some((canon, _)) = Self::confine(Path::new(hit_path), &family_roots) else {
+                    continue;
+                };
+                confined_path = canon.to_string_lossy().to_string();
+                &confined_path
+            } else {
+                hit_path
             };
             if !seen_paths.insert(file_path.to_string()) {
                 continue;
@@ -541,10 +744,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
                 EvidenceTier::Primary,
                 ReadDepth::SnippetOnly,
             );
-            if let Some(fam) = canonicalize_obsidian_source_family(
-                file_path,
-                self.vault_root.as_deref().and_then(|p| p.to_str()),
-            ) {
+            if let Some(fam) = self.source_family_for(file_path, &family_roots) {
                 item.source_family = fam;
             }
             item.relevance_score = score.clamp(0.0, 1.0);
@@ -593,8 +793,13 @@ impl SourceAdapter for ObsidianQmdAdapter {
         match self.read_note_window(Path::new(cleaned), line_range, true) {
             Ok(opened) => Ok(opened),
             Err(local_err) => {
-                if !self.has_local_vault() && self.remote_hub.is_configured() {
-                    return self.remote_hub.open(locator, line_range).await;
+                if !self.has_local_vault() {
+                    if self.disable_remote_fallback {
+                        return Err(local_err.context(self.local_unreachable_error()));
+                    }
+                    if self.remote_hub.is_configured() {
+                        return self.remote_hub.open(locator, line_range).await;
+                    }
                 }
                 Err(local_err)
             }

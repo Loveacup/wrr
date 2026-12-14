@@ -60,7 +60,9 @@ pub fn aggregate_feedback_events(
     if let Some(doc) = doctor {
         for ch in &doc.channels {
             let (fc, rc) = match ch.status {
-                HealthStatus::Ok | HealthStatus::OptionalUnconfigured => continue,
+                HealthStatus::Ok | HealthStatus::OptionalUnconfigured | HealthStatus::Disabled => {
+                    continue
+                }
                 HealthStatus::MissingConfig => (FaultClass::MissingConfig, "doctor_missing_config"),
                 HealthStatus::LocalOrAuthFault => {
                     (FaultClass::ExpiredAuthOrSession, "doctor_auth_or_local_fault")

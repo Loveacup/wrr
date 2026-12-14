@@ -2,6 +2,7 @@ use crate::decision::google_decision::{
     build_decisions_request, GoogleNoulQuestion, GOOGLE_DECISIONS_ENDPOINT,
 };
 use crate::profile::{
+    is_source_disabled_in, resolved_disabled_sources,
     resolve_binary, resolve_orca_binary, resolved_deepseek_anthropic_url,
     resolved_grok_allow_opencli_fallback, resolved_grok_prefer_opencli, resolved_grok_relay_model,
     resolved_grok_relay_urls, resolved_local_judge_model, resolved_local_judge_url,
@@ -29,9 +30,36 @@ use crate::types::{now_rfc3339, ChannelHealth, DoctorReport, HealthStatus};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio::process::Command;
+
+fn disabled_channel(id: &str, category: &str) -> ChannelHealth {
+    ChannelHealth {
+        id: id.to_string(),
+        category: category.to_string(),
+        status: HealthStatus::Disabled,
+        latency_ms: None,
+        endpoint: None,
+        models: vec![],
+        detail: "disabled by profile disabled_sources (hard-blocked; not probed)".to_string(),
+    }
+}
+
+/// Runs `probe` only when `id` is not in `disabled_sources`. The probe future is never polled
+/// for a disabled channel, so no process, file, or network call is made.
+async fn gated<F: Future<Output = ChannelHealth>>(
+    disabled: &[String],
+    id: &str,
+    category: &str,
+    probe: F,
+) -> ChannelHealth {
+    if is_source_disabled_in(disabled, id) {
+        return disabled_channel(id, category);
+    }
+    probe.await
+}
 
 pub fn health_cache_path() -> PathBuf {
     cache_root().join("health.json")
@@ -67,6 +95,8 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
+    let disabled = resolved_disabled_sources();
+    let d = disabled.as_slice();
 
     let (
         jev_h,
@@ -100,25 +130,25 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         probe_google_decision(live, &secrets, &client),
         probe_local_h200(live, &secrets, &lan_client),
         probe_magpie_nas(live, &lan_client),
-        probe_gemini_search(live, &secrets, &client),
-        probe_gpt_search(live, &secrets, &client),
-        probe_deepseek(live, &secrets, &client),
-        probe_grok(live, &secrets, &client),
-        probe_exa(live, &secrets, &client),
-        probe_tavily(live, &secrets, &client),
-        probe_brave(live, &secrets, &client),
-        probe_bocha(live, &secrets, &client),
-        probe_obsidian_qmd(live, &remote_hub),
-        probe_linear(live, &secrets, &client, &remote_hub),
-        probe_github(live, &secrets, &client),
-        probe_academic(live, &client),
-        probe_packages(live, &client),
-        probe_opencli(live),
-        probe_agent_reach(live),
-        probe_sag(live, &secrets, &lan_client),
-        probe_hindsight(live, &lan_client),
-        probe_x_public(live, &client),
-        probe_bilibili_public(live, &client),
+        gated(d, "model_search:gemini", "model_search", probe_gemini_search(live, &secrets, &client)),
+        gated(d, "model_search:gpt", "model_search", probe_gpt_search(live, &secrets, &client)),
+        gated(d, "model_search:deepseek", "model_search", probe_deepseek(live, &secrets, &client)),
+        gated(d, "model_search:grok", "model_search", probe_grok(live, &secrets, &client)),
+        gated(d, "exa", "primary_source", probe_exa(live, &secrets, &client)),
+        gated(d, "tavily", "primary_source", probe_tavily(live, &secrets, &client)),
+        gated(d, "brave", "primary_source", probe_brave(live, &secrets, &client)),
+        gated(d, "bocha", "primary_source", probe_bocha(live, &secrets, &client)),
+        gated(d, "obsidian_qmd", "primary_source", probe_obsidian_qmd(live, &remote_hub)),
+        gated(d, "linear", "primary_source", probe_linear(live, &secrets, &client, &remote_hub)),
+        gated(d, "github", "primary_source", probe_github(live, &secrets, &client)),
+        gated(d, "academic", "primary_source", probe_academic(live, &client)),
+        gated(d, "packages", "primary_source", probe_packages(live, &client)),
+        gated(d, "opencli", "primary_source", probe_opencli(live)),
+        gated(d, "agent_reach", "primary_source", probe_agent_reach(live)),
+        gated(d, "sag", "optional_local", probe_sag(live, &secrets, &lan_client)),
+        gated(d, "hindsight", "optional_local", probe_hindsight(live, &lan_client)),
+        gated(d, "x_public", "open_extractor", probe_x_public(live, &client)),
+        gated(d, "bilibili_public", "open_extractor", probe_bilibili_public(live, &client)),
         probe_composio(live, &secrets),
         probe_monid(live, &secrets),
         probe_mcporter(live),
@@ -161,6 +191,11 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
     channels.extend(composio_h);
     channels.extend(monid_h);
     channels.extend(mcporter_h);
+    for ch in &mut channels {
+        if ch.status != HealthStatus::Disabled && is_source_disabled_in(d, &ch.id) {
+            *ch = disabled_channel(&ch.id, &ch.category);
+        }
+    }
 
     let cache_path = health_cache_path();
     let report = DoctorReport {

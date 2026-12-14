@@ -63,6 +63,7 @@ pub fn is_source_healthy(desc: &SourceDescriptor) -> bool {
             | HealthStatus::UpstreamError
             | HealthStatus::LocalOrAuthFault
             | HealthStatus::OptionalUnconfigured
+            | HealthStatus::Disabled
     )
 }
 

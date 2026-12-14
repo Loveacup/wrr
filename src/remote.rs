@@ -1,4 +1,4 @@
-use crate::profile::resolved_remote_serve_urls;
+use crate::profile::{resolved_disable_remote_fallback, resolved_remote_serve_urls};
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
@@ -71,7 +71,12 @@ pub struct RemoteHubClient {
 }
 
 impl RemoteHubClient {
+    /// Configured hubs from env/profile; always disabled when `disable_remote_fallback=true`
+    /// (environment `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS` cannot re-enable it).
     pub fn from_env_and_profile(secrets: SecretStore) -> Self {
+        if resolved_disable_remote_fallback() {
+            return Self::disabled(secrets);
+        }
         Self::with_urls(resolved_remote_serve_urls(), secrets)
     }
 
