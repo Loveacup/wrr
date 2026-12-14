@@ -7,7 +7,7 @@ use crate::profile::{
     resolved_grok_allow_opencli_fallback, resolved_grok_prefer_opencli, resolved_grok_relay_model,
     resolved_grok_relay_urls, resolved_local_judge_model, resolved_local_judge_url,
     resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
-    resolved_obsidian_vault_path,
+    resolved_obsidian_vault_roots,
 };
 use crate::remote::{RemoteHubClient, RemoteHubProbeError};
 use crate::secrets::{sanitize_child_env, SecretStore};
@@ -1696,7 +1696,14 @@ pub async fn probe_obsidian_qmd_with_local(
 }
 
 pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> ChannelHealth {
-    probe_obsidian_qmd_with_local(live, resolved_obsidian_vault_path(), resolve_binary("qmd"), remote_hub).await
+    // Probe the first allowed root present on disk (`obsidian_vault_path`, then `obsidian_vault_roots`).
+    let roots = resolved_obsidian_vault_roots();
+    let vault_root = roots
+        .iter()
+        .find(|r| r.is_dir())
+        .or_else(|| roots.first())
+        .map(|r| r.to_string_lossy().to_string());
+    probe_obsidian_qmd_with_local(live, vault_root, resolve_binary("qmd"), remote_hub).await
 }
 
 pub async fn probe_github_with_base(
