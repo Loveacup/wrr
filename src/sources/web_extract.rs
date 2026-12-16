@@ -1529,6 +1529,7 @@ mod tests {
             Self { key, prev }
         }
 
+        #[cfg(unix)]
         fn remove(key: &'static str) -> Self {
             let prev = std::env::var(key).ok();
             std::env::remove_var(key);

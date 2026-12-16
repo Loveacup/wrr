@@ -246,10 +246,21 @@ fn main() -> Result<()> {
         std::env::set_var("WRR_PROFILE_PATH", p);
     }
     install_explicit_profile()?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(cli))
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Unoptimized query and doctor futures exceed the default MSVC main stack.
+    #[cfg(all(windows, debug_assertions))]
+    runtime.thread_stack_size(8 * 1024 * 1024);
+    let runtime = runtime.enable_all().build()?;
+    #[cfg(all(windows, debug_assertions))]
+    {
+        return std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || runtime.block_on(run(cli)))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+    #[cfg(not(all(windows, debug_assertions)))]
+    runtime.block_on(run(cli))
 }
 
 async fn run(cli: Cli) -> Result<()> {
