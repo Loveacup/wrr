@@ -61,6 +61,9 @@ impl OpenCliAdapter {
         }
     }
 
+    pub(super) fn local_only() -> Self {
+        Self { opencli_bin: resolve_binary_or_name("opencli"), remote_ssh: None }
+    }
     pub async fn run_opencli_json(&self, args: &[&str]) -> Result<Value> {
         let mut full_args: Vec<&str> = args.to_vec();
         if !full_args.contains(&"-f") && !full_args.contains(&"--format") {

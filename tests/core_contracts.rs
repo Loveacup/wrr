@@ -771,6 +771,18 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     )
     .await;
     assert_eq!(st_unauth, 401);
+    for (token, hop, expected) in [
+        ("wrong", "2", 401),
+        ("unit-test-bearer-secret", "0", 200),
+        ("unit-test-bearer-secret", "1", 200),
+        ("unit-test-bearer-secret", "2", 508),
+        ("unit-test-bearer-secret", "999", 508),
+        ("unit-test-bearer-secret", "-1", 400),
+        ("unit-test-bearer-secret", "abc", 400),
+    ] {
+        let request = format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-WRR-Hop: {hop}\r\n\r\n");
+        assert_eq!(send_raw_http(addr, &request).await.0, expected);
+    }
 
     // Valid Bearer token => 200 OK on /v1/health with version 0.3.0
     let (st_ok, body_ok) = send_raw_http(

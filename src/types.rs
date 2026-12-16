@@ -688,6 +688,10 @@ pub struct HopTrace {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResponse {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_metadata: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_errors: std::collections::BTreeMap<String, String>,
     pub session_id: String,
     #[serde(default = "default_query_status_str")]
     pub status: String,
@@ -799,6 +803,10 @@ pub struct ChannelHealth {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
+    #[serde(default)]
+    pub remote_hub: serde_json::Value,
+    #[serde(default)]
+    pub source_routes: std::collections::BTreeMap<String, serde_json::Value>,
     pub generated_at: String,
     pub live_probed: bool,
     pub cache_path: String,

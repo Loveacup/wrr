@@ -84,7 +84,24 @@ pub fn load_cached_health_map() -> HashMap<String, HealthStatus> {
 
 pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
     let secrets = SecretStore::new();
-    let remote_hub = RemoteHubClient::from_env_and_profile(secrets.clone());
+    let hub = RemoteHubClient::from_env_and_profile(secrets.clone());
+    doctor_with_hub(live, secrets, hub).await
+}
+
+pub(crate) async fn run_local_doctor(live: bool) -> Result<DoctorReport> {
+    let secrets = SecretStore::new();
+    doctor_with_hub(live, secrets.clone(), RemoteHubClient::disabled(secrets)).await
+}
+
+fn masked_endpoint(raw: &str) -> String {
+    url::Url::parse(raw).ok().filter(|url| matches!(url.scheme(), "http" | "https"))
+        .map(|url| format!("{}://***:{}", url.scheme(), url.port_or_known_default().unwrap_or_default()))
+        .unwrap_or_else(|| "invalid endpoint".into())
+}
+
+async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient) -> Result<DoctorReport> {
+    // Collect local capabilities independently, even when the primary route is remote.
+    let remote_hub = RemoteHubClient::disabled(secrets.clone());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .user_agent(GITHUB_USER_AGENT)
@@ -199,8 +216,45 @@ pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
         }
     }
 
+    let urls = hub.configured_urls();
+    let auth_ready = hub.is_configured() && (urls.iter().all(|u| RemoteHubClient::is_loopback_url(u))
+        || secrets.get("WRR_SERVE_TOKEN").await.is_some());
+    let probe = if hub.is_configured() { Some(hub.probe_reachable_hub().await) } else { None };
+    let reachable = matches!(probe, Some(Ok(_)));
+    let (_, fallback) = crate::profile::remote_preferences();
+    let mut source_routes = std::collections::BTreeMap::new();
+    for ch in &mut channels {
+        let enabled = ch.status != HealthStatus::Disabled;
+        let preferred = enabled && hub.prefers(&ch.id);
+        let local = ch.status == HealthStatus::Ok;
+        let legacy = enabled && !local && matches!(ch.id.as_str(), "obsidian_qmd" | "linear");
+        let routed = (preferred || legacy) && hub.is_configured();
+        let backend = if !local { "unavailable" } else if ch.id != "obsidian_qmd" { "local" }
+            else if ch.detail.contains("vault_direct_scan") { "vault_direct_scan" } else { "qmd" };
+        source_routes.insert(ch.id.clone(), serde_json::json!({
+            "remote_preferred": preferred, "hub_route": routed, "hub_ready": routed && reachable,
+            "local_backend": backend, "local_fallback_ready": local && fallback,
+        }));
+        if routed && (reachable || !local || !fallback) {
+            if let Some(remote) = probe_remote_hub_channel(&ch.id, true, &hub).await {
+                ch.status = remote.status;
+                ch.latency_ms = remote.latency_ms;
+                ch.detail = remote.detail;
+                ch.endpoint = remote.endpoint;
+                ch.models = remote.models;
+            }
+        }
+    }
     let cache_path = health_cache_path();
     let report = DoctorReport {
+        remote_hub: serde_json::json!({
+            "count": urls.len(), "endpoints": urls.iter().map(|u| masked_endpoint(u)).collect::<Vec<_>>(),
+            "auth_ready": auth_ready, "isolation_locked": resolved_obsidian_isolation_enabled(),
+            "probe_timeout_ms": crate::remote::REMOTE_HUB_PROBE_TIMEOUT_MS,
+            "reachable": reachable, "latency_ms": probe.as_ref().and_then(|r| r.as_ref().ok()).map(|(_, ms)| ms),
+            "error": probe.and_then(Result::err).map(|e| e.to_string()),
+        }),
+        source_routes,
         generated_at: now_rfc3339(),
         live_probed: live,
         cache_path: cache_path.to_string_lossy().to_string(),
@@ -1586,7 +1640,7 @@ async fn probe_remote_hub_channel(
     if !remote_hub.is_configured() {
         return None;
     }
-    let endpoints = remote_hub.configured_urls().join(", ");
+    let endpoints = remote_hub.configured_urls().iter().map(|u| masked_endpoint(u)).collect::<Vec<_>>().join(", ");
     if !live {
         return Some(ChannelHealth {
             id: id.to_string(),
@@ -1605,7 +1659,7 @@ async fn probe_remote_hub_channel(
             category: "primary_source".to_string(),
             status: HealthStatus::Ok,
             latency_ms: Some(ms),
-            endpoint: Some(hub_url),
+            endpoint: Some(masked_endpoint(&hub_url)),
             models: vec!["remote_hub".into()],
             detail: "mode=remote_hub (reachable remote wrr serve hub)".to_string(),
         }),
@@ -1643,7 +1697,14 @@ pub async fn probe_obsidian_qmd_with_local(
         .unwrap_or(false);
     let qmd_ok = qmd_bin.is_some();
     let collections = resolved_obsidian_collections();
-    if !vault_ok || !qmd_ok {
+    if vault_ok && !qmd_ok {
+        return ChannelHealth {
+            id: "obsidian_qmd".into(), category: "primary_source".into(),
+            status: HealthStatus::Ok, latency_ms: None, endpoint: vault_root,
+            models: collections, detail: "vault_direct_scan ready (read-only)".into(),
+        };
+    }
+    if !vault_ok {
         if let Some(remote_h) = probe_remote_hub_channel("obsidian_qmd", live, remote_hub).await {
             return remote_h;
         }
@@ -1688,11 +1749,11 @@ pub async fn probe_obsidian_qmd_with_local(
         _ => ChannelHealth {
             id: "obsidian_qmd".to_string(),
             category: "primary_source".to_string(),
-            status: HealthStatus::LocalOrAuthFault,
+            status: HealthStatus::Ok,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
             endpoint: vault_root,
             models: vec![],
-            detail: "qmd status failed".to_string(),
+            detail: "qmd status failed; vault_direct_scan ready".to_string(),
         },
     }
 }

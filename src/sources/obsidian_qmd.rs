@@ -217,7 +217,8 @@ impl ObsidianQmdAdapter {
             "json",
             "--full-path",
         ]);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        cmd.kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output())
             .await
             .map_err(|_| anyhow!("qmd {} timed out", subcmd))?
             .context("failed to execute qmd")?;
@@ -234,22 +235,31 @@ impl ObsidianQmdAdapter {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Array(Vec::new()));
-        Ok(parsed.as_array().cloned().unwrap_or_default())
+        serde_json::from_str(trimmed).context("invalid qmd results")
     }
 
     /// Bounded read-only local `.md` fallback used ONLY when `vault_root` exists on disk
     /// and local `qmd` is unavailable or fails to query a collection.
     fn scan_local_vault_readonly(&self, query: &str, max_results: usize) -> Vec<EvidenceItem> {
-        let roots: Vec<PathBuf> = self.scan_roots().into_iter().filter(|r| r.is_dir()).collect();
+        let roots = self.canonical_roots();
         if roots.is_empty() {
             return Vec::new();
         }
-        let tokens: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() >= 2)
-            .collect();
+        let mut tokens = HashSet::new();
+        for word in query.split(|c: char| !c.is_alphanumeric()) {
+            if word.is_empty() { continue; }
+            tokens.insert(word.to_ascii_lowercase());
+            let mut prev = None;
+            for ch in word.chars() {
+                if ('㐀'..='鿿').contains(&ch) {
+                    if let Some(first) = prev { tokens.insert(format!("{first}{ch}")); }
+                    prev = Some(ch);
+                } else {
+                    prev = None;
+                }
+            }
+        }
+        if tokens.is_empty() || max_results == 0 { return Vec::new(); }
 
         let mut scored: Vec<(usize, PathBuf, usize)> = Vec::new();
         let mut stack = roots.clone();
@@ -268,37 +278,32 @@ impl ObsidianQmdAdapter {
                         continue;
                     }
                 }
-                if self.isolated && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
                     continue;
                 }
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) && p.is_file() {
+                    if scanned >= 500 { break; }
                     scanned += 1;
-                    if let Ok(content) = std::fs::read_to_string(&p) {
-                        let low = content.to_ascii_lowercase();
-                        let fname_low = p.to_string_lossy().to_ascii_lowercase();
+                    let Some((p, root)) = Self::confine(&p, &roots) else { continue; };
+                    if let Ok(mut low) = std::fs::read_to_string(&p) {
+                        low.make_ascii_lowercase();
+                        let fname_low = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_ascii_lowercase();
                         let mut score = 0usize;
-                        let mut matched_line = 1usize;
+                        let mut matched_line = None;
                         for tok in &tokens {
                             if fname_low.contains(tok) {
                                 score += 3;
                             }
-                            if low.contains(tok) {
+                            if let Some(pos) = low.find(tok) {
                                 score += 2;
-                                if matched_line == 1 {
-                                    if let Some((idx, _)) = content
-                                        .lines()
-                                        .enumerate()
-                                        .find(|(_, l)| l.to_ascii_lowercase().contains(tok))
-                                    {
-                                        matched_line = idx + 1;
-                                    }
-                                }
+                                matched_line = Some(matched_line.unwrap_or(pos).min(pos));
                             }
                         }
                         if score > 0 {
-                            scored.push((score, p, matched_line));
+                            let line = low[..matched_line.unwrap_or(0)].bytes().filter(|b| *b == b'\n').count() + 1;
+                            scored.push((score, p, line));
                         }
                     }
                 }
@@ -310,7 +315,7 @@ impl ObsidianQmdAdapter {
         for (score, path, hit_line) in scored.into_iter().take(max_results) {
             let start = hit_line.saturating_sub(12).max(1);
             let end = hit_line + 38;
-            if let Ok(opened) = self.read_note_window(&path, Some((start, end)), items.len() < 2) {
+            if let Ok(opened) = self.read_note_window(&path, Some((start, end)), false) {
                 let mut item = EvidenceItem::new(
                     "obsidian_qmd",
                     &opened.locator,
@@ -336,7 +341,9 @@ impl ObsidianQmdAdapter {
                     "total_lines": opened.total_lines,
                     "matched_line": hit_line,
                     "vault_rel_path": opened.metadata.get("vault_rel_path"),
-                    "mode": "local_md_scan"
+                    "mode": "local_md_scan",
+                    "via_remote_hub": false,
+                    "search_backend": "vault_direct_scan"
                 });
                 items.push(item);
             }
@@ -492,7 +499,7 @@ impl ObsidianQmdAdapter {
                         continue;
                     }
                 }
-                if self.isolated && entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
                     continue;
                 }
                 if p.is_dir() {
@@ -628,12 +635,11 @@ impl SourceAdapter for ObsidianQmdAdapter {
                     "obsidian_qmd isolation: no allowed vault root exists on disk (fail-closed, no remote fallback)"
                 ));
             }
-            // Transparent remote hub fallback when local Obsidian vault is unset or missing on disk
             if self.remote_hub.is_configured() {
-                return self
-                    .remote_hub
-                    .query_source_evidence("obsidian_qmd", query, max_results)
-                    .await;
+                return self.remote_hub.query_source_evidence("obsidian_qmd", query, max_results).await;
+            }
+            if self.qmd_bin.is_none() {
+                return Err(anyhow!("no local vault or qmd available"));
             }
         }
 
@@ -696,7 +702,10 @@ impl SourceAdapter for ObsidianQmdAdapter {
             per_collection.into_iter().flatten().collect()
         };
 
-        if raw_hits.is_empty() && !qmd_succeeded && self.has_local_vault() {
+        if !qmd_succeeded {
+            if !self.has_local_vault() {
+                return Err(anyhow!("qmd unavailable and no local vault exists"));
+            }
             return Ok(self.scan_local_vault_readonly(query, max_results));
         }
 
@@ -771,6 +780,8 @@ impl SourceAdapter for ObsidianQmdAdapter {
                     });
                 }
             }
+            item.metadata["via_remote_hub"] = false.into();
+            item.metadata["search_backend"] = "qmd".into();
             items.push(item);
             if items.len() >= max_results {
                 break;

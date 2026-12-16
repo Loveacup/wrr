@@ -5,12 +5,8 @@ use std::path::PathBuf;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
-use wrr::profile::{
-    install_explicit_profile, reject_blank_explicit_profile, resolved_disable_remote_fallback,
-    resolved_obsidian_isolation_enabled,
-};
-use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
-use wrr::secrets::SecretStore;
+use wrr::profile::{install_explicit_profile, reject_blank_explicit_profile};
+use wrr::remote::RemoteMode;
 use wrr::serve::run_serve;
 use wrr::setup::run_setup;
 use wrr::sources::web_extract::CaptchaRequiredError;
@@ -68,6 +64,8 @@ enum Commands {
         /// Forward query to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
+        #[arg(long, value_enum, default_value = "auto")]
+        remote_mode: RemoteMode,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -100,6 +98,8 @@ enum Commands {
         /// Forward open request to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
+        #[arg(long, value_enum, default_value = "auto")]
+        remote_mode: RemoteMode,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -195,34 +195,6 @@ fn validate_max_monid_usd(max_monid_usd: f64) -> Result<f64> {
     Ok(max_monid_usd)
 }
 
-fn build_explicit_remote_hub(raw_url: &str, secrets: SecretStore) -> Result<RemoteHubClient> {
-    if resolved_disable_remote_fallback() {
-        anyhow::bail!(
-            "--remote refused: profile sets disable_remote_fallback=true (fail-closed, no remote hub contacted)"
-        );
-    }
-    if resolved_obsidian_isolation_enabled() {
-        anyhow::bail!(
-            "--remote refused: profile sets obsidian_vault_roots (isolation mode, fail-closed, no remote hub contacted)"
-        );
-    }
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        let hub = RemoteHubClient::from_env_and_profile(secrets);
-        if !hub.is_configured() {
-            anyhow::bail!(
-                "--remote requested, but no remote hub configured (set remote_serve_urls in ~/.config/wrr/profile.json, WRR_REMOTE_URL / WRR_REMOTE_SERVE_URLS, or pass --remote <URL>)"
-            );
-        }
-        Ok(hub)
-    } else {
-        Ok(RemoteHubClient::with_urls(
-            vec![trimmed.to_string()],
-            secrets,
-        ))
-    }
-}
-
 fn print_query_response(resp: &QueryResponse, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(resp)?);
@@ -236,6 +208,12 @@ fn print_query_response(resp: &QueryResponse, json: bool) -> Result<()> {
             resp.judgment.backend_used
         );
         println!("{}", resp.summary);
+        for (id, route) in &resp.source_metadata {
+            println!("  {id} {route}");
+        }
+        for (id, error) in &resp.source_errors {
+            eprintln!("  {id} {error}");
+        }
         println!("\nCitations ({}):", resp.citations.len());
         for c in &resp.citations {
             println!(
@@ -288,6 +266,7 @@ async fn run(cli: Cli) -> Result<()> {
             allow_paid_monid,
             max_monid_usd,
             remote,
+            remote_mode,
             json,
         } => {
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
@@ -300,37 +279,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .collect::<Vec<_>>()
             });
 
-            if let Some(remote_target) = remote {
-                let secrets = SecretStore::new();
-                let hub = build_explicit_remote_hub(&remote_target, secrets)?;
-                let resp = hub
-                    .query(&RemoteQueryRequest {
-                        question,
-                        context,
-                        session_id: session,
-                        steering,
-                        judge: Some(judge_mode.as_str().to_string()),
-                        mode: Some(delivery_mode.as_str().to_string()),
-                        sources: explicit_sources,
-                        max_hops: Some(max_hops),
-                        allow_paid_monid: Some(allow_paid_monid),
-                        max_monid_usd: Some(max_monid_usd),
-                    })
-                    .await?;
-                if delivery_mode == DeliveryMode::Staged {
-                    let ev = serde_json::json!({
-                        "event": "final_report",
-                        "preliminary_unverified": false,
-                        "report": resp,
-                    });
-                    println!("{}", serde_json::to_string(&ev)?);
-                } else {
-                    print_query_response(&resp, json)?;
-                }
-                return Ok(());
-            }
-
-            let engine = ResearchEngine::new(judge_mode);
+            let engine = ResearchEngine::routed(judge_mode, remote_mode, remote.as_deref())?;
             let opts = QueryOptions {
                 question,
                 context,
@@ -368,6 +317,7 @@ async fn run(cli: Cli) -> Result<()> {
             allow_paid_monid,
             max_monid_usd,
             remote,
+            remote_mode,
             json,
         } => {
             let line_range = match lines {
@@ -391,17 +341,8 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_paid_monid,
                 max_monid_usd,
             };
-            let res = if let Some(remote_target) = remote {
-                let secrets = SecretStore::new();
-                let hub = build_explicit_remote_hub(&remote_target, secrets)?;
-                hub.open_with_options(&locator, &open_opts).await
-            } else {
-                let engine = ResearchEngine::new(JudgeMode::Heuristic);
-                engine
-                    .sources()
-                    .open_locator_with_options(&locator, open_opts)
-                    .await
-            };
+            let engine = ResearchEngine::routed(JudgeMode::Heuristic, remote_mode, remote.as_deref())?;
+            let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
             match res {
                 Ok(resp) => print_open_response(&resp, json)?,
                 Err(err) => {
@@ -424,6 +365,10 @@ async fn run(cli: Cli) -> Result<()> {
                     "WRR Doctor (live={}, cache={}):",
                     report.live_probed, report.cache_path
                 );
+                println!("Remote hub {}", report.remote_hub);
+                for (id, route) in &report.source_routes {
+                    println!("  {id} {route}");
+                }
                 for ch in &report.channels {
                     println!(
                         "  [{:?}] {:<24} {:<16} {}ms — {}",

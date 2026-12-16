@@ -61,6 +61,7 @@ pub trait SourceAdapter: Send + Sync {
 }
 
 pub struct SourceRegistry {
+    pub(crate) hub: RemoteHubClient,
     adapters: Vec<Arc<dyn SourceAdapter>>,
     by_id: HashMap<String, Arc<dyn SourceAdapter>>,
     dynamic_adapters: RwLock<Vec<Arc<dyn SourceAdapter>>>,
@@ -102,7 +103,7 @@ impl SourceRegistry {
         health_map: HashMap<String, HealthStatus>,
         remote_hub: RemoteHubClient,
     ) -> Self {
-        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
+        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.legacy_adapter("obsidian_qmd")));
         let composio = Arc::new(composio::ComposioClient::new(secrets.clone()));
         let exa_adapter = Arc::new(exa::ExaDirectAdapter::new(secrets.clone()));
         let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
@@ -154,7 +155,7 @@ impl SourceRegistry {
         composio: Arc<composio::ComposioClient>,
         exa_adapter: Arc<exa::ExaDirectAdapter>,
     ) -> Self {
-        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.clone()));
+        let obs = Arc::new(obsidian_qmd::ObsidianQmdAdapter::new(remote_hub.legacy_adapter("obsidian_qmd")));
         let monid = Arc::new(monid::MonidClient::new(secrets.clone()));
         let x_public = Arc::new(x_public::XPublicClient::new());
         let bilibili_public = Arc::new(bilibili_public::BilibiliPublicClient::new());
@@ -219,7 +220,7 @@ impl SourceRegistry {
             Arc::new(web_apis::TavilyAdapter::new(secrets.clone())),
             Arc::new(web_apis::BraveAdapter::new(secrets.clone())),
             Arc::new(composio::ComposioYouSearchAdapter::new(composio.clone())),
-            Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub)),
+            Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub.legacy_adapter("linear"))),
             Arc::new(github::GitHubAdapter::new(secrets.clone())),
             Arc::new(academic::AcademicAdapter::new()),
             Arc::new(packages::PackagesAdapter::new()),
@@ -242,7 +243,11 @@ impl SourceRegistry {
             Arc::new(mcporter::TikHubAdapter::reddit()),
             Arc::new(mcporter::TikHubAdapter::twitter()),
             Arc::new(mcporter::TikHubAdapter::youtube()),
-            Arc::new(opencli::OpenCliAdapter::new()),
+            Arc::new(if remote_hub.local_only() || remote_hub.prefers("opencli") {
+                opencli::OpenCliAdapter::local_only()
+            } else {
+                opencli::OpenCliAdapter::new()
+            }),
             Arc::new(opencli::AgentReachAdapter::new()),
             Arc::new(optional_local::SagAdapter::new(secrets.clone())),
             Arc::new(optional_local::HindsightAdapter::new()),
@@ -273,6 +278,7 @@ impl SourceRegistry {
         Self {
             adapters,
             by_id,
+            hub: remote_hub,
             dynamic_adapters: RwLock::new(initial_dynamic),
             health_map,
             secrets,
@@ -699,6 +705,45 @@ impl SourceRegistry {
         opts: OpenOptions,
     ) -> Result<OpenResponse> {
         let loc = locator.trim();
+        let http = loc.starts_with("http://") || loc.starts_with("https://");
+        let id = if !http && (std::path::Path::new(loc).is_absolute() || loc.starts_with("obsidian://") || loc.ends_with(".md")) {
+            "obsidian_qmd".to_owned()
+        } else if linear::LinearAdapter::is_linear_locator(loc) {
+            "linear".to_owned()
+        } else if packages::PackagesAdapter::is_package_locator(loc) {
+            "packages".to_owned()
+        } else if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
+            format!("monid:{provider}:{endpoint}")
+        } else if http {
+            let parsed = url::Url::parse(loc)?;
+            let host = parsed.host_str().unwrap_or_default();
+            let social = detect_social_profile_adapter_id(loc);
+            if opts.l0_only { "l0_normalize" }
+            else if matches!(host, "github.com" | "raw.githubusercontent.com" | "www.github.com") { "github" }
+            else if academic::AcademicAdapter::is_academic_locator(loc) { "academic" }
+            else if host == "bilibili.com" || host.ends_with(".bilibili.com") { "bilibili_public" }
+            else if social == Some("monid:x") && self.hub.prefers("x_public") { "x_public" }
+            else { social.unwrap_or("http_fetch") }.to_owned()
+        } else {
+            "obsidian_qmd".to_owned()
+        };
+        if !self.hub.prefers(&id) {
+            return self.open_local(loc, opts).await;
+        }
+        self.reject_disabled([&id])?;
+        match self.hub.open_with_options(loc, &opts).await {
+            Ok(result) => Ok(result),
+            Err(e) if self.hub.may_fallback(&e) => {
+                let mut result = self.open_local(loc, opts).await
+                    .map_err(|local| anyhow!("{id}: remote: {e}; local: {local}"))?;
+                mark_fallback(&mut result.metadata, &e);
+                Ok(result)
+            }
+            Err(e) => Err(anyhow!("{id}: remote: {e}")),
+        }
+    }
+
+    async fn open_local(&self, loc: &str, opts: OpenOptions) -> Result<OpenResponse> {
         let line_range = opts.line_range;
         let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
         if !is_http_url
@@ -996,7 +1041,7 @@ impl SourceRegistry {
         if let Some(obs) = self.routed_adapter("obsidian_qmd")? {
             return obs.open(loc, line_range).await;
         }
-        Err(anyhow!("unsupported locator '{}'", locator))
+        Err(anyhow!("unsupported locator '{}'", loc))
     }
 
     async fn fetch_stage1_http(&self, url: &str) -> Result<(reqwest::StatusCode, String, String, String)> {
@@ -1279,6 +1324,14 @@ fn finalize_http_open_response(
     resp
 }
 
+pub(crate) fn mark_fallback(meta: &mut serde_json::Value, error: &anyhow::Error) {
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    meta["via_remote_hub"] = false.into();
+    meta["remote_fallback"] = true.into();
+    meta["remote_fallback_reason"] = error.to_string().into();
+}
 fn detect_social_profile_adapter_id(raw_url: &str) -> Option<&'static str> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();

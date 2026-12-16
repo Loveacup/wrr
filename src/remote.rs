@@ -1,10 +1,13 @@
-use crate::profile::{resolved_disable_remote_fallback, resolved_remote_serve_urls};
+use crate::profile::{
+    is_source_disabled_in, remote_preferences, resolved_obsidian_isolation_enabled,
+    resolved_remote_serve_urls,
+};
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
     OpenOptions, OpenResponse, QueryResponse,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -15,7 +18,7 @@ use tokio::sync::RwLock;
 use url::Url;
 
 pub const REMOTE_HUB_CONNECT_TIMEOUT_MS: u64 = 1500;
-pub const REMOTE_HUB_PROBE_TIMEOUT_MS: u64 = 2500;
+pub const REMOTE_HUB_PROBE_TIMEOUT_MS: u64 = REMOTE_HUB_CONNECT_TIMEOUT_MS;
 pub const REMOTE_HUB_RPC_TIMEOUT_SECS: u64 = 60;
 const WRR_USER_AGENT: &str = concat!("wrr/", env!("CARGO_PKG_VERSION"));
 
@@ -61,8 +64,49 @@ impl std::fmt::Display for RemoteHubProbeError {
 
 impl std::error::Error for RemoteHubProbeError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RemoteMode {
+    Auto,
+    PreferRemote,
+    LocalOnly,
+    RemoteOnly,
+}
+
+fn transport_error(e: reqwest::Error) -> anyhow::Error {
+    if e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() {
+        RemoteHubProbeError::Unreachable(
+            if e.is_timeout() {
+                "timeout"
+            } else {
+                "connection failed"
+            }
+            .into(),
+        )
+        .into()
+    } else {
+        anyhow!("invalid hub response")
+    }
+}
+
+async fn decode<T: serde::de::DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<T> {
+    let response = req.send().await.map_err(transport_error)?;
+    let status = response.status();
+    if status.is_server_error() {
+        return Err(RemoteHubProbeError::Unreachable(format!("HTTP {}", status.as_u16())).into());
+    }
+    if !status.is_success() {
+        anyhow::bail!("remote hub HTTP {}", status.as_u16());
+    }
+    let body = response.bytes().await.map_err(transport_error)?;
+    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid hub response"))
+}
+
 #[derive(Clone)]
 pub struct RemoteHubClient {
+    mode: RemoteMode,
+    preferred: Vec<String>,
+    fallback: bool,
+    hop: u32,
     urls: Vec<String>,
     secrets: SecretStore,
     probe_client: reqwest::Client,
@@ -74,14 +118,87 @@ impl RemoteHubClient {
     /// Configured hubs from env/profile; always disabled when `disable_remote_fallback=true`
     /// (environment `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS` cannot re-enable it).
     pub fn from_env_and_profile(secrets: SecretStore) -> Self {
-        if resolved_disable_remote_fallback() {
-            return Self::disabled(secrets);
+        Self::configured(secrets, RemoteMode::Auto, None).expect("auto mode permits isolation")
+    }
+
+    pub fn configured(
+        secrets: SecretStore,
+        mut mode: RemoteMode,
+        target: Option<&str>,
+    ) -> Result<Self> {
+        if target.is_some() && mode == RemoteMode::LocalOnly {
+            anyhow::bail!("--remote conflicts with --remote-mode local-only");
         }
-        Self::with_urls(resolved_remote_serve_urls(), secrets)
+        if target.is_some() && mode == RemoteMode::Auto {
+            mode = RemoteMode::PreferRemote;
+        }
+        if resolved_obsidian_isolation_enabled() {
+            if matches!(mode, RemoteMode::RemoteOnly | RemoteMode::PreferRemote) {
+                let lock = if crate::profile::resolved_disable_remote_fallback() {
+                    "disable_remote_fallback"
+                } else {
+                    "obsidian_vault_roots"
+                };
+                anyhow::bail!("--remote refused by {lock} (isolation mode)");
+            }
+            mode = RemoteMode::LocalOnly;
+        }
+        if mode == RemoteMode::LocalOnly {
+            return Ok(Self::disabled(secrets));
+        }
+        let urls = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| vec![url.to_owned()])
+            .unwrap_or_else(resolved_remote_serve_urls);
+        let mut hub = Self::with_urls(urls, secrets);
+        if mode != RemoteMode::Auto && !hub.is_configured() {
+            anyhow::bail!("no remote hub configured");
+        }
+        hub.mode = mode;
+        (hub.preferred, hub.fallback) = remote_preferences();
+        Ok(hub)
+    }
+
+    pub(crate) fn local_only(&self) -> bool {
+        self.mode == RemoteMode::LocalOnly
+    }
+
+    pub fn prefers(&self, id: &str) -> bool {
+        match self.mode {
+            RemoteMode::Auto => is_source_disabled_in(&self.preferred, id),
+            RemoteMode::PreferRemote | RemoteMode::RemoteOnly => true,
+            RemoteMode::LocalOnly => false,
+        }
+    }
+
+    pub fn may_fallback(&self, error: &anyhow::Error) -> bool {
+        self.fallback
+            && self.mode != RemoteMode::RemoteOnly
+            && matches!(
+                error.downcast_ref::<RemoteHubProbeError>(),
+                Some(RemoteHubProbeError::Unreachable(_))
+            )
+    }
+
+    pub fn legacy_adapter(&self, id: &str) -> Self {
+        if self.prefers(id) {
+            Self::disabled(self.secrets.clone())
+        } else {
+            self.clone()
+        }
+    }
+
+    pub fn with_incoming_hop(mut self, hop: u32) -> Self {
+        self.hop = hop.saturating_add(1);
+        self.cached_probe = Arc::new(RwLock::new(None));
+        self
     }
 
     pub fn disabled(secrets: SecretStore) -> Self {
-        Self::with_urls(Vec::new(), secrets)
+        let mut hub = Self::with_urls(Vec::new(), secrets);
+        hub.mode = RemoteMode::LocalOnly;
+        hub
     }
 
     pub fn with_urls(raw_urls: Vec<String>, secrets: SecretStore) -> Self {
@@ -94,6 +211,7 @@ impl RemoteHubClient {
         }
         let probe_client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(REMOTE_HUB_CONNECT_TIMEOUT_MS))
             .timeout(Duration::from_millis(REMOTE_HUB_PROBE_TIMEOUT_MS))
             .user_agent(WRR_USER_AGENT)
@@ -101,12 +219,17 @@ impl RemoteHubClient {
             .unwrap_or_default();
         let rpc_client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(REMOTE_HUB_CONNECT_TIMEOUT_MS))
             .timeout(Duration::from_secs(REMOTE_HUB_RPC_TIMEOUT_SECS))
             .user_agent(WRR_USER_AGENT)
             .build()
             .unwrap_or_default();
         Self {
+            mode: RemoteMode::Auto,
+            preferred: Vec::new(),
+            fallback: true,
+            hop: 1,
             urls,
             secrets,
             probe_client,
@@ -148,7 +271,8 @@ impl RemoteHubClient {
         if self.urls.is_empty() {
             return Err(RemoteHubProbeError::NotConfigured);
         }
-        if let Some(cached) = self.cached_probe.read().await.clone() {
+        let mut cache = self.cached_probe.write().await;
+        if let Some(cached) = cache.clone() {
             return cached;
         }
 
@@ -158,10 +282,7 @@ impl RemoteHubClient {
 
         for base in &self.urls {
             if !Self::is_loopback_url(base) && token.is_none() {
-                auth_errors.push(format!(
-                    "{}: missing WRR_SERVE_TOKEN for non-loopback hub",
-                    base
-                ));
+                auth_errors.push("missing WRR_SERVE_TOKEN".to_owned());
                 continue;
             }
             let health_url = format!("{}/v1/health", base);
@@ -169,7 +290,7 @@ impl RemoteHubClient {
             let mut req = self
                 .probe_client
                 .get(&health_url)
-                .header("X-WRR-Hop", "1");
+                .header("X-WRR-Hop", self.hop);
             if let Some(ref tok) = token {
                 req = req.header("Authorization", format!("Bearer {}", tok));
             }
@@ -177,75 +298,55 @@ impl RemoteHubClient {
                 Ok(resp) if resp.status().is_success() => {
                     let ms = t0.elapsed().as_millis() as u64;
                     let ok = Ok((base.clone(), ms));
-                    *self.cached_probe.write().await = Some(ok.clone());
+                    *cache = Some(ok.clone());
                     return ok;
                 }
-                Ok(resp)
-                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
-                {
-                    auth_errors.push(format!("{}: HTTP {}", base, resp.status().as_u16()));
+                Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
+                    auth_errors.push(format!("HTTP {}", resp.status().as_u16()));
+                }
+                Ok(resp) if resp.status().is_server_error() => {
+                    net_errors.push(format!("HTTP {}", resp.status().as_u16()))
                 }
                 Ok(resp) => {
-                    net_errors.push(format!("{}: HTTP {}", base, resp.status().as_u16()));
+                    auth_errors.push(format!("request rejected HTTP {}", resp.status().as_u16()))
                 }
-                Err(e) => {
-                    net_errors.push(format!("{}: {}", base, e));
-                }
+                Err(e) => net_errors.push(
+                    if e.is_timeout() {
+                        "timeout"
+                    } else {
+                        "connection failed"
+                    }
+                    .into(),
+                ),
             }
         }
-
-        let err = if !auth_errors.is_empty() && net_errors.is_empty() {
+        let err = if !auth_errors.is_empty() {
             RemoteHubProbeError::AuthFailed(auth_errors.join("; "))
         } else {
-            let mut combined = net_errors;
-            combined.extend(auth_errors);
-            RemoteHubProbeError::Unreachable(combined.join("; "))
+            RemoteHubProbeError::Unreachable(net_errors.join("; "))
         };
-        *self.cached_probe.write().await = Some(Err(err.clone()));
+        *cache = Some(Err(err.clone()));
         Err(err)
     }
 
     /// Forward a full `POST /v1/query` request to the first reachable remote `wrr serve` hub.
     pub async fn query(&self, payload: &RemoteQueryRequest) -> Result<QueryResponse> {
-        let (hub, _) = self
-            .probe_reachable_hub()
-            .await
-            .map_err(|e| anyhow!("{}", e))?;
+        let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let url = format!("{}/v1/query", hub);
         let mut req = self
             .rpc_client
             .post(&url)
-            .header("X-WRR-Hop", "1")
+            .header("X-WRR-Hop", self.hop)
             .json(payload);
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("remote wrr query failed against {}", hub))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "remote wrr query returned HTTP {} from {}: {}",
-                status.as_u16(),
-                hub,
-                err_text.chars().take(240).collect::<String>()
-            ));
-        }
-        resp.json::<QueryResponse>()
-            .await
-            .with_context(|| format!("invalid QueryResponse JSON from {}", hub))
+        decode(req).await
     }
 
     /// Forward a `POST /v1/open` locator request to the first reachable remote `wrr serve` hub.
-    pub async fn open(
-        &self,
-        locator: &str,
-        lines: Option<(usize, usize)>,
-    ) -> Result<OpenResponse> {
+    pub async fn open(&self, locator: &str, lines: Option<(usize, usize)>) -> Result<OpenResponse> {
         self.open_with_options(
             locator,
             &OpenOptions {
@@ -261,10 +362,7 @@ impl RemoteHubClient {
         locator: &str,
         opts: &OpenOptions,
     ) -> Result<OpenResponse> {
-        let (hub, _) = self
-            .probe_reachable_hub()
-            .await
-            .map_err(|e| anyhow!("{}", e))?;
+        let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let url = format!("{}/v1/open", hub);
         let mut body_obj = serde_json::Map::new();
@@ -289,29 +387,12 @@ impl RemoteHubClient {
         let mut req = self
             .rpc_client
             .post(&url)
-            .header("X-WRR-Hop", "1")
+            .header("X-WRR-Hop", self.hop)
             .json(&serde_json::Value::Object(body_obj));
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("remote wrr open failed against {}", hub))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "remote wrr open returned HTTP {} from {}: {}",
-                status.as_u16(),
-                hub,
-                err_text.chars().take(240).collect::<String>()
-            ));
-        }
-        let mut opened = resp
-            .json::<OpenResponse>()
-            .await
-            .with_context(|| format!("invalid OpenResponse JSON from {}", hub))?;
+        let mut opened: OpenResponse = decode(req).await?;
         let mut meta = if opened.metadata.is_object() {
             opened.metadata
         } else {
@@ -324,7 +405,7 @@ impl RemoteHubClient {
         Ok(opened)
     }
 
-    /// Transparent per-source remote fallback (`obsidian_qmd` / `linear`):
+    /// Per-source routing for any selected adapter.
     /// forwards `POST <hub>/v1/query` with `sources: [source_id]`, `mode: "fast"`, `max_hops: 1`,
     /// `judge: "heuristic"`, and maps returned citations/evidence into `EvidenceItem`s while
     /// preserving canonical `obsidian:<relative_path>` / `linear:<key>` `source_family`.
@@ -347,6 +428,9 @@ impl RemoteHubClient {
             max_monid_usd: None,
         };
         let resp = self.query(&payload).await?;
+        if !resp.source_errors.is_empty() || resp.status != "ok" {
+            anyhow::bail!("hub source {source_id} failed or requires authorization");
+        }
         Ok(map_remote_query_response_to_evidence(
             source_id,
             resp,
@@ -394,7 +478,7 @@ pub fn map_remote_query_response_to_evidence(
     let mut by_id: HashMap<String, EvidenceItem> = resp
         .evidence
         .into_iter()
-        .filter(|it| it.tier == EvidenceTier::Primary && !it.injection_flagged)
+        .filter(|it| !it.injection_flagged)
         .map(|it| (it.id.clone(), it))
         .collect();
 

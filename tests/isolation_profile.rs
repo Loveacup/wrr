@@ -351,7 +351,7 @@ fn cli_env() -> CliEnv {
         std::fs::create_dir_all(d).unwrap();
     }
     let call_log = root.join("calls.log");
-    for name in ["linear", "orca"] {
+    for name in ["linear", "orca", "jev"] {
         write_executable(
             &bin.join(name),
             &format!("#!/bin/sh\necho \"{} $*\" >> '{}'\nexit 1\n", name, call_log.display()),
@@ -373,6 +373,7 @@ async fn run_wrr(env: &CliEnv, extra_env: &[(&str, &str)], args: &[&str]) -> Out
         .env("HOME", &env.home)
         .env("PATH", format!("{}:/usr/bin:/bin", env.bin.display()))
         .env("WRR_CACHE_DIR", &env.cache)
+        .env("WRR_LOCAL_BASE_URL", "http://127.0.0.1:0")
         .env("ORCA_CLI_COMMAND", env.bin.join("orca"));
     // An empty value removes the variable (e.g. to exercise profile `cache_dir` resolution).
     for (k, v) in extra_env {
@@ -583,7 +584,8 @@ async fn test_cli_vault_roots_alone_never_forward_to_remote_hub() {
         json!({
             "obsidian_vault_roots": [env.home.join("no-such-root").to_string_lossy()],
             "obsidian_collections": ["tenant-a"],
-            "remote_serve_urls": []
+            "disabled_sources": ["github", "packages", "x_public", "bilibili_public", "opencli", "agent_reach", "hindsight", "sag", "academic", "model_search:*"],
+            "remote_serve_urls": [hub_url]
         }),
     );
     let pp = profile.to_str().unwrap();
@@ -616,7 +618,7 @@ async fn test_cli_disabled_dynamic_families_make_zero_discovery_inspect_or_probe
     // Keep the live doctor off unrelated public networks.
     let quiet = [
         "github", "packages", "x_public", "bilibili_public", "opencli", "agent_reach",
-        "linear", "hindsight", "sag", "academic",
+        "linear", "hindsight", "sag", "academic", "model_search:*",
     ];
     let keys = [
         ("COMPOSIO_API_KEY", "test-not-a-real-key"),

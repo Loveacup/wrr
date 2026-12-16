@@ -1,5 +1,5 @@
 use crate::decision::JudgeMode;
-use crate::doctor::{load_cached_doctor_report, run_doctor};
+use crate::doctor::run_local_doctor;
 use crate::profile::load_profile;
 use crate::secrets::SecretStore;
 use crate::sources::web_extract::CaptchaRequiredError;
@@ -82,6 +82,11 @@ impl ServeState {
     }
 
     pub fn with_engine(engine: ResearchEngine, token: Option<String>) -> Self {
+        let engine = if engine.sources().hub.is_configured() {
+            ResearchEngine::new_local_only(engine.judge_mode())
+        } else {
+            engine
+        };
         Self {
             engine,
             token: token.filter(|t| !t.trim().is_empty()),
@@ -223,6 +228,15 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         return Ok(());
     }
 
+    if let Some(raw) = req.headers.get("x-wrr-hop") {
+        let invalid = raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit());
+        if invalid || raw.parse::<u64>().unwrap_or(u64::MAX) >= 2 {
+            let (code, message) = if invalid { (400, "Bad Request") } else { (508, "Loop Detected") };
+            write_json_response(&mut stream, code, message, &json!({"error":"invalid X-WRR-Hop"})).await?;
+            return Ok(());
+        }
+    }
+
     let (path, query_str) = req
         .target
         .split_once('?')
@@ -241,14 +255,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             let live = query_str
                 .split('&')
                 .any(|kv| kv == "live=1" || kv == "live=true");
-            let doc_res = if live {
-                run_doctor(true).await
-            } else if let Some(cached) = load_cached_doctor_report() {
-                Ok(cached)
-            } else {
-                run_doctor(false).await
-            };
-            match doc_res {
+            match run_local_doctor(live).await {
                 Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
                 Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
             }
@@ -400,7 +407,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest> 
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            if key == "x-wrr-hop" && headers.contains_key(&key) {
+                return Err(anyhow!("duplicate X-WRR-Hop"));
+            }
+            headers.insert(key, v.trim().to_string());
         }
     }
 

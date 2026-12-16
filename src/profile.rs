@@ -67,6 +67,10 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub remote_serve_urls: Vec<String>,
     #[serde(default)]
+    pub remote_preferred_sources: Vec<String>,
+    #[serde(default = "default_true")]
+    pub remote_fallback_to_local: bool,
+    #[serde(default)]
     pub deepseek_anthropic_url: Option<String>,
     #[serde(default)]
     pub grok_relay_urls: Vec<String>,
@@ -129,6 +133,8 @@ impl Default for ProfileConfig {
             cache_dir: None,
             remote_serve_url: None,
             remote_serve_urls: Vec::new(),
+            remote_preferred_sources: Vec::new(),
+            remote_fallback_to_local: true,
             deepseek_anthropic_url: None,
             grok_relay_urls: Vec::new(),
             grok_relay_model: None,
@@ -326,11 +332,7 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 /// authoritative for Obsidian scope: `WRR_OBSIDIAN_VAULT`, `WRR_OBSIDIAN_VAULT_ROOTS`, and
 /// `WRR_OBSIDIAN_COLLECTIONS` are ignored so an inherited environment cannot widen it.
 pub fn profile_locks_obsidian_scope(profile: &ProfileConfig) -> bool {
-    profile.disable_remote_fallback
-        || profile
-            .obsidian_vault_roots
-            .iter()
-            .any(|r| !r.trim().is_empty())
+    profile.disable_remote_fallback || !profile.obsidian_vault_roots.is_empty()
 }
 
 pub fn resolved_obsidian_vault_path() -> Option<String> {
@@ -383,7 +385,24 @@ pub fn resolved_obsidian_vault_roots() -> Vec<PathBuf> {
 /// Isolation mode: explicit vault roots configured, or remote fallback disabled.
 pub fn resolved_obsidian_isolation_enabled() -> bool {
     let profile = load_profile();
-    profile.disable_remote_fallback || !configured_obsidian_vault_roots(&profile).is_empty()
+    profile_locks_obsidian_scope(&profile) || !configured_obsidian_vault_roots(&profile).is_empty()
+}
+
+pub fn remote_preferences() -> (Vec<String>, bool) {
+    let profile = load_profile();
+    if profile_locks_obsidian_scope(&profile) || !configured_obsidian_vault_roots(&profile).is_empty() {
+        return (Vec::new(), false);
+    }
+    let ids = std::env::var("WRR_REMOTE_PREFERRED_SOURCES")
+        .map(|csv| csv.split(',').map(str::to_owned).collect())
+        .unwrap_or(profile.remote_preferred_sources);
+    let fallback = match non_empty_env("WRR_REMOTE_FALLBACK_TO_LOCAL")
+        .map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("true" | "yes" | "1" | "on") => true,
+        Some("false" | "no" | "0" | "off") => false,
+        _ => profile.remote_fallback_to_local,
+    };
+    (normalize_source_ids(ids), fallback)
 }
 
 pub fn resolved_obsidian_query_all_collections() -> bool {
@@ -620,6 +639,9 @@ fn push_unique_url(out: &mut Vec<String>, raw: &str) {
 /// Resolves ordered remote `wrr serve` hub URLs from a given `ProfileConfig`
 /// (`remote_serve_url` merged cleanly before `remote_serve_urls`, deduplicated in order).
 pub fn resolved_remote_serve_urls_from(profile: &ProfileConfig) -> Vec<String> {
+    if profile_locks_obsidian_scope(profile) {
+        return Vec::new();
+    }
     let mut urls = Vec::new();
     if let Some(ref single) = profile.remote_serve_url {
         push_unique_url(&mut urls, single);
@@ -637,8 +659,8 @@ pub fn resolved_remote_serve_urls_from(profile: &ProfileConfig) -> Vec<String> {
 pub fn resolved_remote_serve_urls() -> Vec<String> {
     let profile = load_profile();
     // An isolation profile is authoritative: inherited hub env overrides are ignored.
-    if profile_locks_obsidian_scope(&profile) {
-        return resolved_remote_serve_urls_from(&profile);
+    if profile_locks_obsidian_scope(&profile) || !configured_obsidian_vault_roots(&profile).is_empty() {
+        return Vec::new();
     }
     let env_single = non_empty_env("WRR_REMOTE_URL");
     let env_list = non_empty_env("WRR_REMOTE_SERVE_URLS");

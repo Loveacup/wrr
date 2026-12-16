@@ -112,7 +112,9 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
 ### Remote Hub Bridge (`remote_serve_urls` & `--remote`)
 
 - **Ordered Failover**: Configure `remote_serve_url` and/or `remote_serve_urls` in `~/.config/wrr/profile.json` (or override via `WRR_REMOTE_URL` / `WRR_REMOTE_SERVE_URLS`). WRR probes `GET /v1/health` with a `1.5s` connect timeout and `Authorization: Bearer <WRR_SERVE_TOKEN>` (resolved via `SecretStore`) and caches the first reachable hub for the run.
-- **Explicit Forwarding**: Run `wrr query "topic" --remote` (or `--remote http://hub.lan.example:18991`) and `wrr open "20-Areas/note.md" --remote` to forward full requests directly to the hub.
+- Both commands accept --remote-mode auto (the default), prefer-remote, local-only and remote-only. Auto uses remote_preferred_sources, an empty list by default. Set WRR_REMOTE_PREFERRED_SOURCES to a comma-separated list such as opencli,agent_reach,monid:* to override it. The same matching rules apply as for disabled_sources.
+- Use --remote [URL] for remote preference on all sources. It conflicts with local-only. Remote-only disallows local retries. For connection failures, timeouts and server errors, remote_fallback_to_local defaults to true and WRR_REMOTE_FALLBACK_TO_LOCAL overrides it. Authentication failures never trigger a local retry. A successful empty response retains its route in source_metadata.
+- Setting disable_remote_fallback or listing obsidian_vault_roots locks both commands and doctor to local access. The server never forwards requests to another hub. Doctor reports masked endpoints and per-source fallback readiness. If QMD fails, configured vaults support bounded read-only Markdown search.
 - **Transparent Fallback**: When local `obsidian_vault_path` is unset/missing or local Linear credentials/CLIs are absent, `obsidian_qmd` and `linear` transparently forward to the hub while preserving canonical `obsidian:<relative_path>` and `linear:<key>` `source_family` identifiers. When offline/unreachable, probes degrade cleanly without breaking local queries.
 
 ### Fail-Closed Isolation Profiles

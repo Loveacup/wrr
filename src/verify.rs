@@ -367,6 +367,13 @@ pub struct ResearchEngine {
 }
 
 impl ResearchEngine {
+    pub fn routed(judge_mode: JudgeMode, mode: crate::remote::RemoteMode, target: Option<&str>) -> Result<Self> {
+        let secrets = SecretStore::new();
+        let hub = crate::remote::RemoteHubClient::configured(secrets.clone(), mode, target)?;
+        let sources = SourceRegistry::with_remote_hub(secrets.clone(), load_cached_health_map(), hub);
+        Ok(Self::with_components(judge_mode, secrets, sources))
+    }
+
     pub fn new(judge_mode: JudgeMode) -> Self {
         let secrets = SecretStore::new();
         let health_map = load_cached_health_map();
@@ -490,6 +497,30 @@ impl ResearchEngine {
         self.router.mode
     }
 
+    async fn search_source(&self, adapter: &Arc<dyn SourceAdapter>, query: &str, timeout: Duration) -> Result<(Vec<EvidenceItem>, Value)> {
+        let id = adapter.id();
+        let hub = &self.sources.hub;
+        let local = async {
+            tokio::time::timeout(timeout, adapter.search(query, 4)).await
+                .map_err(|_| anyhow::anyhow!("source '{id}' timed out"))?
+        };
+        if !hub.prefers(id) {
+            return Ok((local.await?, Value::Null));
+        }
+        match hub.query_source_evidence(id, query, 4).await {
+            Ok(items) => Ok((items, json!({"via_remote_hub": true}))),
+            Err(e) if hub.may_fallback(&e) => {
+                let mut items = local.await.map_err(|err| anyhow::anyhow!("remote: {e}; local: {err}"))?;
+                let mut meta = json!({});
+                crate::sources::mark_fallback(&mut meta, &e);
+                for item in &mut items {
+                    crate::sources::mark_fallback(&mut item.metadata, &e);
+                }
+                Ok((items, meta))
+            }
+            Err(e) => Err(anyhow::anyhow!("remote: {e}")),
+        }
+    }
     pub async fn run_query(&self, opts: QueryOptions) -> Result<QueryResponse> {
         self.run_query_with_emitter(opts, None).await
     }
@@ -511,6 +542,9 @@ impl ResearchEngine {
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
         let mut ledger = self.load_session_ledger(&session_id, &opts.question);
+        let mut source_metadata = BTreeMap::new();
+        let mut source_errors = BTreeMap::new();
+        let hub = &self.sources.hub;
         let effective_max_hops = match opts.delivery_mode {
             DeliveryMode::Fast => 1,
             _ => opts.max_hops.clamp(1, 10),
@@ -544,6 +578,8 @@ impl ResearchEngine {
                 .to_string();
             let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
             let resp = QueryResponse {
+                source_metadata,
+                source_errors,
                 session_id,
                 status: "checkpoint".to_string(),
                 question: opts.question,
@@ -600,6 +636,11 @@ impl ResearchEngine {
                     let norm_id = format!("monid:{}:{}", provider, endpoint);
                     if self.sources.is_disabled(&norm_id) {
                         return Err(crate::sources::disabled_source_error(&norm_id));
+                    }
+                    if hub.prefers(&norm_id) {
+                        // Local fallback remains subject to the endpoint's own execution policy.
+                        candidate_specs.push((raw_spec.trim().to_string(), provider, endpoint));
+                        continue;
                     }
                     let meta = self
                         .sources
@@ -681,6 +722,8 @@ impl ResearchEngine {
                     .to_string();
                 let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
                 let resp = QueryResponse {
+                    source_metadata,
+                    source_errors,
                     session_id,
                     status: "checkpoint".to_string(),
                     question: opts.question,
@@ -747,7 +790,17 @@ impl ResearchEngine {
             }
         }
 
-        let all_descriptors = self.sources.descriptors_resolved().await;
+        let mut all_descriptors = if hub.prefers("composio:*") || opts.explicit_sources.as_ref()
+            .is_some_and(|ids| ids.iter().all(|id| hub.prefers(id))) {
+            self.sources.descriptors()
+        } else {
+            self.sources.descriptors_resolved().await
+        };
+        for d in &mut all_descriptors {
+            if hub.prefers(&d.id) && hub.is_configured() {
+                d.health = crate::types::HealthStatus::Ok;
+            }
+        }
         let mut last_judge_backend = self.router.mode.as_str().to_string();
         let mut last_planner_backend = "heuristic".to_string();
         let mut last_screening = "local-only".to_string();
@@ -943,60 +996,34 @@ impl ResearchEngine {
                         let op_cache_dir = self.cache_dir.clone();
                         search_futs.push(async move {
                             let st0 = Instant::now();
-                            let res =
-                                tokio::time::timeout(timeout_dur, a_clone.search(&q_owned, 4))
-                                    .await;
+                            let id = a_clone.id();
+                            let res = self.search_source(&a_clone, &q_owned, timeout_dur).await;
                             let elapsed = st0.elapsed().as_millis() as u64;
-                            match res {
-                                Ok(Ok(items)) => {
-                                    Self::record_op(
-                                        op_cache_dir.as_ref(),
-                                        a_clone.id(),
-                                        elapsed,
-                                        true,
-                                        FaultClass::None,
-                                        "ok",
-                                        "",
-                                    );
-                                    (a_clone.id().to_string(), Ok(items))
-                                }
-                                Ok(Err(e)) => {
-                                    let msg = e.to_string();
-                                    let (fc, rc) = classify_error(&msg);
-                                    Self::record_op(
-                                        op_cache_dir.as_ref(),
-                                        a_clone.id(),
-                                        elapsed,
-                                        false,
-                                        fc,
-                                        &rc,
-                                        &msg,
-                                    );
-                                    (a_clone.id().to_string(), Err(e))
-                                }
-                                Err(_) => {
-                                    let msg = format!("source '{}' timed out", a_clone.id());
-                                    Self::record_op(
-                                        op_cache_dir.as_ref(),
-                                        a_clone.id(),
-                                        elapsed,
-                                        false,
-                                        FaultClass::UpstreamDegraded,
-                                        "timeout",
-                                        &msg,
-                                    );
-                                    (a_clone.id().to_string(), Err(anyhow::anyhow!(msg)))
-                                }
+                            if let Err(e) = &res {
+                                let msg = e.to_string();
+                                let (fc, rc) = classify_error(&msg);
+                                Self::record_op(op_cache_dir.as_ref(), id, elapsed, false, fc, &rc, &msg);
+                            } else {
+                                Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
                             }
+                            (id.to_owned(), res)
                         });
                     }
                 }
             }
             let search_outputs = futures::future::join_all(search_futs).await;
             let mut hop_raw_items = Vec::new();
-            for (_src, res) in search_outputs {
-                if let Ok(mut items) = res {
-                    hop_raw_items.append(&mut items);
+            for (src, res) in search_outputs {
+                match res {
+                    Ok((mut items, meta)) => {
+                        if !meta.is_null() { source_metadata.insert(src, meta); }
+                        hop_raw_items.append(&mut items);
+                    }
+                    Err(e) if hub.prefers(&src) => return Err(anyhow::anyhow!("{src}: {e}")),
+                    Err(e) => {
+                        let (_, reason) = classify_error(&e.to_string());
+                        source_errors.insert(src, reason);
+                    }
                 }
             }
             let raw_candidates_count = hop_raw_items.len();
@@ -1426,6 +1453,8 @@ impl ResearchEngine {
         let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
         let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
         let resp = QueryResponse {
+            source_metadata,
+            source_errors,
             session_id,
             status,
             question: opts.question,
