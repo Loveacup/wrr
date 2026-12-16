@@ -9,6 +9,7 @@ use wrr::profile::ProfileConfig;
 use wrr::remote::RemoteHubClient;
 use wrr::secrets::SecretStore;
 use wrr::sources::{obsidian_qmd::ObsidianQmdAdapter, SourceAdapter};
+use wrr::types::{EvidenceItem, EvidenceTier, ReadDepth};
 
 struct Hub {
     url: String,
@@ -17,6 +18,11 @@ struct Hub {
 
 impl Hub {
     async fn start(health: u16, rpc: u16, delay: &str) -> Self {
+        Self::with_response(health, rpc, delay, json!({})).await
+    }
+
+    async fn with_response(health: u16, rpc: u16, delay: &str, fields: Value) -> Self {
+        let fields = Arc::new(fields);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -26,6 +32,7 @@ impl Hub {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let log = log.clone();
                 let delay = delay.clone();
+                let fields = fields.clone();
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let mut buf = [0; 4096];
@@ -57,13 +64,15 @@ impl Hub {
                     }
                     let status = if probe { health } else { rpc };
                     let body = if probe || status != 200 { json!({"detail":"fixture-private"}) } else {
-                        json!({"session_id":"fixture", "question":"topic", "judge_mode":"heuristic", "delivery_mode":"fast",
+                        let mut response = json!({"session_id":"fixture", "question":"topic", "judge_mode":"heuristic", "delivery_mode":"fast",
                             "hops_executed":1, "max_hops":1, "summary":"empty", "judgment":{
                                 "backend_used":"heuristic", "planner_used":"heuristic", "screening":"local-only",
                                 "sufficient":false, "dropped_injection_ids":[], "independent_primary_families":0,
                                 "scout_lead_count":0, "rationale":"empty"}, "citations":[], "evidence":[],
                             "open_gaps":[], "counter_evidence_checked":false, "hop_trace":[], "ledger_path":"",
-                            "source_errors": if delay == "error" { json!({"obsidian_qmd":"fixture-private"}) } else { json!({}) }})
+                            "source_errors": if delay == "error" { json!({"obsidian_qmd":"fixture-private"}) } else { json!({}) }});
+                        response.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                        response
                     }.to_string();
                     let _ = socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
@@ -173,6 +182,61 @@ async fn authenticated_parallel_fanout_and_slow_empty_success() {
         assert!(log
             .iter()
             .any(|s| s.contains(&format!("\"sources\":[\"{id}\"]"))));
+    }
+}
+
+#[tokio::test]
+async fn remote_primary_evidence_survives_only_advisory_checkpoints() {
+    let premise = json!({"type":"premise_contradicted", "premise":"topic",
+        "counter_evidence_ids":[], "explanation":"contradiction"});
+    let scope = json!({"type":"scope_fork", "question":"which topic?",
+        "options":["one", "two"], "rationale":"ambiguous"});
+    let gate = json!({"type":"heavy_action_gate", "action":"search",
+        "estimated_scope":"large", "rationale":"requires approval"});
+    for source in ["obsidian_qmd", "agent_reach"] {
+        let item = EvidenceItem::new(
+            source,
+            "https://example.org/topic",
+            "Remote topic",
+            "Topic evidence from the hub",
+            EvidenceTier::Primary,
+            ReadDepth::FullText,
+        );
+        for (status, checkpoint, error, accepted) in [
+            ("ok", &Value::Null, false, true),
+            ("checkpoint", &premise, false, true),
+            ("checkpoint", &scope, false, true),
+            ("checkpoint", &gate, false, false),
+            ("checkpoint", &Value::Null, false, false),
+            ("checkpoint", &premise, true, false),
+            ("ok", &Value::Null, true, false),
+            ("unknown", &scope, false, false),
+        ] {
+            let f = Fixture::new();
+            let fields = json!({"status":status, "checkpoint":checkpoint, "evidence":[item],
+                "source_errors": if error { json!({"other":"fixture-private"}) } else { json!({}) }});
+            let hub = Hub::with_response(200, 200, "", fields).await;
+            let mut profile = f.profile(&hub.url);
+            profile["remote_preferred_sources"] = json!([source]);
+            let out = query(&mut f.cmd(profile), source).output().await.unwrap();
+            if accepted {
+                let report = success(out);
+                let evidence = &report["evidence"][0];
+                assert_eq!(evidence["source"], source, "{report}");
+                assert_eq!(evidence["snippet"], item.snippet);
+                assert_eq!(evidence["tier"], "primary");
+                assert_eq!(evidence["metadata"]["via_remote_hub"], true);
+                assert_eq!(report["source_metadata"][source]["via_remote_hub"], true);
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success(),
+                    "{source} {status} {checkpoint} {error}"
+                );
+                assert!(err.contains("failed or requires authorization"), "{err}");
+                assert!(!err.contains("local:") && !err.contains("fixture-private"));
+            }
+        }
     }
 }
 

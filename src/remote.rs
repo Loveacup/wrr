@@ -5,7 +5,7 @@ use crate::profile::{
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
-    OpenOptions, OpenResponse, QueryResponse,
+    HostCheckpoint, OpenOptions, OpenResponse, QueryResponse,
 };
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -428,7 +428,12 @@ impl RemoteHubClient {
             max_monid_usd: None,
         };
         let resp = self.query(&payload).await?;
-        if !resp.source_errors.is_empty() || resp.status != "ok" {
+        let advisory_checkpoint = resp.status == "checkpoint"
+            && matches!(
+                resp.checkpoint,
+                Some(HostCheckpoint::PremiseContradicted { .. } | HostCheckpoint::ScopeFork { .. })
+            );
+        if !resp.source_errors.is_empty() || (resp.status != "ok" && !advisory_checkpoint) {
             anyhow::bail!("hub source {source_id} failed or requires authorization");
         }
         Ok(map_remote_query_response_to_evidence(
