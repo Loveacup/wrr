@@ -164,9 +164,11 @@ impl Grant {
         Ok(text)
     }
 
+    pub(super) const MAX_QUERY_BYTES: usize = 256;
+
     pub fn search(&self, source: &str, query: &str) -> Result<Value> {
         ensure!(
-            !query.trim().is_empty() && query.len() <= 256,
+            !query.trim().is_empty() && query.len() <= Self::MAX_QUERY_BYTES,
             "invalid search term"
         );
         let needle = query.to_lowercase();

@@ -433,6 +433,16 @@ impl Run {
         }
         self.charge(grant)?;
         let result = match &action {
+            Action::Search { query, .. } if query.len() > Grant::MAX_QUERY_BYTES => {
+                self.reject_proposal(
+                    "search",
+                    &format!(
+                        "Search skipped ({} UTF-8 bytes). Use a term of at most {} UTF-8 bytes or report the gap.",
+                        query.len(), Grant::MAX_QUERY_BYTES
+                    ),
+                );
+                return Ok(());
+            }
             Action::Search { source, query } => grant.search(source, query)?,
             Action::Read { source, start, end } => {
                 grant.read(self, source.clone(), *start, *end)?
@@ -515,9 +525,11 @@ impl Run {
             // exhaustion, never synthesize an answer or start an unfunded tool/model call.
             self.receipts
                 .push(json!({"event":"budget_exhausted","at":Local::now()}));
-            self.delivery = Some(
-                json!({"findings":[],"gaps":["research budget exhausted before a verified conclusion"]}),
-            );
+            let mut gaps = vec!["research budget exhausted before a verified conclusion"];
+            if let Some(entry) = self.actions.last().filter(|a| a["rejected"] == "search") {
+                gaps.push(entry["gap"].as_str().context("missing search gap")?);
+            }
+            self.delivery = Some(json!({"findings":[],"gaps":gaps}));
         }
         Ok(
             json!({"action":selected,"waiting":self.handoff.is_some(),"pause":pause,"terminal":self.delivery.as_ref().map(delivery_outcome)}),
@@ -807,9 +819,8 @@ pub(super) async fn run(args: Args) -> Result<()> {
         }
         drive(&dir, &mut run, mode).await?;
         if manual && run.stopped.is_none() {
-            output = Some(
-                json!({"id":id,"result":run.actions.last().context("missing action")?["result"]}),
-            );
+            let entry = run.actions.last().context("missing action")?;
+            output = Some(json!({"id":id,"result":entry.get("result").unwrap_or(entry)}));
         }
     }
     let output = match output {
@@ -1173,6 +1184,125 @@ mod tests {
         assert_eq!(restored["delivery"], base["delivery"]);
         assert!(restored.get("reply_review").is_none());
         assert!(restored.get("reply_warning").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_search_can_be_revised_after_reload_within_budget() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("grant");
+        let line = "小区自助洗衣房允许夜间烘衣。";
+        let term = format!("{}a", "字".repeat(85));
+        fs::write(dir.join("notice"), format!("{term}\n{line}"))?;
+        fs::write(
+            &path,
+            json!({"owner":"test","expires":"2099-01-01T00:00:00Z","budget":7,"allow_models":true,
+            "sources":{"notice":{"collection":"manual","path":dir.join("notice"),"description":"洗衣房",
+                "available_at":"2020-01-01T00:00:00Z","disclose":true}}})
+            .to_string(),
+        )?;
+        let new_run = || Run::new(uuid(), "夜间烘衣？".into(), path.clone());
+        let search = |query: &str| json!({"action":"search","source":"notice","query":query});
+        let long = search(&format!("{term}b"));
+        let short = search("烘衣");
+        let read = json!({"action":"read","source":"notice","start":2,"end":2});
+        let finish = json!({"action":"finish","findings":[{"claim":"允许夜间烘衣","conditions":"按使用说明",
+            "support":[{"reference":"notice@2-2","quote":line}],"counterexamples":[]}],"gaps":[]});
+        for actions in [
+            [&long, &short, &read, &finish],
+            [&read, &long, &long, &long],
+        ] {
+            let mut run = new_run()?;
+            for (i, action) in actions.into_iter().enumerate() {
+                let grant = run.authorize(&dir)?;
+                let request = Role::Planner.request(&run, &grant)?;
+                let ctx: Value =
+                    serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
+                assert_eq!(ctx["remaining_actions"], 6 - 2 * i);
+                if i > 0 && actions[i - 1] == &long {
+                    let entry = &ctx["history"][i - 1];
+                    assert_eq!(entry["rejected"], "search");
+                    assert!(entry.get("result").is_none());
+                    let gap = entry["gap"].as_str().unwrap();
+                    assert!(gap.contains("257 UTF-8 bytes") && gap.contains("256 UTF-8 bytes"));
+                }
+                run.charge(&grant)?;
+                run.handoff = Some(Handoff {
+                    role: Role::Planner,
+                    ticket: uuid(),
+                    accepted: true,
+                });
+                assert_eq!(Role::Planner.request(&run, &grant)?, request);
+                let mut drive = Drive {
+                    answer: Some(
+                        json!({"model":"synthetic","choices":[{"finish_reason":"stop",
+                        "message":{"content":action.to_string()}}]}),
+                    ),
+                    ..Drive::default()
+                };
+                let plan = run.step(&dir, "plan", &mut drive).await?;
+                assert_eq!(run.spent as usize, 2 * i + 1);
+                if plan["terminal"].is_null() {
+                    run.step(&dir, plan["action"].as_str().unwrap(), &mut drive)
+                        .await?;
+                }
+                if action == &short {
+                    assert_eq!(run.actions[i]["result"]["lines"], json!([2]));
+                }
+                run.save(&dir)?;
+                run = serde_json::from_slice(&fs::read(dir.join("state.json"))?)?;
+            }
+            let grant = run.authorize(&dir)?;
+            let status = run.status(&grant)?;
+            assert_eq!(status["spent"], 7);
+            assert!(Role::Planner.request(&run, &grant).is_err());
+            assert_eq!(grant.inspect(&run, "notice@2-2")?["text"], line);
+            if actions[3] == &finish {
+                assert_eq!(status["outcome"], "delivered");
+            } else {
+                assert_eq!(status["outcome"], "partial");
+                assert_eq!(status["delivery"]["findings"], json!([]));
+                assert_eq!(status["delivery"]["gaps"][1], run.actions[2]["gap"]);
+                assert_eq!(run.actions.len(), 3);
+            }
+        }
+        let mut exhausted = new_run()?;
+        exhausted.spent = 6;
+        exhausted.pending = Some(serde_json::from_value(long.clone())?);
+        let result = exhausted
+            .step(&dir, "search", &mut Drive::default())
+            .await?;
+        assert_eq!(result["terminal"], "unresolved");
+        assert_eq!(exhausted.spent, 7);
+        assert_eq!(
+            exhausted.delivery.unwrap()["gaps"][1],
+            exhausted.actions[0]["gap"]
+        );
+
+        let mut run = new_run()?;
+        let mut local = Drive {
+            local: true,
+            ..Drive::default()
+        };
+        for query in [&long, &search(&term)] {
+            run.pending = Some(serde_json::from_value(query.clone())?);
+            assert_eq!(run.step(&dir, "search", &mut local).await?["pause"], true);
+        }
+        assert_eq!(run.actions[0]["rejected"], "search");
+        assert_eq!(run.actions[1]["result"]["lines"], json!([1]));
+        run.pending = Some(Action::Search {
+            source: "other".into(),
+            query: format!("{term}b"),
+        });
+        let err = run.step(&dir, "search", &mut local).await.unwrap_err();
+        assert_eq!(err.to_string(), "source not authorized");
+        fs::write(dir.join("cancelled"), "cancelled")?;
+        run.pending = Some(serde_json::from_value(long)?);
+        let err = run.step(&dir, "search", &mut local).await.unwrap_err();
+        assert_eq!(err.to_string(), "research cancelled");
+        assert_eq!(run.spent, 2);
+        assert_eq!(run.actions.len(), 2);
         Ok(())
     }
 
