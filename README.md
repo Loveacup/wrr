@@ -53,6 +53,52 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
 | `wrr setup` | Print zero-plaintext setup and recovery guidance grouped by fault class (`--channel`, `--json`). |
 | `wrr feedback` | Aggregate desensitized telemetry from `operations.jsonl` into local Markdown issue drafts (never auto-submitted; `--limit`, `--out`, `--json`). |
 
+### Explicit local research
+
+`wrr research` runs one foreground Pi Durable task per research ID. `query` and `open` do not start Node or load Pi. Set `WRR_PI_RUNTIME` to a trusted local Node project with `@earendil-works/pi-durable`, `@earendil-works/chord`, `@earendil-works/pi-schema` and `@earendil-works/pi-ai` at 1.10.0 and their dependencies. Use Node 22.19+ with SQLite, and `dcard` on PATH. WRR installs nothing. The private session under `WRR_CACHE_DIR/research` holds Pi checkpoints and the local execution ledger. Use a separate private cache and authority file for each owner.
+
+Supply an operator-owned UTF-8 JSON grant with `--grant`. Each entry names one canonical absolute text file of at most 4 MiB in an authorized collection. Use public documentation or separately captured local observations. Only list material cleared for the caller and any enabled model. `available_at` records when this snapshot became available. An optional RFC 3339 `as_of` excludes newer snapshots. A false `disclose`, revoked or expired grant, or disabled source stops access. A grant revision requires a new research ID.
+
+```json
+{
+  "owner": "local-researcher",
+  "expires": "2027-01-01T00:00:00Z",
+  "budget": 20,
+  "allow_models": false,
+  "planner": "h200/qwen",
+  "sources": {
+    "manual": {"collection":"published","path":"/data/manual.md","description":"Release manual","available_at":"2026-12-01T00:00:00Z","disclose":true},
+    "observation": {"collection":"lab","path":"/data/imports.txt","description":"Isolated import log","available_at":"2026-12-02T00:00:00Z","disclose":true}
+  }
+}
+```
+
+```sh
+wrr research --grant grant.json start 'Which documented features work in this environment?' --prepare
+wrr research --grant grant.json status "$id"
+wrr research --grant grant.json search "$id" manual "$term"
+wrr research --grant grant.json read "$id" observation 1 12
+wrr research --grant grant.json cite "$id" "$reference"
+wrr research --grant grant.json audit "$id"
+wrr research cancel "$id"
+```
+
+Use the returned `id` and `reference` values. `--prepare` selects cards locally with telemetry off and parks the real task. `search` and `read` attach caller observations without invoking a model. Local card selection, including `fail_open_local`, never establishes a fact. Inspect `audit` only in the authorized workspace.
+
+For autonomous research, set `allow_models` to `true` only with authorization to disclose the goal and sources to the gateway. Provide `MAGPIE_API_KEY` and run one command.
+
+```sh
+wrr research --grant grant.json start 'Which documented features work in this environment?'
+```
+
+The foreground task chooses its own actions until it delivers findings and gaps, stops or requests help. No manual `search` or `read` is needed. The only model endpoint is the loopback Magpie gateway on port 3425. Planning uses the configured chat model. Optional semantic judgments use `group/decision` via SystemOne with the cited text and related references chosen for the question. The planner receives the results and any rejected citation checks. Use `cite ID REFERENCE` with the same grant to expand a finding. Each search, read or model attempt consumes one unit. If the budget runs out before a verified delivery, the result records the gap. No paid source adapters or automatic transport retries run. Missing credentials, refusals, permission errors and malformed responses stop the task. Use `resume ID` for an interrupted session or to continue from `--prepare` with an existing model grant.
+
+A temporary role outage returns `waiting_for_host`. Use `accept ID TICKET` to receive just that role's request, then supply its native JSON response to `answer ID TICKET` on stdin. Use the same grant for both commands. Planner responses include `model` and a stopped chat choice with a JSON action. Decision responses include the served `model` and a numeric `noul` for each requested key in `answers`. Without an answer the task stays parked. `reconciliation_required` means an interrupted attempt has unknown outcome. WRR will not replay it. Cancellation fences late receipts even if Pi is unavailable. No process wakes the task in the background.
+
+Read `status ID` with the original grant after an interruption. A successful process exit only confirms that the command completed. Use the JSON `outcome` to assess the research. `delivered` means cited findings without gaps. For `partial`, report `delivery.gaps` alongside findings or use the excerpts below when there is no conclusion. For `unresolved`, `unresolved_goal` identifies the open question even when there is no `delivery`. Report any `delivery.gaps` too. Check `stopped`, `waiting_for_host`, `reconciliation_required` and `ready` separately before taking action. A gap-only `delivery` is never success.
+
+Without findings, `partial.evidence` contains exact previews of authorized reads with collection and availability dates. Search hits alone do not qualify. `partial.assessments` preserves completed judgments with their original questions and scores. Neither establishes a conclusion. `partial.unresolved_goal` keeps the open question. Use `cite ID REFERENCE` to expand a preview or counterexample and `audit ID` to find additional references when `omitted` is true. Status and citation reads recheck access without spending actions or resuming the task.
+
 ### Delivery Modes (`--mode`)
 
 - `auto`: Balanced multi-hop verification.

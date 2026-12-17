@@ -1,3 +1,5 @@
+mod research;
+
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::io::{self, Write};
@@ -30,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Run an explicit, locally scoped Pi Durable research session
+    Research(research::Args),
     /// Run a multi-source verified research query with autonomous depth escalation
     Query {
         /// Research question or exact identifier (DOI, arXiv ID, OpenAlex W-ID, Linear key, crate/pypi/npm, GitHub URL, Obsidian note)
@@ -265,6 +269,7 @@ fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Commands::Research(args) => research::run(args).await?,
         Commands::Query {
             question,
             context,

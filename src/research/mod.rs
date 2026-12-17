@@ -1,0 +1,823 @@
+mod evidence;
+mod roles;
+
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, FixedOffset, Local};
+use evidence::{hash, Grant, Window};
+use roles::{Response, Role};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use uuid::Uuid;
+use wrr::session::{acquire_file_lock, atomic_write_bytes, cache_root};
+
+#[derive(clap::Args, Debug)]
+pub(super) struct Args {
+    /// Explicit local authority file. Required except for cancellation.
+    #[arg(long)]
+    grant: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Create an isolated session. --prepare selects cards and parks before any model call.
+    Start {
+        goal: String,
+        #[arg(long)]
+        prepare: bool,
+    },
+    /// Continue the same Pi task, respecting unresolved requests.
+    Resume { id: String },
+    /// Inspect a prepared session's authorized source without invoking a model.
+    Search {
+        id: String,
+        source: String,
+        query: String,
+    },
+    /// Attach a local line window to a prepared session without invoking a model.
+    Read {
+        id: String,
+        source: String,
+        start: usize,
+        end: usize,
+    },
+    /// Return the compact delivery or pending status.
+    Status { id: String },
+    /// Read a verified original window by reference.
+    Cite { id: String, reference: String },
+    /// Local execution receipts, distinct from the compact delivery.
+    Audit { id: String },
+    /// Claim one temporarily unavailable role and return its request.
+    Accept { id: String, ticket: String },
+    /// Complete the accepted role with a native JSON response on stdin.
+    Answer { id: String, ticket: String },
+    /// Permanently fence late results and abort the Pi task.
+    Cancel { id: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Search {
+        source: String,
+        query: String,
+    },
+    Read {
+        source: String,
+        start: usize,
+        end: usize,
+    },
+    Judge {
+        claim: String,
+        question: String,
+        cite: Citation,
+        #[serde(default)]
+        context_refs: Vec<String>,
+    },
+    Finish {
+        findings: Vec<Finding>,
+        gaps: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finding {
+    claim: String,
+    conditions: String,
+    support: Vec<Citation>,
+    counterexamples: Vec<Citation>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Citation {
+    reference: String,
+    quote: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Handoff {
+    role: Role,
+    ticket: String,
+    accepted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Run {
+    id: String,
+    goal: String,
+    clock: DateTime<FixedOffset>,
+    grant: PathBuf,
+    revision: String,
+    profile: Option<PathBuf>,
+    had_profile: bool,
+    seq: u64,
+    last: Value,
+    spent: u32,
+    selection: Value,
+    actions: Vec<Value>,
+    receipts: Vec<Value>,
+    windows: BTreeMap<String, Window>,
+    pending: Option<Action>,
+    handoff: Option<Handoff>,
+    in_flight: Option<String>,
+    stopped: Option<String>,
+    delivery: Option<Value>,
+}
+
+fn uuid() -> String {
+    Uuid::new_v4().to_string()
+}
+
+impl Run {
+    fn new(id: String, goal: String, grant: PathBuf) -> Result<Self> {
+        ensure!(
+            !goal.trim().is_empty() && goal.len() <= 4000,
+            "invalid goal"
+        );
+        let profile = wrr::profile::profile_path();
+        let had_profile = profile.as_ref().is_some_and(|p| p.exists());
+        Ok(Self {
+            id,
+            goal,
+            clock: Local::now().fixed_offset(),
+            revision: hash(&fs::read(&grant)?),
+            grant,
+            profile,
+            had_profile,
+            seq: 0,
+            last: Value::Null,
+            spent: 0,
+            selection: Value::Null,
+            actions: vec![],
+            receipts: vec![],
+            windows: BTreeMap::new(),
+            pending: None,
+            handoff: None,
+            in_flight: None,
+            stopped: None,
+            delivery: None,
+        })
+    }
+
+    fn save(&self, dir: &Path) -> Result<()> {
+        atomic_write_bytes(&dir.join("state.json"), &serde_json::to_vec(self)?)
+    }
+
+    fn authorize(&self, dir: &Path) -> Result<Grant> {
+        ensure!(!dir.join("cancelled").try_exists()?, "research cancelled");
+        let revoked = dir.join("revoked");
+        ensure!(!revoked.try_exists()?, "research grant revoked");
+        let grant = Grant::load(&self.grant, self).inspect_err(|_| {
+            // A restored grant must not resurrect a previously revoked task.
+            let _ = atomic_write_bytes(&revoked, b"revoked");
+        })?;
+        for window in self.windows.values() {
+            grant.excerpt(window)?;
+        }
+        Ok(grant)
+    }
+
+    // A read verifies the original text only. Never promote a search hit, a pending
+    // proposal or an assessment to a finding when the planner did not finish.
+    fn status(&self, grant: &Grant) -> Result<Value> {
+        let mut out = json!({"id":self.id,"spent":self.spent});
+        if let Some(reason) = &self.stopped {
+            out["stopped"] = json!(reason);
+        } else if let Some(ticket) = &self.in_flight {
+            out["reconciliation_required"] = json!(ticket);
+        } else if let Some(h) = &self.handoff {
+            out["waiting_for_host"] = json!(h);
+        } else if let Some(delivery) = &self.delivery {
+            out["delivery"] = delivery.clone();
+        } else {
+            out["ready"] = json!(true);
+        }
+        if let Some(delivery) = &self.delivery {
+            let outcome = delivery_outcome(delivery);
+            if outcome != "unresolved" {
+                out["outcome"] = json!(outcome);
+                return Ok(out);
+            }
+        }
+        let mut evidence = Vec::new();
+        let mut assessments = Vec::new();
+        let mut remaining = 12288;
+        let mut omitted = false;
+        for (reference, window) in &self.windows {
+            let Some(item) = grant.preview(reference, window)? else {
+                continue;
+            };
+            let size = serde_json::to_vec(&item)?.len() + 1;
+            if size > remaining {
+                omitted = true;
+                break;
+            }
+            remaining -= size;
+            evidence.push(item);
+        }
+        for entry in self.actions.iter().rev() {
+            let action = &entry["action"];
+            if action["action"] != "judge" {
+                continue;
+            }
+            let cite: Citation = serde_json::from_value(action["cite"].clone())?;
+            ensure!(grant.verify(self, &cite)?, "invalid assessment citation");
+            let size = serde_json::to_vec(entry)?.len() + 1;
+            if size > remaining {
+                omitted = true;
+                break;
+            }
+            remaining -= size;
+            assessments.push(entry);
+        }
+        if !evidence.is_empty() || !assessments.is_empty() || omitted {
+            out["outcome"] = json!("partial");
+            out["partial"] = json!({"unresolved_goal":self.goal,"as_of":grant.as_of,
+                "evidence":evidence,"assessments":assessments,"omitted":omitted});
+        } else {
+            out["outcome"] = json!("unresolved");
+            out["unresolved_goal"] = json!(self.goal);
+        }
+        Ok(out)
+    }
+
+    fn charge(&mut self, grant: &Grant) -> Result<()> {
+        ensure!(self.spent < grant.budget, "research budget exhausted");
+        self.spent += 1;
+        Ok(())
+    }
+
+    async fn request(
+        &mut self,
+        dir: &Path,
+        grant: &Grant,
+        role: Role,
+        answer: Option<Value>,
+    ) -> Result<()> {
+        ensure!(grant.allow_models, "model use disabled");
+        let host = answer.is_some();
+        let (ticket, response) = if let Some(value) = answer {
+            let handoff = self.handoff.as_ref().context("no pending handoff")?;
+            ensure!(handoff.accepted && handoff.role == role, "wrong role");
+            (handoff.ticket.clone(), roles::host_answer(value))
+        } else {
+            ensure!(self.handoff.is_none(), "waiting for host");
+            let payload = role.request(self, grant)?;
+            let requested = role.model(grant);
+            if !std::env::var("MAGPIE_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
+                self.receipts.push(json!({"event":"not_configured","role":role,"requested":requested,"at":Local::now()}));
+                bail!("Magpie not configured");
+            }
+            self.charge(grant)?;
+            let ticket = uuid();
+            self.in_flight = Some(ticket.clone());
+            self.receipts.push(json!({"event":"request","ticket":ticket,"role":role,"requested":role.model(grant),"at":Local::now(),"input_sha256":hash(&serde_json::to_vec(&payload)?)}));
+            self.save(dir)?;
+            self.authorize(dir)?;
+            let result = roles::call(role, payload, &ticket).await?;
+            (ticket, result)
+        };
+        self.authorize(dir)?;
+        self.in_flight = None;
+        match response {
+            Response::Stop(reason) => {
+                self.receipts
+                    .push(json!({"event":"stop","ticket":ticket,"role":role,"reason":reason}));
+                bail!("{reason}");
+            }
+            Response::Temporary(reason) if !host => {
+                self.receipts.push(json!({"event":"handoff_requested","role":role,"ticket":ticket,"reason":reason}));
+                self.handoff = Some(Handoff {
+                    role,
+                    ticket,
+                    accepted: false,
+                });
+            }
+            Response::Temporary(_) => bail!("host did not complete the requested role"),
+            Response::Answer(data) => {
+                let answer = roles::decode(role, &data, grant, host)?;
+                match role {
+                    Role::Planner => {
+                        self.pending = Some(
+                            serde_json::from_value(answer).context("invalid planning action")?,
+                        )
+                    }
+                    Role::Decision => {
+                        self.actions.push(
+                            json!({"action":self.pending.take(),"result":answer,"ticket":ticket}),
+                        );
+                    }
+                }
+                self.receipts.push(json!({"event":"completed","role":role,"ticket":ticket,"host":host,"served":data["model"],"at":Local::now()}));
+                self.handoff = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_proposal(&mut self, action: &str, reason: &str) {
+        // Let the planner repair its proposal or report the gap. Never feed an unverified claim
+        // back as evidence, and never turn an authorization failure into a planning retry.
+        self.actions
+            .push(json!({"rejected":action,"gap":reason,"at":Local::now()}));
+    }
+
+    fn finish(&mut self, grant: &Grant, findings: Vec<Finding>, gaps: Vec<String>) -> Result<()> {
+        if findings.is_empty() && gaps.iter().all(|g| g.trim().is_empty()) {
+            self.reject_proposal("finish", "no findings or gaps");
+            return Ok(());
+        }
+        for f in &findings {
+            if f.claim.trim().is_empty() || f.conditions.trim().is_empty() || f.support.is_empty() {
+                self.reject_proposal("finish", "uncited or unqualified finding");
+                return Ok(());
+            }
+            for cite in f.support.iter().chain(&f.counterexamples) {
+                if !grant.verify(self, cite)? {
+                    self.reject_proposal(
+                        "finish",
+                        "use only read references and exact quotes up to 800 bytes",
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let delivery = json!({"findings":findings,"gaps":gaps});
+        if serde_json::to_vec(&delivery)?.len() > 12288 {
+            self.reject_proposal("finish", "reduce delivery to 12288 bytes");
+            return Ok(());
+        }
+        let event = if findings.is_empty() {
+            "unresolved"
+        } else {
+            "verified_delivery"
+        };
+        self.receipts.push(
+            json!({"event":event,"at":Local::now(),"findings":findings.len(),"gaps":gaps.len()}),
+        );
+        self.delivery = Some(delivery);
+        Ok(())
+    }
+
+    async fn step(&mut self, dir: &Path, phase: &str, drive: &mut Drive) -> Result<Value> {
+        let grant = self.authorize(dir)?;
+        let mut selected = None;
+        ensure!(
+            !drive.local || matches!(phase, "cards" | "plan" | "search" | "read"),
+            "local inspection cannot run model roles"
+        );
+        let mut pause = false;
+        match phase {
+            "cards" => {
+                self.selection = roles::cards(dir, self, &grant).await?;
+                pause = drive.local;
+            }
+            "plan" => {
+                if drive.local {
+                    self.pending = Some(drive.manual.take().context("missing local read")?);
+                } else {
+                    self.request(dir, &grant, Role::Planner, drive.answer.take())
+                        .await?;
+                }
+                if let Some(action) = &self.pending {
+                    selected = Some(match action {
+                        Action::Search { .. } => "search",
+                        Action::Read { .. } => "read",
+                        Action::Judge { .. } => "judge",
+                        Action::Finish { .. } => "finish",
+                    });
+                }
+            }
+            "judge" => {
+                let Some(Action::Judge {
+                    cite, context_refs, ..
+                }) = &self.pending
+                else {
+                    bail!("missing judgment target")
+                };
+                if !grant.verify(self, cite)?
+                    || context_refs.iter().any(|id| !self.windows.contains_key(id))
+                {
+                    self.pending = None;
+                    self.reject_proposal(
+                        "judge",
+                        "judgment needs verified references and an exact original quote",
+                    );
+                } else {
+                    self.request(dir, &grant, Role::Decision, drive.answer.take())
+                        .await?;
+                }
+            }
+            "search" | "read" => {
+                let action = self.pending.take().context("missing action")?;
+                let source = match &action {
+                    Action::Search { source, .. } | Action::Read { source, .. } => source,
+                    _ => bail!("invalid source action"),
+                };
+                ensure!(grant.sources.contains_key(source), "source not authorized");
+                self.charge(&grant)?;
+                let result = match &action {
+                    Action::Search { source, query } => grant.search(source, query)?,
+                    Action::Read { source, start, end } => {
+                        grant.read(self, source.clone(), *start, *end)?
+                    }
+                    _ => unreachable!(),
+                };
+                self.actions.push(json!({"action":action,"result":result,"at":Local::now(),"origin":if drive.local {"caller"}else{"planner"}}));
+                pause = drive.local;
+            }
+            "finish" => {
+                let Some(Action::Finish { findings, gaps }) = self.pending.take() else {
+                    bail!("missing delivery")
+                };
+                self.finish(&grant, findings, gaps)?;
+            }
+            _ => bail!("unknown durable phase"),
+        }
+        if !drive.local
+            && self.delivery.is_none()
+            && self.handoff.is_none()
+            && self.spent >= grant.budget
+            && !matches!(self.pending, Some(Action::Finish { .. }))
+        {
+            // The last planner call may still finish without another charge. Otherwise disclose
+            // exhaustion, never synthesize an answer or start an unfunded tool/model call.
+            self.receipts
+                .push(json!({"event":"budget_exhausted","at":Local::now()}));
+            self.delivery = Some(
+                json!({"findings":[],"gaps":["research budget exhausted before a verified conclusion"]}),
+            );
+        }
+        Ok(
+            json!({"action":selected,"waiting":self.handoff.is_some(),"pause":pause,"terminal":self.delivery.as_ref().map(delivery_outcome)}),
+        )
+    }
+}
+
+fn delivery_outcome(delivery: &Value) -> &'static str {
+    if delivery["findings"].as_array().is_none_or(Vec::is_empty) {
+        "unresolved"
+    } else if delivery["gaps"].as_array().is_some_and(|g| !g.is_empty()) {
+        "partial"
+    } else {
+        "delivered"
+    }
+}
+
+#[derive(Default)]
+struct Drive {
+    local: bool,
+    manual: Option<Action>,
+    answer: Option<Value>,
+    cancel: bool,
+}
+
+async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
+    let runtime = std::env::var_os("WRR_PI_RUNTIME")
+        .context("set WRR_PI_RUNTIME to a project containing pi-durable 1.10.0")?;
+    let planner = if drive.cancel {
+        String::new()
+    } else {
+        run.authorize(dir)?.planner
+    };
+    let node = wrr::profile::resolve_binary("node")
+        .context("Node.js unavailable")?
+        .canonicalize()?;
+    let mut child = tokio::process::Command::new(node)
+        .env_clear()
+        .env("HOME", dir)
+        .current_dir(runtime)
+        .args(["--input-type=module", "-e", include_str!("session.mjs")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("cannot start Node in WRR_PI_RUNTIME")?;
+    let mut pipe = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let init = json!({"run":run.id,"database":dir.join("pi.sqlite"),"planner":planner,"instructions":roles::INSTRUCTIONS,"cancel":drive.cancel});
+    pipe.write_all(format!("{init}\n").as_bytes()).await?;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(15), lines.next_line())
+            .await??
+            .context("Pi session interrupted")?;
+        let event: Value = serde_json::from_str(&line)?;
+        if event["settled"].is_string() {
+            ensure!(child.wait().await?.success(), "Pi session did not close");
+            return Ok(());
+        }
+        ensure!(!drive.cancel && event["run"] == run.id, "unexpected Pi run");
+        let seq = event["seq"].as_u64().context("missing Pi checkpoint")?;
+        if seq == run.seq {
+            ensure!(
+                run.in_flight.is_none(),
+                "unconfirmed action requires reconciliation"
+            );
+            let phase = event["phase"].as_str().context("missing Pi phase")?;
+            run.last = match run.step(dir, phase, &mut drive).await {
+                Ok(value) => value,
+                Err(error) => {
+                    run.stopped = Some(error.to_string());
+                    json!({"terminal":"stopped"})
+                }
+            };
+            run.seq += 1;
+            run.save(dir)?;
+        } else {
+            ensure!(seq + 1 == run.seq, "Pi checkpoint mismatch");
+            // The previous process may have saved the receipt immediately before Pi parked.
+            // Replay the receipt, then consume this invocation's authorized input exactly once.
+            if (run.last["waiting"] == true && drive.answer.is_some()) || run.last["pause"] == true
+            {
+                let mut replay = run.last.clone();
+                replay["continue_after_replay"] = json!(true);
+                pipe.write_all(format!("{replay}\n").as_bytes()).await?;
+                continue;
+            }
+        }
+        pipe.write_all(format!("{}\n", run.last).as_bytes()).await?;
+    }
+}
+
+pub(super) async fn run(args: Args) -> Result<()> {
+    use Command::*;
+    let root = cache_root().join("research");
+    let id = match &args.command {
+        Start { .. } => uuid(),
+        Resume { id }
+        | Search { id, .. }
+        | Read { id, .. }
+        | Status { id }
+        | Audit { id }
+        | Cite { id, .. }
+        | Accept { id, .. }
+        | Answer { id, .. }
+        | Cancel { id } => Uuid::parse_str(id)?.to_string(),
+    };
+    let dir = root.join(&id);
+    if matches!(args.command, Start { .. }) {
+        fs::create_dir_all(&root)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+    }
+    ensure!(dir.is_dir() && !dir.is_symlink(), "unknown session");
+    let dir = dir.canonicalize()?;
+    let cancelled = dir.join("cancelled");
+    if matches!(args.command, Cancel { .. }) {
+        atomic_write_bytes(&cancelled, b"cancelled")?;
+    }
+    let _lock = acquire_file_lock(&dir.join("lock"))?;
+    let load =
+        || -> Result<Run> { Ok(serde_json::from_slice(&fs::read(dir.join("state.json"))?)?) };
+    if matches!(args.command, Cancel { .. }) {
+        drive(
+            &dir,
+            &mut load()?,
+            Drive {
+                cancel: true,
+                ..Drive::default()
+            },
+        )
+        .await?;
+        println!("{}", json!({"id":id,"cancelled":true}));
+        return Ok(());
+    }
+    let path = args.grant.context("--grant is required")?;
+    let path = if path.exists() {
+        path.canonicalize()?
+    } else {
+        std::path::absolute(path)?
+    };
+    let mut run = if let Start { goal, .. } = &args.command {
+        Run::new(id.clone(), goal.clone(), path.clone())?
+    } else {
+        load()?
+    };
+    ensure!(run.id == id && run.grant == path, "session scope mismatch");
+    let grant = run.authorize(&dir)?;
+    let mut output = None;
+    let mut mode = Drive::default();
+    let mut execute = true;
+    let accepting = matches!(args.command, Accept { .. });
+    match args.command {
+        Start { prepare, .. } => {
+            ensure!(
+                prepare || grant.allow_models,
+                "models disabled, use --prepare for local evidence"
+            );
+            mode.local = prepare;
+            run.save(&dir)?;
+            eprintln!("research {}", run.id);
+        }
+        Search { source, query, .. } => {
+            mode.local = true;
+            mode.manual = Some(Action::Search { source, query });
+        }
+        Read {
+            source, start, end, ..
+        } => {
+            mode.local = true;
+            mode.manual = Some(Action::Read { source, start, end });
+        }
+        Status { .. } => execute = false,
+        Audit { .. } => {
+            execute = false;
+            output = Some(
+                json!({"id":id,"selection":run.selection,"receipts":run.receipts,"actions":run.actions,"spent":run.spent}),
+            );
+        }
+        Cite { reference, .. } => {
+            execute = false;
+            output = Some(grant.inspect(&run, &reference)?);
+        }
+        Accept { ticket, .. } | Answer { ticket, .. } => {
+            ensure!(
+                run.stopped.is_none() && run.delivery.is_none() && run.in_flight.is_none(),
+                "session closed"
+            );
+            let h = run
+                .handoff
+                .as_mut()
+                .filter(|h| h.ticket == ticket)
+                .context("inactive ticket")?;
+            let role = h.role;
+            if accepting {
+                execute = false;
+                if !h.accepted {
+                    h.accepted = true;
+                    run.receipts
+                        .push(json!({"event":"accepted","ticket":ticket,"role":role}));
+                    run.save(&dir)?;
+                }
+                output =
+                    Some(json!({"role":role,"ticket":ticket,"request":role.request(&run,&grant)?}));
+            } else {
+                ensure!(h.accepted, "accept the role before answering");
+                mode.answer = Some(serde_json::from_reader(std::io::stdin().lock())?);
+            }
+        }
+        Resume { .. } => {
+            if !grant.allow_models {
+                // A process may have exited before the first checkpoint or during a local read.
+                mode.local = true;
+                execute = run.seq == 0 || run.pending.is_some();
+            }
+        }
+        Cancel { .. } => unreachable!(),
+    }
+    if execute
+        && run.stopped.is_none()
+        && run.delivery.is_none()
+        && run.in_flight.is_none()
+        && (run.handoff.is_none() || mode.answer.is_some())
+    {
+        let manual = mode.manual.is_some();
+        if manual {
+            ensure!(
+                run.pending.is_none() && run.last["pause"] == true,
+                "session not parked for local inspection"
+            );
+        }
+        drive(&dir, &mut run, mode).await?;
+        if manual && run.stopped.is_none() {
+            output = Some(
+                json!({"id":id,"result":run.actions.last().context("missing action")?["result"]}),
+            );
+        }
+    }
+    let output = match output {
+        Some(value) => value,
+        None => run.status(&grant)?,
+    };
+    run.authorize(&dir)?;
+    println!("{output}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verified_finding_survives_an_unresolved_gap() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let file = dir.join("source");
+        let line = "Weekdays: opens at 09:00";
+        fs::write(&file, format!("Hours\n{line}"))?;
+        let path = dir.join("grant");
+        fs::write(
+            &path,
+            json!({"owner":"test","expires":"2099-01-01T00:00:00Z","budget":2,
+            "sources":{"doc":{"collection":"manual","path":file,"description":"hours",
+                "available_at":"2020-01-01T00:00:00Z","disclose":true}}})
+            .to_string(),
+        )?;
+        let claim = "Opens at 09:00";
+        for (gaps, outcome) in [
+            (vec![], "delivered"),
+            (vec!["Holiday hours unknown".to_owned()], "partial"),
+        ] {
+            let mut run = Run::new(uuid(), "Opening hours?".into(), path.clone())?;
+            let grant = run.authorize(&dir)?;
+            let read = grant.read(&mut run, "doc".into(), 2, 2)?;
+            let reference = read["reference"].as_str().unwrap();
+            run.pending = Some(Action::Finish {
+                findings: vec![Finding {
+                    claim: claim.into(),
+                    conditions: "Weekdays".into(),
+                    support: vec![Citation {
+                        reference: reference.into(),
+                        quote: line.into(),
+                    }],
+                    counterexamples: vec![],
+                }],
+                gaps: gaps.clone(),
+            });
+            run.step(&dir, "finish", &mut Drive::default()).await?;
+            let status = run.status(&grant)?;
+            assert_eq!(status["outcome"], outcome);
+            let delivery = &status["delivery"];
+            assert_eq!(delivery["gaps"], json!(gaps));
+            let finding = &delivery["findings"][0];
+            assert_eq!(finding["claim"], claim);
+            assert_eq!(finding["conditions"], "Weekdays");
+            let cite = &finding["support"][0];
+            assert_eq!(cite["reference"], reference);
+            assert_eq!(cite["quote"], line);
+            assert_eq!(
+                grant.inspect(&run, cite["reference"].as_str().unwrap())?["text"],
+                line
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_search_and_read_have_distinct_evidence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let file = dir.join("source");
+        let text = "例".repeat(300);
+        fs::write(&file, &text)?;
+        let path = dir.join("grant");
+        fs::write(
+            &path,
+            json!({"owner":"test","expires":"2099-01-01T00:00:00Z","budget":1,
+            "sources":{"doc":{"collection":"manual","path":file,"description":"test",
+                "available_at":"2020-01-01T00:00:00Z","disclose":true}}})
+            .to_string(),
+        )?;
+        for phase in ["search", "read"] {
+            let mut run = Run::new(uuid(), "scope?".into(), path.clone())?;
+            run.pending = Some(if phase == "search" {
+                Action::Search {
+                    source: "doc".into(),
+                    query: "例".into(),
+                }
+            } else {
+                Action::Read {
+                    source: "doc".into(),
+                    start: 1,
+                    end: 1,
+                }
+            });
+            let result = run.step(&dir, phase, &mut Drive::default()).await?;
+            assert_eq!(result["terminal"], "unresolved");
+            let grant = run.authorize(&dir)?;
+            assert!(run.charge(&grant).is_err());
+            let status = run.status(&grant)?;
+            assert_eq!(status["spent"], 1);
+            assert_eq!(status["delivery"]["findings"], json!([]));
+            if phase == "search" {
+                assert_eq!(status["outcome"], "unresolved");
+                assert_eq!(status["unresolved_goal"], "scope?");
+                assert!(status.get("partial").is_none());
+                assert!(grant.inspect(&run, "doc@1-1").is_err());
+            } else {
+                assert_eq!(status["outcome"], "partial");
+                let item = &status["partial"]["evidence"][0];
+                assert_eq!(item["quote"], "例".repeat(266));
+                assert_eq!(item["truncated"], true);
+                assert_eq!(
+                    grant.inspect(&run, item["reference"].as_str().unwrap())?["text"],
+                    text
+                );
+            }
+        }
+        Ok(())
+    }
+}
