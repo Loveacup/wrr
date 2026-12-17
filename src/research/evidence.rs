@@ -28,6 +28,9 @@ pub(super) struct Grant {
     #[serde(default = "default_planner")]
     pub planner: String,
     pub sources: BTreeMap<String, Source>,
+    reply_review: Option<replies::Policy>,
+    #[serde(skip)]
+    pub replies: replies::Material,
 }
 
 fn default_planner() -> String {
@@ -38,7 +41,8 @@ fn default_planner() -> String {
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
     collection: String,
-    path: PathBuf,
+    pub(super) path: PathBuf,
+    origin: Option<String>,
     description: String,
     available_at: DateTime<FixedOffset>,
     disclose: bool,
@@ -61,7 +65,7 @@ impl Grant {
             path == run.grant && hash(&bytes) == run.revision,
             "grant changed or revoked"
         );
-        let grant: Self = serde_json::from_slice(&bytes).context("invalid research grant")?;
+        let mut grant: Self = serde_json::from_slice(&bytes).context("invalid research grant")?;
         ensure!(
             !grant.owner.trim().is_empty() && grant.expires > Utc::now(),
             "expired grant"
@@ -112,12 +116,32 @@ impl Grant {
                 "expected canonical file"
             );
         }
+        if let Some(policy) = &grant.reply_review {
+            if !is_source_disabled_in(&disabled, &policy.collection) {
+                grant.replies = policy.load(run, &grant);
+            }
+        }
         Ok(grant)
+    }
+
+    pub fn origin<'a>(&'a self, window: &'a Window) -> &'a str {
+        self.sources[&window.source]
+            .origin
+            .as_deref()
+            .unwrap_or(&window.snapshot)
     }
 
     pub fn source_info(&self, id: &str) -> Value {
         let source = &self.sources[id];
-        json!({"collection":source.collection,"description":source.description,"available_at":source.available_at})
+        let mut info = json!({"collection":source.collection,"description":source.description,"available_at":source.available_at});
+        if let Some(origin) = &source.origin {
+            info["origin"] = json!(origin);
+        }
+        if self.replies.suggests(id) {
+            info["reply_lead"] =
+                json!("Check the original and exceptions. A lead is not evidence.");
+        }
+        info
     }
 
     pub fn catalog(&self) -> Value {

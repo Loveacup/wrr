@@ -77,6 +77,11 @@ impl Role {
     }
 
     pub fn request(self, run: &Run, grant: &Grant) -> Result<Value> {
+        ensure!(grant.allow_models, "model use disabled");
+        ensure!(
+            run.spent < grant.budget || (run.handoff.is_some() && run.spent == grant.budget),
+            "research budget exhausted"
+        );
         let mut context = json!({"goal":run.goal,"clock":run.clock,"as_of":grant.as_of});
         let payload = match self {
             Self::Planner => {
@@ -87,6 +92,7 @@ impl Role {
                         .map(|(id, w)| Ok((id.clone(), Value::String(grant.excerpt(w)?))))
                         .collect::<Result<_>>()?,
                 );
+                grant.replies.guide_planner(run, grant, &mut context);
                 context["cards"] = run.selection["guidance"].clone();
                 context["history"] = json!(run.actions);
                 let remaining = grant

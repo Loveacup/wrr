@@ -99,6 +99,31 @@ Read `status ID` with the original grant after an interruption. A successful pro
 
 Without findings, `partial.evidence` contains exact previews of authorized reads with collection and availability dates. Search hits alone do not qualify. `partial.assessments` preserves completed judgments with their original questions and scores. Neither establishes a conclusion. `partial.unresolved_goal` keeps the open question. Use `cite ID REFERENCE` to expand a preview or counterexample and `audit ID` to find additional references when `omitted` is true. Status and citation reads recheck access without spending actions or resuming the task.
 
+#### Reviewing existing replies
+
+`status` includes `reply_warning` when submitted reply data is malformed, invalid or over the size limit. Valid items in a parseable array are reviewed independently. Missing files and empty arrays need no warning. After delivery, `read` allows 15 seconds for the original and authorization checks. A timeout exits with `research read timed out` and leaves the saved delivery and budget unchanged.
+
+Optionally add `"reply_review":{"collection":"lab","version":"release-A","path":"/data/cleared.json"}` to the original grant. Use a separate canonical operator-owned file, never a respondent-writable file or a catalog source. The operator clears each reply, copies exact excerpts, assigns stable observation names and checks semantic scope before marking a contradiction. Change the question version for a new investigation. Keep the approved history in this file (JSON array, 8192 bytes maximum). An example for the goal above follows.
+
+```json
+[{
+  "owner":"local-researcher", "goal":"Which documented features work in this environment?",
+  "version":"release-A", "disclose":true, "available_at":"2026-12-03T00:00:00Z",
+  "items":[
+    {"excerpt":"Imports fail offline", "at":"2026-12-02T00:00:00Z", "conditions":"offline lab",
+     "kind":{"fact":{"source":"observation","start":1,"end":1,"quote":"offline import failed",
+       "counter_to":{"claim":"Imports work","conditions":"offline lab"}}}},
+    {"excerpt":"I saw one failure", "at":"2026-12-02T00:00:00Z", "conditions":"one lab run", "kind":{"experience":{"observation":"lab-run-A"}}},
+    {"excerpt":"Seems risky", "at":"2026-12-02T00:00:00Z", "conditions":"offline lab", "kind":"opinion"},
+    {"excerpt":"I can retest", "at":"2026-12-02T00:00:00Z", "conditions":"next week", "kind":"commitment"}
+  ]
+}]
+```
+
+`status` rechecks this file without waiting, contacting anyone or resuming models. Remove an entry or set `disclose` to false to withdraw it. Missing, mismatched, future, out-of-cutoff and inaccessible replies are skipped. Untargeted fact leads can flag a catalog source. The planner can use `read` directly on `unread_originals.windows` within its existing budget. Each unverified location contains only the authorized source ID and line range. Repeated locations appear once and provide no evidence. If `read` returns a gap, the exact source and range drop out of these suggestions. The planner can still see the failed attempt in `history`, retry it or follow a corrected location. Once the exact quote matches a read window, the planner gets its reference in `known_originals`, grouped by origin and flagged for possible counterexamples. It can reuse the citation, check exceptions or revisit the original. Neither model receives reply text. Set the same optional `origin` on catalog copies sharing one original. Identical snapshots otherwise share an origin.
+
+Read `reply_review.items` separately from findings. Experiences remain limited to their time and conditions. Opinions and promises carry no evidence weight. For a fact, omit `counter_to` for a lead or match the original claim and conditions exactly. Use `read ID SOURCE START END` for an unread original, even after delivery, within the original budget. Then check `status` and `cite`. WRR checks the quote against the authorized window. A new verified counterexample marks only its target `disputed` and adds a gap. `reply_review.changes`, `base` and `revision` identify the basis and delivery versions. Withdrawal recalculates the view from the saved delivery. Original sources keep their own access rules.
+
 ### Delivery Modes (`--mode`)
 
 - `auto`: Balanced multi-hop verification.

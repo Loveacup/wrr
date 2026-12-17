@@ -1,4 +1,5 @@
 mod evidence;
+mod replies;
 mod roles;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -172,13 +173,18 @@ impl Run {
     }
 
     fn authorize(&self, dir: &Path) -> Result<Grant> {
+        self.check_access(dir, || Self::revoke(dir))
+    }
+
+    fn revoke(dir: &Path) {
+        // A restored grant must not resurrect a previously revoked task.
+        let _ = atomic_write_bytes(&dir.join("revoked"), b"revoked");
+    }
+
+    fn check_access(&self, dir: &Path, revoke: impl FnOnce()) -> Result<Grant> {
         ensure!(!dir.join("cancelled").try_exists()?, "research cancelled");
-        let revoked = dir.join("revoked");
-        ensure!(!revoked.try_exists()?, "research grant revoked");
-        let grant = Grant::load(&self.grant, self).inspect_err(|_| {
-            // A restored grant must not resurrect a previously revoked task.
-            let _ = atomic_write_bytes(&revoked, b"revoked");
-        })?;
+        ensure!(!dir.join("revoked").try_exists()?, "research grant revoked");
+        let grant = Grant::load(&self.grant, self).inspect_err(|_| revoke())?;
         for window in self.windows.values() {
             grant.excerpt(window)?;
         }
@@ -200,8 +206,9 @@ impl Run {
         } else {
             out["ready"] = json!(true);
         }
-        if let Some(delivery) = &self.delivery {
-            let outcome = delivery_outcome(delivery);
+        grant.replies.review(self, grant, &mut out)?;
+        if !out["delivery"].is_null() {
+            let outcome = delivery_outcome(&out["delivery"]);
             if outcome != "unresolved" {
                 out["outcome"] = json!(outcome);
                 return Ok(out);
@@ -255,6 +262,14 @@ impl Run {
         Ok(())
     }
 
+    fn recheck_replies(&self, dir: &Path, grant: &Grant) -> Result<()> {
+        ensure!(
+            self.authorize(dir)?.replies == grant.replies,
+            "reply authorization changed"
+        );
+        Ok(())
+    }
+
     async fn request(
         &mut self,
         dir: &Path,
@@ -281,7 +296,13 @@ impl Run {
             self.in_flight = Some(ticket.clone());
             self.receipts.push(json!({"event":"request","ticket":ticket,"role":role,"requested":role.model(grant),"at":Local::now(),"input_sha256":hash(&serde_json::to_vec(&payload)?)}));
             self.save(dir)?;
-            self.authorize(dir)?;
+            if let Err(error) = self.recheck_replies(dir, grant) {
+                // Nothing was sent. Release the reservation before drive saves the stop.
+                self.in_flight = None;
+                self.spent -= 1;
+                self.receipts.pop();
+                return Err(error);
+            }
             let result = roles::call(role, payload, &ticket).await?;
             (ticket, result)
         };
@@ -367,6 +388,30 @@ impl Run {
         Ok(())
     }
 
+    fn source_action(&mut self, grant: &Grant, action: Action, local: bool) -> Result<()> {
+        let source = match &action {
+            Action::Search { source, .. } | Action::Read { source, .. } => source,
+            _ => bail!("invalid source action"),
+        };
+        ensure!(grant.sources.contains_key(source), "source not authorized");
+        if self.delivery.is_some() {
+            ensure!(
+                grant.replies.needs(self, &action),
+                "reply no longer authorized"
+            );
+        }
+        self.charge(grant)?;
+        let result = match &action {
+            Action::Search { source, query } => grant.search(source, query)?,
+            Action::Read { source, start, end } => {
+                grant.read(self, source.clone(), *start, *end)?
+            }
+            _ => unreachable!(),
+        };
+        self.actions.push(json!({"action":action,"result":result,"at":Local::now(),"origin":if local {"caller"}else{"planner"}}));
+        Ok(())
+    }
+
     async fn step(&mut self, dir: &Path, phase: &str, drive: &mut Drive) -> Result<Value> {
         let grant = self.authorize(dir)?;
         let mut selected = None;
@@ -418,20 +463,7 @@ impl Run {
             }
             "search" | "read" => {
                 let action = self.pending.take().context("missing action")?;
-                let source = match &action {
-                    Action::Search { source, .. } | Action::Read { source, .. } => source,
-                    _ => bail!("invalid source action"),
-                };
-                ensure!(grant.sources.contains_key(source), "source not authorized");
-                self.charge(&grant)?;
-                let result = match &action {
-                    Action::Search { source, query } => grant.search(source, query)?,
-                    Action::Read { source, start, end } => {
-                        grant.read(self, source.clone(), *start, *end)?
-                    }
-                    _ => unreachable!(),
-                };
-                self.actions.push(json!({"action":action,"result":result,"at":Local::now(),"origin":if drive.local {"caller"}else{"planner"}}));
+                self.source_action(&grant, action, drive.local)?;
                 pause = drive.local;
             }
             "finish" => {
@@ -480,6 +512,47 @@ struct Drive {
     cancel: bool,
 }
 
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+// A synchronous file read can outlive its deadline. Keep all writes on the lock
+// holder and avoid Tokio's blocking pool, which runtime shutdown would join.
+async fn delivered_read(dir: &Path, mut run: Run, action: Action) -> Result<Value> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let folder = dir.to_owned();
+    std::thread::Builder::new().spawn(move || {
+        let mut revoked = false;
+        let result = (|| -> Result<_> {
+            let grant = run.check_access(&folder, || revoked = true)?;
+            let needed = run.stopped.is_none() && grant.replies.needs(&run, &action);
+            let output = if needed {
+                run.source_action(&grant, action, true)?;
+                json!({"id":run.id,"result":run.actions.last().context("missing read")?["result"]})
+            } else {
+                run.status(&grant)?
+            };
+            let current = run.check_access(&folder, || revoked = true)?;
+            ensure!(
+                current.replies == grant.replies,
+                "reply authorization changed"
+            );
+            Ok((output, needed.then_some(run)))
+        })();
+        let _ = tx.send((result, revoked));
+    })?;
+    let (result, revoked) = tokio::time::timeout(WAIT_LIMIT, rx)
+        .await
+        .context("research read timed out")??;
+    if revoked {
+        Run::revoke(dir);
+    }
+    let (output, updated) = result?;
+    ensure!(!dir.join("cancelled").try_exists()?, "research cancelled");
+    if let Some(updated) = updated {
+        updated.save(dir)?;
+    }
+    Ok(output)
+}
+
 async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
     let runtime = std::env::var_os("WRR_PI_RUNTIME")
         .context("set WRR_PI_RUNTIME to a project containing pi-durable 1.10.0")?;
@@ -506,7 +579,7 @@ async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
     let init = json!({"run":run.id,"database":dir.join("pi.sqlite"),"planner":planner,"instructions":roles::INSTRUCTIONS,"cancel":drive.cancel});
     pipe.write_all(format!("{init}\n").as_bytes()).await?;
     loop {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(15), lines.next_line())
+        let line = tokio::time::timeout(WAIT_LIMIT, lines.next_line())
             .await??
             .context("Pi session interrupted")?;
         let event: Value = serde_json::from_str(&line)?;
@@ -607,6 +680,16 @@ pub(super) async fn run(args: Args) -> Result<()> {
         load()?
     };
     ensure!(run.id == id && run.grant == path, "session scope mismatch");
+    if run.delivery.is_some() {
+        if let Read {
+            source, start, end, ..
+        } = args.command
+        {
+            let action = Action::Read { source, start, end };
+            println!("{}", delivered_read(&dir, run, action).await?);
+            return Ok(());
+        }
+    }
     let grant = run.authorize(&dir)?;
     let mut output = None;
     let mut mode = Drive::default();
@@ -702,7 +785,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         Some(value) => value,
         None => run.status(&grant)?,
     };
-    run.authorize(&dir)?;
+    run.recheck_replies(&dir, &grant)?;
     println!("{output}");
     Ok(())
 }
@@ -763,6 +846,216 @@ mod tests {
                 line
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_reuses_checked_originals_without_copying_replies() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let source = dir.join("manual");
+        let replies = dir.join("cleared");
+        let path = dir.join("grant");
+        let at = "2020-01-01T00:00:00Z";
+        fs::write(&source, "Imports work\nOffline import failed")?;
+        fs::write(
+            &path,
+            json!({"owner":"lab","expires":"2099-01-01T00:00:00Z","budget":4,"allow_models":true,
+            "reply_review":{"collection":"review","version":"A","path":replies},
+            "sources":{"doc":{"collection":"manual","path":source,"description":"test",
+            "available_at":at,"disclose":true}}})
+            .to_string(),
+        )?;
+        let mut run = Run::new(uuid(), "Features?".into(), path)?;
+        let empty = run.authorize(&dir)?;
+        let plan = |run: &Run, grant: &Grant| -> Result<Value> {
+            let payload = Role::Planner.request(run, grant)?;
+            Ok(serde_json::from_str(
+                payload["messages"][1]["content"].as_str().unwrap(),
+            )?)
+        };
+        let fact = json!({"excerpt":"private report","at":at,"conditions":"private scope","kind":{"fact":{
+            "source":"doc","start":2,"end":2,"quote":"Offline import failed",
+            "counter_to":{"claim":"Imports work","conditions":"offline"}}}});
+        let mut lead = fact.clone();
+        lead["kind"]["fact"] = json!({"source":"doc","start":1,"end":1,"quote":"Imports work"});
+        fs::write(
+            &replies,
+            json!([{"owner":"lab","goal":"Features?","version":"A","disclose":true,
+                "available_at":at,"items":[fact,lead,fact]}])
+            .to_string(),
+        )?;
+        let grant = run.authorize(&dir)?;
+        let baseline = plan(&run, &empty)?;
+        assert!(baseline.get("unread_originals").is_none());
+        let unread = plan(&run, &grant)?;
+        assert_eq!(
+            unread["unread_originals"]["windows"],
+            json!([{"source":"doc","start":1,"end":1},{"source":"doc","start":2,"end":2}])
+        );
+        assert!(unread.get("known_originals").is_none());
+        assert_eq!(unread["evidence"], json!({}));
+        assert_eq!(unread["history"], json!([]));
+        assert_eq!(unread["remaining_actions"], baseline["remaining_actions"]);
+        let serialized = unread.to_string();
+        for private in [
+            "private report",
+            "private scope",
+            "Imports work",
+            "offline",
+            "Offline import failed",
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        for line in [1, 2] {
+            run.source_action(
+                &grant,
+                Action::Read {
+                    source: "doc".into(),
+                    start: line,
+                    end: line,
+                },
+                true,
+            )?;
+        }
+        run.source_action(
+            &grant,
+            Action::Search {
+                source: "doc".into(),
+                query: "online".into(),
+            },
+            false,
+        )?;
+        let context = plan(&run, &grant)?;
+        assert_eq!(
+            context["known_originals"]["by_origin"],
+            json!([{"doc@1-1":false,"doc@2-2":true}])
+        );
+        assert!(context.get("unread_originals").is_none());
+        assert_eq!(context["history"][2]["action"]["query"], "online");
+        assert_eq!(context["evidence"]["doc@2-2"], "Offline import failed");
+        assert_eq!(context["remaining_actions"], 0);
+        for text in [context.to_string(), serde_json::to_string(&run)?] {
+            assert!(!text.contains("private report"));
+            assert!(!text.contains("private scope"));
+        }
+        fs::write(&replies, "[]")?;
+        assert!(run.recheck_replies(&dir, &grant).is_err());
+        assert_eq!(plan(&run, &run.authorize(&dir)?)?, plan(&run, &empty)?);
+        run.charge(&grant)?;
+        assert!(plan(&run, &grant).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_counterexample_is_scoped_and_revocable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let source = dir.join("manual");
+        let replies = dir.join("cleared");
+        let path = dir.join("grant");
+        let at = "2020-01-01T00:00:00Z";
+        fs::write(&source, "Imports work\nExports work\nOffline import failed")?;
+        fs::write(
+            &path,
+            json!({"owner":"lab","expires":"2099-01-01T00:00:00Z","budget":3,
+            "reply_review":{"collection":"lab","version":"A","path":replies},
+            "sources":{"doc":{"collection":"manual","path":source,"description":"test",
+            "available_at":at,"disclose":true}}})
+            .to_string(),
+        )?;
+        let mut run = Run::new(uuid(), "Features?".into(), path)?;
+        let grant = run.authorize(&dir)?;
+        grant.read(&mut run, "doc".into(), 1, 2)?;
+        let findings = [
+            ("Imports work", "offline"),
+            ("Exports work", "offline"),
+            ("Imports work", "online"),
+        ]
+        .into_iter()
+        .map(|(claim, conditions)| Finding {
+            claim: claim.into(),
+            conditions: conditions.into(),
+            support: vec![Citation {
+                reference: "doc@1-2".into(),
+                quote: claim.into(),
+            }],
+            counterexamples: vec![],
+        })
+        .collect();
+        run.pending = Some(Action::Finish {
+            findings,
+            gaps: vec![],
+        });
+        run.step(&dir, "finish", &mut Drive::default()).await?;
+        let base = run.status(&grant)?;
+        assert_eq!(base["outcome"], "delivered");
+        assert!(base.get("reply_warning").is_none());
+        for invalid in ["x".repeat(8193), "[broken".into(), "[{}]".into()] {
+            fs::write(&replies, invalid)?;
+            let mut status = run.status(&run.authorize(&dir)?)?;
+            assert!(status
+                .as_object_mut()
+                .unwrap()
+                .remove("reply_warning")
+                .is_some());
+            assert_eq!(status, base);
+        }
+        let fact = json!({"excerpt":"contrary report","at":at,"conditions":"offline","kind":{"fact":{
+            "source":"doc","start":3,"end":3,"quote":"Offline import failed",
+            "counter_to":{"claim":"Imports work","conditions":"offline"}}}});
+        let mut record = json!({"owner":"lab","goal":"Features?","version":"A","disclose":true,
+            "available_at":at,"items":[fact,{"excerpt":"invalid sibling"},fact]});
+        fs::write(&replies, json!([record]).to_string())?;
+        let pending = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(
+            pending["delivery"]["findings"],
+            base["delivery"]["findings"]
+        );
+        assert_eq!(pending["outcome"], "partial");
+        assert!(pending["reply_warning"].is_string());
+        assert!(!pending.to_string().contains("invalid sibling"));
+        let read = || Action::Read {
+            source: "doc".into(),
+            start: 3,
+            end: 3,
+        };
+        let output = delivered_read(&dir, run, read()).await?;
+        assert_eq!(output["result"]["reference"], "doc@3-3");
+        let saved = fs::read(dir.join("state.json"))?;
+        let repeated = delivered_read(&dir, serde_json::from_slice(&saved)?, read()).await?;
+        assert_eq!(repeated["spent"], 1);
+        assert_eq!(fs::read(dir.join("state.json"))?, saved);
+        let run: Run = serde_json::from_slice(&saved)?;
+        let grant = run.authorize(&dir)?;
+        let result = run.status(&grant)?;
+        let updated = &result["delivery"]["findings"];
+        assert_eq!(updated[0]["status"], "disputed");
+        assert_eq!(
+            updated[0]["counterexamples"],
+            json!([{"reference":"doc@3-3","quote":"Offline import failed"}])
+        );
+        assert_eq!(updated[1], base["delivery"]["findings"][1]);
+        assert_eq!(updated[2], base["delivery"]["findings"][2]);
+        assert_eq!(
+            grant.inspect(&run, "doc@3-3")?["text"],
+            "Offline import failed"
+        );
+        assert_eq!(
+            grant.inspect(&run, "doc@1-2")?["text"],
+            "Imports work\nExports work"
+        );
+        assert_eq!(
+            result["reply_review"]["changes"].as_array().unwrap().len(),
+            1
+        );
+        assert!(!serde_json::to_string(&run)?.contains("contrary report"));
+        record["disclose"] = json!(false);
+        fs::write(&replies, json!([record]).to_string())?;
+        let restored = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(restored["delivery"], base["delivery"]);
+        assert!(restored.get("reply_review").is_none());
+        assert!(restored.get("reply_warning").is_none());
         Ok(())
     }
 
