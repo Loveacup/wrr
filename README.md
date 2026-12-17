@@ -55,7 +55,26 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
 
 ### Explicit local research
 
-`wrr research` runs one foreground Pi Durable task per research ID. `query` and `open` do not start Node or load Pi. Set `WRR_PI_RUNTIME` to a trusted local Node project with `@earendil-works/pi-durable`, `@earendil-works/chord`, `@earendil-works/pi-schema` and `@earendil-works/pi-ai` at 1.10.0 and their dependencies. Use Node 22.19+ with SQLite, and `dcard` on PATH. WRR installs nothing. The private session under `WRR_CACHE_DIR/research` holds Pi checkpoints and the local execution ledger. Use a separate private cache and authority file for each owner.
+`wrr research` runs one foreground Pi Durable task per research ID. Rust `query` and `open` work independently of Node and Pi. WRR neither installs nor discovers a runtime.
+
+The optional private [Pi project](pi-runtime/package.json) pins `@earendil-works/{pi-durable,chord,pi-schema,pi-ai}` at 1.10.0. Its [npm lock](pi-runtime/package-lock.json) includes two required production dependencies of Pi Durable, `@earendil-works/pi-images@0.1.1` and `@silvia-odwyer/photon@0.3.3`. Keep both intact. WRR research accepts text only.
+
+From the repository root, restore a fresh project outside the checkout with Node 22.19+ including SQLite and npm. Use a trusted PATH and an isolated location with no ancestor `node_modules`. The following POSIX shell commands use only the public npm registry and a new cache.
+
+```sh
+runtime=$(mktemp -d) || exit 1
+cp pi-runtime/package.json pi-runtime/package-lock.json "$runtime/" || exit 1
+(
+  cd "$runtime" || exit 1
+  env -i PATH="$PATH" HOME="$runtime" npm ci --registry=https://registry.npmjs.org/ \
+    --globalconfig="$runtime/global.npmrc" --userconfig="$runtime/user.npmrc" \
+    --cache="$runtime/cache" --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+) || exit 1
+```
+
+Before handoff, verify archive integrity against the lock and confirm all four packages resolve inside this project's `node_modules` at the pinned versions. Stop and report any missing prerequisite, external resolution, integrity failure or need for install scripts. Resolution alone does not verify research functionality.
+
+For each authorized WRR process, the caller must explicitly pass `WRR_PI_RUNTIME="$runtime"` (the absolute project root containing `package.json`), ensure `dcard` is on PATH and supply a separate private `WRR_CACHE_DIR` for the owner and the current grant. Keep the same cache for that session. `WRR_CACHE_DIR/research` holds Pi checkpoints and the local execution ledger. Do not rely on a previous worker's environment, cache or grant.
 
 Supply an operator-owned UTF-8 JSON grant with `--grant`. Each entry names one canonical absolute text file of at most 4 MiB in an authorized collection. Use public documentation or separately captured local observations. Only list material cleared for the caller and any enabled model. `available_at` records when this snapshot became available. An optional RFC 3339 `as_of` excludes newer snapshots. A false `disclose`, revoked or expired grant, or disabled source stops access. A grant revision requires a new research ID.
 
