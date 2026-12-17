@@ -226,6 +226,7 @@ impl Run {
     // proposal or an assessment to a finding when the planner did not finish.
     fn status(&self, grant: &Grant) -> Result<Value> {
         let mut out = json!({"id":self.id,"spent":self.spent});
+        grant.include_cutoff(self, &mut out);
         if let Some(reason) = &self.stopped {
             out["stopped"] = json!(reason);
         } else if let Some(ticket) = &self.in_flight {
@@ -875,6 +876,8 @@ mod tests {
             run.step(&dir, "finish", &mut Drive::default()).await?;
             let status = run.status(&grant)?;
             assert_eq!(status["outcome"], outcome);
+            assert!(status.get("as_of").is_none());
+            assert!(grant.inspect(&run, reference)?.get("as_of").is_none());
             let delivery = &status["delivery"];
             assert_eq!(delivery["gaps"], json!(gaps));
             let finding = &delivery["findings"][0];
@@ -888,6 +891,90 @@ mod tests {
                 line
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cutoff_survives_delivery_and_original_lookup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("grant");
+        let cutoff = "2024-05-01T00:00:00+08:00";
+        let mut sources = json!({});
+        for (id, collection, at, text) in [
+            (
+                "first",
+                "archive",
+                "2019-02-01T00:00:00Z",
+                "2019-01-30 首发",
+            ),
+            (
+                "copy",
+                "news",
+                "2024-04-30T16:00:00Z",
+                "转载 2019-01-30 首发",
+            ),
+            ("log", "lab", "2024-04-30T15:00:00Z", "2024-04-21 使用记录"),
+            ("note", "lab", "2024-04-30T14:00:00Z", "使用记录，日期未知"),
+        ] {
+            fs::write(dir.join(id), text)?;
+            sources[id] = json!({"collection":collection,"path":dir.join(id),"description":id,
+                "available_at":at,"disclose":true});
+        }
+        let mut policy = json!({"owner":"test","expires":"2099-01-01T00:00:00Z","budget":5,
+            "allow_models":true,"as_of":cutoff,"sources":sources});
+        fs::write(&path, policy.to_string())?;
+        let goal = "何时首发，近期是否仍在用？";
+        let mut run = Run::new(uuid(), goal.into(), path.clone())?;
+        let grant = run.authorize(&dir)?;
+        for id in ["first", "copy", "log", "note"] {
+            let read = Action::Read {
+                source: id.into(),
+                start: 1,
+                end: 1,
+            };
+            run.source_action(&grant, read, false)?;
+        }
+        let request = Role::Planner.request(&run, &grant)?;
+        let ctx: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(ctx["goal"], goal);
+        assert_eq!(ctx["as_of"], cutoff);
+        assert_eq!(ctx["clock"], json!(run.clock));
+        assert_eq!(ctx["evidence"]["copy@1-1"], "转载 2019-01-30 首发");
+        assert_eq!(ctx["evidence"]["note@1-1"], "使用记录，日期未知");
+        assert_eq!(run.status(&grant)?["partial"]["as_of"], cutoff);
+        let findings = serde_json::from_value(json!([
+            {"claim":"首发","conditions":"2019-01-30","counterexamples":[],
+             "support":[{"reference":"first@1-1","quote":"2019-01-30 首发"}]},
+            {"claim":"使用","conditions":"2024-04-21","counterexamples":[],
+             "support":[{"reference":"log@1-1","quote":"2024-04-21 使用记录"}]}
+        ]))?;
+        run.finish(&grant, findings, vec![])?;
+        let status = run.status(&grant)?;
+        assert_eq!(status["outcome"], "delivered");
+        assert_eq!(status["as_of"], cutoff);
+        assert_eq!(status["clock"], ctx["clock"]);
+        for (reference, window) in &run.windows {
+            let original = grant.inspect(&run, reference)?;
+            assert_eq!(original["as_of"], cutoff);
+            assert_eq!(original["clock"], ctx["clock"]);
+            assert_eq!(original["text"], ctx["evidence"][reference]);
+            let source = &policy["sources"][&window.source];
+            assert_eq!(
+                ctx["sources"][&window.source]["available_at"],
+                source["available_at"]
+            );
+            assert_eq!(original["available_at"], source["available_at"]);
+            assert_eq!(original["collection"], source["collection"]);
+        }
+        assert_eq!(run.spent, 4);
+        policy["sources"]["copy"]["available_at"] = json!("2024-04-30T16:00:01Z");
+        fs::write(&path, policy.to_string())?;
+        let late = Run::new(uuid(), goal.into(), path)?;
+        assert_eq!(
+            Grant::load(&late.grant, &late).err().unwrap().to_string(),
+            "source outside time window"
+        );
         Ok(())
     }
 

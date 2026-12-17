@@ -242,12 +242,19 @@ impl Grant {
         ))
     }
 
+    pub fn include_cutoff(&self, run: &Run, out: &mut Value) {
+        if let Some(as_of) = self.as_of {
+            out["as_of"] = json!(as_of);
+            out["clock"] = json!(run.clock);
+        }
+    }
+
     pub fn inspect(&self, run: &Run, reference: &str) -> Result<Value> {
         let window = run.windows.get(reference).context("unknown reference")?;
         let src = &self.sources[&window.source];
-        Ok(
-            json!({"reference":reference,"window":window,"collection":src.collection,"path":src.path,
-            "available_at":src.available_at,"text":self.excerpt(window)?}),
-        )
+        let mut out = json!({"reference":reference,"window":window,"collection":src.collection,"path":src.path,
+            "available_at":src.available_at,"text":self.excerpt(window)?});
+        self.include_cutoff(run, &mut out);
+        Ok(out)
     }
 }

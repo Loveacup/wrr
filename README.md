@@ -101,6 +101,8 @@ Read `status ID` with the original grant after an interruption. A successful pro
 
 When a delivery exceeds 12,288 bytes, `delivery.omitted` signals that some inline quotes were replaced by `quote_bytes`. Run `cite ID REFERENCE` for the corresponding support or counterexample and take the UTF-8 byte range `[start, end)` of its decoded `text`. Claims, conditions and gaps stay intact. If this still exceeds the limit, the planner must reduce the proposal. For an oversized reply review, check `reply_review.original_delivery` alongside `changes` and `items` before relying on the original findings.
 
+With an explicit grant cutoff, the result, `status` and `cite` include top-level `as_of` and the original session `clock`. Source snapshots must be available by the earlier of the two. `cite.available_at` describes snapshot availability only. Check the original text for event and publication dates. A recent reprint can describe an old event. If the relevant date is unknown, leave it unknown.
+
 Without findings, `partial.evidence` contains exact previews of authorized reads with collection and availability dates. Search hits alone do not qualify. `partial.assessments` preserves completed judgments with their original questions and scores. Neither establishes a conclusion. `partial.unresolved_goal` keeps the open question. Use `cite ID REFERENCE` to expand a preview or counterexample and `audit ID` to find additional references when `omitted` is true. Status and citation reads recheck access without spending actions or resuming the task.
 
 #### Reviewing existing replies
