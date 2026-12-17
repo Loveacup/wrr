@@ -315,16 +315,29 @@ impl Material {
                             .iter_mut()
                             .filter(|f| target.matches(f))
                         {
-                            let cited = |key: &str| {
-                                finding[key].as_array().unwrap().iter().any(|c| {
-                                    c["quote"] == *quote
-                                        && grant
-                                            .origin(&run.windows[c["reference"].as_str().unwrap()])
-                                            == grant.origin(window)
-                                })
+                            let cited = |key: &str| -> Result<bool> {
+                                for c in finding[key].as_array().unwrap() {
+                                    let original = &run.windows[c["reference"].as_str().unwrap()];
+                                    if grant.origin(original) != grant.origin(window) {
+                                        continue;
+                                    }
+                                    if c["quote"] == *quote {
+                                        return Ok(true);
+                                    }
+                                    if let Some(range) = c.get("quote_bytes") {
+                                        let [start, end]: [usize; 2] =
+                                            serde_json::from_value(range.clone())?;
+                                        if grant.excerpt(original)?.get(start..end)
+                                            == Some(quote.as_str())
+                                        {
+                                            return Ok(true);
+                                        }
+                                    }
+                                }
+                                Ok(false)
                             };
-                            if !cited("counterexamples") {
-                                if cited("support") {
+                            if !cited("counterexamples")? {
+                                if cited("support")? {
                                     continue;
                                 }
                                 finding["counterexamples"]
@@ -359,7 +372,7 @@ impl Material {
         }
         let mut review = json!({"question_version":self.version,"items":notes});
         if let Some(d) = delivery {
-            if serde_json::to_vec(d)?.len() > 12288 {
+            if !fits_delivery(run, grant, d)? {
                 *d = json!({"findings":[],"gaps":["Reply review exceeds delivery limit. Review originals before relying on affected findings."]});
                 review["original_delivery"] = run.delivery.clone().unwrap();
             }

@@ -137,6 +137,37 @@ fn uuid() -> String {
     Uuid::new_v4().to_string()
 }
 
+const DELIVERY_LIMIT: usize = 12288;
+
+// Keep the complete claim, scope, gaps and both citation lists together. A byte
+// range is relative to the exact UTF-8 text returned by cite, never a preview.
+fn fits_delivery(run: &Run, grant: &Grant, delivery: &mut Value) -> Result<bool> {
+    if serde_json::to_vec(delivery)?.len() <= DELIVERY_LIMIT {
+        return Ok(true);
+    }
+    for finding in delivery["findings"].as_array_mut().unwrap() {
+        for key in ["support", "counterexamples"] {
+            for cite in finding[key].as_array_mut().unwrap() {
+                let Some(quote) = cite["quote"].as_str() else {
+                    continue;
+                };
+                let window = &run.windows[cite["reference"].as_str().unwrap()];
+                let start = grant
+                    .excerpt(window)?
+                    .find(quote)
+                    .context("invalid citation")?;
+                let range = json!([start, start + quote.len()]);
+                if range.to_string().len() + "_bytes".len() < cite["quote"].to_string().len() {
+                    cite.as_object_mut().unwrap().remove("quote");
+                    cite["quote_bytes"] = range;
+                }
+            }
+        }
+    }
+    delivery["omitted"] = json!(true);
+    Ok(serde_json::to_vec(delivery)?.len() <= DELIVERY_LIMIT)
+}
+
 impl Run {
     fn new(id: String, goal: String, grant: PathBuf) -> Result<Self> {
         ensure!(
@@ -371,8 +402,8 @@ impl Run {
                 }
             }
         }
-        let delivery = json!({"findings":findings,"gaps":gaps});
-        if serde_json::to_vec(&delivery)?.len() > 12288 {
+        let mut delivery = json!({"findings":findings,"gaps":gaps});
+        if !fits_delivery(self, grant, &mut delivery)? {
             self.reject_proposal("finish", "reduce delivery to 12288 bytes");
             return Ok(());
         }
@@ -944,6 +975,92 @@ mod tests {
         assert_eq!(plan(&run, &run.authorize(&dir)?)?, plan(&run, &empty)?);
         run.charge(&grant)?;
         assert!(plan(&run, &grant).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delivery_limit_preserves_the_claim_and_both_originals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let file = dir.join("source");
+        let support = "可用".repeat(110);
+        let full = format!("{}{support}", "甲".repeat(40));
+        let contrary = "不可用".repeat(86);
+        fs::write(&file, format!("{full}\n乙{contrary}"))?;
+        let path = dir.join("grant");
+        fs::write(
+            &path,
+            json!({"owner":"test","expires":"2099-01-01T00:00:00Z","budget":2,
+            "sources":{"doc":{"collection":"manual","path":file,"description":"test",
+                "available_at":"2020-01-01T00:00:00Z","disclose":true}}})
+            .to_string(),
+        )?;
+        let mut run = Run::new(uuid(), "Features?".into(), path)?;
+        let grant = run.authorize(&dir)?;
+        for start in [1, 2] {
+            run.source_action(
+                &grant,
+                Action::Read {
+                    source: "doc".into(),
+                    start,
+                    end: start,
+                },
+                false,
+            )?;
+        }
+        let mut finding = json!({"claim":"可用","conditions":"离线",
+            "support":[{"reference":"doc@1-1","quote":support}],
+            "counterexamples":[{"reference":"doc@2-2","quote":contrary}]});
+        let gaps = vec!["版本未知"];
+        let size = json!({"findings":[finding],"gaps":gaps}).to_string().len();
+        let padding = 12288 - size;
+        finding["claim"] = json!(format!(
+            "可用{}{}",
+            "例".repeat(padding / 3),
+            "x".repeat(padding % 3)
+        ));
+        for over in [false, true] {
+            if over {
+                finding["support"][0]["quote"] = json!(full);
+                assert!(finding.to_string().len() > 12288);
+            }
+            run.delivery = None;
+            run.pending = Some(serde_json::from_value(
+                json!({"action":"finish","findings":[finding],"gaps":gaps}),
+            )?);
+            run.step(&dir, "finish", &mut Drive::default()).await?;
+            let status = run.status(&run.authorize(&dir)?)?;
+            let delivery = &status["delivery"];
+            assert_eq!(status["outcome"], "partial");
+            assert_eq!(status["spent"], 2);
+            assert_eq!(delivery["gaps"], json!(gaps));
+            let shown = &delivery["findings"][0];
+            assert_eq!(shown["claim"], finding["claim"]);
+            assert_eq!(shown["conditions"], finding["conditions"]);
+            if over {
+                assert!(delivery.to_string().len() <= 12288);
+                assert_eq!(delivery["omitted"], true);
+            } else {
+                assert_eq!(delivery.to_string().len(), 12288);
+                assert_eq!(shown, &finding);
+            }
+            for (key, text) in [
+                ("support", full.clone()),
+                ("counterexamples", format!("乙{contrary}")),
+            ] {
+                let cite = &shown[key][0];
+                let original = run
+                    .authorize(&dir)?
+                    .inspect(&run, cite["reference"].as_str().unwrap())?;
+                assert_eq!(original["text"], text);
+                if over {
+                    let range = &cite["quote_bytes"];
+                    let start = range[0].as_u64().unwrap() as usize;
+                    let end = range[1].as_u64().unwrap() as usize;
+                    assert_eq!(&text[start..end], finding[key][0]["quote"]);
+                }
+            }
+        }
         Ok(())
     }
 
