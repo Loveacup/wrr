@@ -1,3 +1,4 @@
+pub(super) mod library;
 use super::*;
 use chrono::{DateTime, FixedOffset, Utc};
 use ring::digest::{digest, SHA256};
@@ -27,7 +28,9 @@ pub(super) struct Grant {
     pub allow_models: bool,
     #[serde(default = "default_planner")]
     pub planner: String,
+    #[serde(default)]
     pub sources: BTreeMap<String, Source>,
+    pub library: Option<library::Library>,
     reply_review: Option<replies::Policy>,
     #[serde(skip)]
     pub replies: replies::Material,
@@ -46,6 +49,8 @@ pub(super) struct Source {
     description: String,
     available_at: DateTime<FixedOffset>,
     disclose: bool,
+    #[serde(skip)]
+    snapshot: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,12 +80,11 @@ impl Grant {
             "invalid budget or planner"
         );
         ensure!(profile_path() == run.profile, "profile changed");
-        let disabled = match &run.profile {
-            Some(path) if run.had_profile || path.exists() => {
-                normalize_source_ids(validate_profile_file(path)?.disabled_sources)
-            }
-            _ => vec![],
+        let mut profile = match &run.profile {
+            Some(path) if run.had_profile || path.exists() => validate_profile_file(path)?,
+            _ => Default::default(),
         };
+        let disabled = normalize_source_ids(std::mem::take(&mut profile.disabled_sources));
         for role in [
             "research",
             "dcard",
@@ -93,8 +97,17 @@ impl Grant {
                 "research role disabled"
             );
         }
+        if let Some(library) = &grant.library {
+            ensure!(
+                grant.sources.is_empty() && grant.reply_review.is_none(),
+                "mixed library scope"
+            );
+            library.validate(&profile, &disabled)?;
+            grant.sources =
+                library.restore(run, grant.as_of.unwrap_or(run.clock).min(run.clock))?;
+        }
         ensure!(
-            !grant.sources.is_empty() && grant.sources.len() <= 64,
+            (grant.library.is_some() || !grant.sources.is_empty()) && grant.sources.len() <= 64,
             "invalid source count"
         );
         for (id, s) in &grant.sources {
@@ -161,6 +174,10 @@ impl Grant {
             .take(LIMIT + 1)
             .read_to_string(&mut text)?;
         ensure!(text.len() <= LIMIT as usize, "source exceeds 4 MiB");
+        #[cfg(test)]
+        if self.library.is_some() {
+            super::library_tests::record_read(&src.path);
+        }
         Ok(text)
     }
 
@@ -186,12 +203,18 @@ impl Grant {
 
     pub fn read(&self, run: &mut Run, source: String, start: usize, end: usize) -> Result<Value> {
         let text = self.text(&source)?;
+        let snapshot = hash(text.as_bytes());
+        if let Some(expected) = &self.sources[&source].snapshot {
+            ensure!(
+                &snapshot == expected,
+                "source changed, start a new research session"
+            );
+        }
         let total = text.lines().count();
         if start == 0 || start > end || start > total || end - start >= 80 {
             return Ok(json!({"gap":"invalid window, request 1..80 lines", "total_lines": total}));
         }
         let end = end.min(total);
-        let snapshot = hash(text.as_bytes());
         let reference = format!("{}@{}-{}", source, start, end);
         let excerpt = slice_lines(&text, Some((start, end)), 80).0;
         if excerpt.len() > 8192 {

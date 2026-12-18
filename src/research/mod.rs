@@ -1,4 +1,6 @@
 mod evidence;
+#[cfg(test)]
+mod library_tests;
 mod replies;
 mod roles;
 
@@ -125,6 +127,8 @@ struct Run {
     selection: Value,
     actions: Vec<Value>,
     receipts: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    handles: BTreeMap<String, String>,
     windows: BTreeMap<String, Window>,
     pending: Option<Action>,
     handoff: Option<Handoff>,
@@ -190,6 +194,7 @@ impl Run {
             selection: Value::Null,
             actions: vec![],
             receipts: vec![],
+            handles: BTreeMap::new(),
             windows: BTreeMap::new(),
             pending: None,
             handoff: None,
@@ -383,7 +388,23 @@ impl Run {
             .push(json!({"rejected":action,"gap":reason,"at":Local::now()}));
     }
 
-    fn finish(&mut self, grant: &Grant, findings: Vec<Finding>, gaps: Vec<String>) -> Result<()> {
+    fn library_gap(&self, grant: &Grant) -> bool {
+        grant.library.is_some()
+            && self
+                .actions
+                .iter()
+                .any(|entry| entry["result"]["gap"] == evidence::library::GAP)
+    }
+
+    fn finish(
+        &mut self,
+        grant: &Grant,
+        findings: Vec<Finding>,
+        mut gaps: Vec<String>,
+    ) -> Result<()> {
+        if self.library_gap(grant) && !gaps.iter().any(|g| g == evidence::library::GAP) {
+            gaps.push(evidence::library::GAP.into());
+        }
         if findings.is_empty() && gaps.iter().all(|g| g.trim().is_empty()) {
             self.reject_proposal("finish", "no findings or gaps");
             return Ok(());
@@ -505,7 +526,24 @@ impl Run {
             }
             "search" | "read" => {
                 let action = self.pending.take().context("missing action")?;
-                self.source_action(&grant, action, drive.local)?;
+                if let (Some(library), Action::Search { source, query }) = (&grant.library, &action)
+                {
+                    ensure!(source == &library.collection, "source not authorized");
+                    self.charge(&grant)?;
+                    let cutoff = grant.as_of.unwrap_or(self.clock).min(self.clock);
+                    let result = if query.trim().is_empty() || query.len() > Grant::MAX_QUERY_BYTES
+                    {
+                        json!({"gap":"Use a nonblank search term of at most 256 UTF-8 bytes"})
+                    } else {
+                        library
+                            .discover(self, query, cutoff)
+                            .await
+                            .unwrap_or_else(|_| json!({"hits":[],"gap":evidence::library::GAP}))
+                    };
+                    self.actions.push(json!({"action":action,"result":result,"at":Local::now(),"origin":if drive.local {"caller"}else{"planner"}}));
+                } else {
+                    self.source_action(&grant, action, drive.local)?;
+                }
                 pause = drive.local;
             }
             "finish" => {
@@ -527,6 +565,9 @@ impl Run {
             self.receipts
                 .push(json!({"event":"budget_exhausted","at":Local::now()}));
             let mut gaps = vec!["research budget exhausted before a verified conclusion"];
+            if self.library_gap(&grant) {
+                gaps.push(evidence::library::GAP);
+            }
             if let Some(entry) = self.actions.last().filter(|a| a["rejected"] == "search") {
                 gaps.push(entry["gap"].as_str().context("missing search gap")?);
             }
@@ -567,6 +608,9 @@ async fn delivered_read(dir: &Path, mut run: Run, action: Action) -> Result<Valu
         let mut revoked = false;
         let result = (|| -> Result<_> {
             let grant = run.check_access(&folder, || revoked = true)?;
+            if grant.library.is_some() {
+                ensure!(matches!(&action, Action::Read {source,..} if grant.sources.contains_key(source)), "source not authorized");
+            }
             let needed = run.stopped.is_none() && grant.replies.needs(&run, &action);
             let output = if needed {
                 run.source_action(&grant, action, true)?;
@@ -826,6 +870,10 @@ pub(super) async fn run(args: Args) -> Result<()> {
     }
     let output = match output {
         Some(value) => value,
+        // A single drive can discover handles and read them after the initial authorization.
+        None if grant.library.is_some() && grant.sources.len() != run.handles.len() => {
+            run.status(&run.authorize(&dir)?)?
+        }
         None => run.status(&grant)?,
     };
     run.recheck_replies(&dir, &grant)?;

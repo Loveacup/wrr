@@ -86,6 +86,10 @@ impl Role {
         let payload = match self {
             Self::Planner => {
                 context["sources"] = grant.catalog();
+                if let Some(library) = &grant.library {
+                    context["library"] = json!({"source":library.collection,
+                        "search":"In this session search only this library source with one whitespace-delimited token (lowercase exact match). Hits give authorized source handles and line numbers. Read a handle for evidence. A gap does not identify missing material."});
+                }
                 context["evidence"] = Value::Object(
                     run.windows
                         .iter()
@@ -104,7 +108,14 @@ impl Role {
                     1 => "One search, read or judgment fits, but it leaves no planning turn to deliver findings. Finish now at zero cost to preserve supported findings, exact citations and unresolved gaps.",
                     _ => "Each search, read or judgment consumes one action and the next planning turn costs another. Finish costs zero. For judgment, optionally include context_refs with other read references needed to assess scope or contrary evidence.",
                 });
-                json!({"model":grant.planner,"messages":[{"role":"system","content":INSTRUCTIONS},{"role":"user","content":context.to_string()}],"response_format":{"type":"json_object"},"stream":false})
+                let library_instructions;
+                let instructions = if grant.library.is_some() {
+                    library_instructions = format!("{INSTRUCTIONS}\nFor library sessions the library.search rule replaces the file search rule above. Use library.source for search and returned handles for read.");
+                    &library_instructions
+                } else {
+                    INSTRUCTIONS
+                };
+                json!({"model":grant.planner,"messages":[{"role":"system","content":instructions},{"role":"user","content":context.to_string()}],"response_format":{"type":"json_object"},"stream":false})
             }
             Self::Decision => {
                 let Some(Action::Judge {
