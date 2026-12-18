@@ -497,6 +497,151 @@ impl Run {
         Ok(())
     }
 
+    fn finish_only_receipt(
+        &mut self,
+        ticket: &str,
+        served: Option<&str>,
+        accepted: bool,
+        category: &str,
+        field: Option<&str>,
+    ) {
+        let mut receipt = json!({
+            "event": "finish_only",
+            "ticket": ticket,
+            "role": Role::Planner,
+            "accepted": accepted,
+            "category": category,
+            "at": Local::now(),
+        });
+        if let Some(served) = served {
+            receipt["served"] = json!(served);
+        }
+        if let Some(field) = field {
+            receipt["field"] = json!(field);
+        }
+        self.receipts.push(receipt);
+    }
+
+    // One unpaid finish-only planning turn after the action budget is spent. It cannot
+    // charge or execute a non-finish action, and never retries on a rejected reply.
+    async fn finish_only_turn(&mut self, dir: &Path, grant: &Grant, drive: &Drive) -> Result<()> {
+        ensure!(grant.allow_models, "model use disabled");
+        let payload = roles::closing_request(self, grant)?;
+        let (profile, secrets) = match take_gateway(drive) {
+            Some(pair) => pair,
+            None => {
+                let profile = wrr::profile::load_profile();
+                let secrets = SecretStore::with_profile(profile.clone());
+                (profile, secrets)
+            }
+        };
+        let gateway = match roles::Gateway::resolve(&profile, &secrets).await {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                self.receipts.push(json!({
+                    "event": "not_configured",
+                    "role": Role::Planner,
+                    "requested": grant.planner,
+                    "at": Local::now(),
+                    "mode": "finish_only",
+                }));
+                bail!("{error}");
+            }
+        };
+        let ticket = uuid();
+        self.in_flight = Some(ticket.clone());
+        self.receipts.push(json!({
+            "event": "request",
+            "ticket": ticket,
+            "role": Role::Planner,
+            "requested": grant.planner,
+            "at": Local::now(),
+            "input_sha256": hash(&serde_json::to_vec(&payload)?),
+            "mode": "finish_only",
+        }));
+        self.save(dir)?;
+        if let Err(error) = self.recheck_replies(dir, grant) {
+            self.in_flight = None;
+            self.receipts.pop();
+            return Err(error);
+        }
+        let response = roles::call(Role::Planner, payload, &ticket, &gateway).await?;
+        self.authorize(dir)?;
+        self.in_flight = None;
+        match response {
+            Response::Stop(reason) => {
+                self.receipts.push(json!({
+                    "event": "stop",
+                    "ticket": ticket,
+                    "role": Role::Planner,
+                    "reason": reason,
+                    "mode": "finish_only",
+                }));
+                bail!("{reason}");
+            }
+            Response::Temporary(_) => {
+                self.finish_only_receipt(
+                    &ticket,
+                    None,
+                    false,
+                    "temporary_unavailable",
+                    None,
+                );
+            }
+            Response::Answer(data) => match roles::decode_planner(&data, grant, false) {
+                Ok(roles::PlanOutcome::Action(Action::Finish { findings, gaps })) => {
+                    self.finish(grant, findings, gaps)?;
+                    let served = data["model"].as_str();
+                    if self.delivery.is_some() {
+                        self.finish_only_receipt(
+                            &ticket,
+                            served,
+                            true,
+                            "finish_accepted",
+                            None,
+                        );
+                    } else {
+                        let category = self
+                            .actions
+                            .last()
+                            .and_then(|entry| entry["gap"].as_str())
+                            .map(finish_rejection_category)
+                            .unwrap_or("finish_rejected");
+                        self.finish_only_receipt(&ticket, served, false, category, None);
+                    }
+                }
+                Ok(roles::PlanOutcome::Action(action)) => {
+                    let category = match action {
+                        Action::Search { .. } => "non_finish_search",
+                        Action::Read { .. } => "non_finish_read",
+                        Action::Judge { .. } => "non_finish_judge",
+                        Action::Finish { .. } => unreachable!(),
+                    };
+                    self.finish_only_receipt(
+                        &ticket,
+                        data["model"].as_str(),
+                        false,
+                        category,
+                        None,
+                    );
+                }
+                Ok(roles::PlanOutcome::Rejected(issue)) => {
+                    self.finish_only_receipt(
+                        &ticket,
+                        data["model"].as_str(),
+                        false,
+                        issue.category,
+                        issue.field,
+                    );
+                }
+                Err(_) => {
+                    self.finish_only_receipt(&ticket, None, false, "invalid_response", None);
+                }
+            },
+        }
+        Ok(())
+    }
+
     fn source_action(&mut self, grant: &Grant, action: Action, local: bool) -> Result<()> {
         let source = match &action {
             Action::Search { source, .. } | Action::Read { source, .. } => source,
@@ -533,11 +678,19 @@ impl Run {
 
     async fn step(&mut self, dir: &Path, phase: &str, drive: &mut Drive) -> Result<Value> {
         let grant = self.authorize(dir)?;
-        let mut selected = None;
         ensure!(
             !drive.local || matches!(phase, "cards" | "plan" | "search" | "read"),
             "local inspection cannot run model roles"
         );
+        if self.delivery.is_some() {
+            return Ok(json!({
+                "action": null,
+                "waiting": false,
+                "pause": false,
+                "terminal": self.delivery.as_ref().map(delivery_outcome),
+            }));
+        }
+        let mut selected = None;
         let mut pause = false;
         match phase {
             "cards" => {
@@ -547,6 +700,8 @@ impl Run {
             "plan" => {
                 if drive.local {
                     self.pending = Some(drive.manual.take().context("missing local read")?);
+                } else if self.handoff.is_none() && self.spent >= grant.budget {
+                    // No charged planner call beyond the original action budget.
                 } else if let Some((profile, secrets)) = take_gateway(drive) {
                     self.request_with(
                         dir,
@@ -626,22 +781,46 @@ impl Run {
             && self.spent >= grant.budget
             && !matches!(self.pending, Some(Action::Finish { .. }))
         {
-            // The last planner call may still finish without another charge. Otherwise disclose
-            // exhaustion, never synthesize an answer or start an unfunded tool/model call.
-            self.receipts
-                .push(json!({"event":"budget_exhausted","at":Local::now()}));
-            let mut gaps = vec!["research budget exhausted before a verified conclusion"];
+            // The last planner call may still finish without another charge. Otherwise give one
+            // unpaid finish-only closing turn, then disclose exhaustion with the existing gaps.
+            self.pending = None;
+            let mut gaps: Vec<String> =
+                vec!["research budget exhausted before a verified conclusion".into()];
             if self.library_gap(&grant) {
-                gaps.push(evidence::library::GAP);
+                gaps.push(evidence::library::GAP.into());
             }
             if let Some(entry) = self.actions.last().filter(|a| a["rejected"] == "search") {
-                gaps.push(entry["gap"].as_str().context("missing search gap")?);
+                gaps.push(
+                    entry["gap"]
+                        .as_str()
+                        .context("missing search gap")?
+                        .to_owned(),
+                );
             }
-            self.delivery = Some(json!({"findings":[],"gaps":gaps}));
+            if grant.allow_models {
+                self.finish_only_turn(dir, &grant, drive).await?;
+            }
+            if self.delivery.is_none() {
+                self.receipts
+                    .push(json!({"event":"budget_exhausted","at":Local::now()}));
+                self.delivery = Some(json!({"findings":[],"gaps":gaps}));
+            }
         }
         Ok(
             json!({"action":selected,"waiting":self.handoff.is_some(),"pause":pause,"terminal":self.delivery.as_ref().map(delivery_outcome)}),
         )
+    }
+}
+
+fn finish_rejection_category(reason: &str) -> &'static str {
+    match reason {
+        "no findings or gaps" => "finish_empty",
+        "uncited or unqualified finding" => "finish_unqualified",
+        "use only read references and exact quotes up to 800 bytes" => {
+            "finish_unverified_citation"
+        }
+        "reduce delivery to 12288 bytes" => "finish_too_large",
+        _ => "finish_rejected",
     }
 }
 
@@ -665,10 +844,10 @@ struct Drive {
     gateway: Option<(ProfileConfig, SecretStore)>,
 }
 
-fn take_gateway(drive: &mut Drive) -> Option<(ProfileConfig, SecretStore)> {
+fn take_gateway(drive: &Drive) -> Option<(ProfileConfig, SecretStore)> {
     #[cfg(test)]
     {
-        drive.gateway.take()
+        drive.gateway.clone()
     }
     #[cfg(not(test))]
     {
@@ -1566,6 +1745,13 @@ mod tests {
         let read = json!({"action":"read","source":"notice","start":2,"end":2});
         let finish = json!({"action":"finish","findings":[{"claim":"允许夜间烘衣","conditions":"按使用说明",
             "support":[{"reference":"notice@2-2","quote":line}],"counterexamples":[]}],"gaps":[]});
+        let bad_closing = super::gateway_tests::planner_body(
+            &json!({"secret": "synthetic-closing-failure"}).to_string(),
+        );
+        let (closing_url, closing_requests) =
+            super::gateway_tests::scripted_gateway(vec![bad_closing]).await;
+        let closing_profile = super::gateway_tests::profile(&format!("{closing_url}/v1"))?;
+        let closing_secrets = super::gateway_tests::secrets(closing_profile.clone());
         for actions in [
             [&long, &short, &read, &finish],
             [&read, &long, &long, &long],
@@ -1591,13 +1777,12 @@ mod tests {
                     accepted: true,
                 });
                 assert_eq!(Role::Planner.request(&run, &grant)?, request);
-                let mut drive = Drive {
-                    answer: Some(
-                        json!({"model":"synthetic","choices":[{"finish_reason":"stop",
-                        "message":{"content":action.to_string()}}]}),
-                    ),
-                    ..Drive::default()
-                };
+                let mut drive =
+                    super::gateway_tests::gateway_drive(&closing_profile, &closing_secrets);
+                drive.answer = Some(
+                    json!({"model":"synthetic","choices":[{"finish_reason":"stop",
+                    "message":{"content":action.to_string()}}]}),
+                );
                 let plan = run.step(&dir, "plan", &mut drive).await?;
                 assert_eq!(run.spent as usize, 2 * i + 1);
                 if plan["terminal"].is_null() {
@@ -1624,11 +1809,24 @@ mod tests {
                 assert_eq!(run.actions.len(), 3);
             }
         }
+        assert_eq!(closing_requests.lock().unwrap().len(), 1);
+        let (url, exhausted_requests) = super::gateway_tests::scripted_gateway(vec![
+            super::gateway_tests::planner_body(
+                &json!({"secret":"synthetic-exhausted-closing"}).to_string(),
+            ),
+        ])
+        .await;
+        let configured = super::gateway_tests::profile(&format!("{url}/v1"))?;
+        let stored = super::gateway_tests::secrets(configured.clone());
         let mut exhausted = new_run()?;
         exhausted.spent = 6;
         exhausted.pending = Some(serde_json::from_value(long.clone())?);
         let result = exhausted
-            .step(&dir, "search", &mut Drive::default())
+            .step(
+                &dir,
+                "search",
+                &mut super::gateway_tests::gateway_drive(&configured, &stored),
+            )
             .await?;
         assert_eq!(result["terminal"], "unresolved");
         assert_eq!(exhausted.spent, 7);
@@ -1636,6 +1834,7 @@ mod tests {
             exhausted.delivery.unwrap()["gaps"][1],
             exhausted.actions[0]["gap"]
         );
+        assert_eq!(exhausted_requests.lock().unwrap().len(), 1);
 
         let mut run = new_run()?;
         let mut local = Drive {

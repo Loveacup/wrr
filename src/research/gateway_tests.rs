@@ -16,7 +16,7 @@ const MANAGED_FIELD: &str = "password";
 const MANAGED_REF: &str = "op://WRRVault/itemWRRMagpie/password";
 
 #[derive(Clone, Debug)]
-struct Captured {
+pub(super) struct Captured {
     path: String,
     headers: String,
     body: Value,
@@ -191,7 +191,7 @@ fn profile_with_ref(url: &str, reference: &str) -> Result<ProfileConfig> {
     }))?)
 }
 
-fn profile(url: &str) -> Result<ProfileConfig> {
+pub(super) fn profile(url: &str) -> Result<ProfileConfig> {
     profile_with_ref(url, MANAGED_REF)
 }
 
@@ -217,7 +217,7 @@ fn secrets_with_fields(profile: ProfileConfig, fields: Vec<Value>) -> SecretStor
     )
 }
 
-fn secrets(profile: ProfileConfig) -> SecretStore {
+pub(super) fn secrets(profile: ProfileConfig) -> SecretStore {
     secrets_with_fields(profile, password_fields(SYNTHETIC_KEY))
 }
 
@@ -935,7 +935,7 @@ async fn strict_managed_resolution_does_not_fall_back_to_other_keys_env_file_or_
     Ok(())
 }
 
-fn planner_body(content: &str) -> Value {
+pub(super) fn planner_body(content: &str) -> Value {
     json!({
         "model": "h200/qwen",
         "choices": [{
@@ -945,7 +945,9 @@ fn planner_body(content: &str) -> Value {
     })
 }
 
-async fn scripted_gateway(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+pub(super) async fn scripted_gateway(
+    replies: Vec<Value>,
+) -> (String, Arc<Mutex<Vec<Captured>>>) {
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
     spawn(move |request| match request.path.as_str() {
         "/v1/chat/completions" => {
@@ -963,7 +965,7 @@ async fn scripted_gateway(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Capture
     .await
 }
 
-fn gateway_drive(configured: &ProfileConfig, stored: &SecretStore) -> Drive {
+pub(super) fn gateway_drive(configured: &ProfileConfig, stored: &SecretStore) -> Drive {
     Drive {
         gateway: Some((configured.clone(), stored.clone())),
         ..Drive::default()
@@ -1455,7 +1457,18 @@ async fn repeated_malformed_plans_stop_at_existing_budget() -> Result<()> {
             .iter()
             .filter(|receipt| receipt["event"] == "request" && receipt["role"] == "planner")
             .count(),
-        4
+        5
+    );
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| {
+                receipt["event"] == "request"
+                    && receipt["role"] == "planner"
+                    && receipt["mode"] == "finish_only"
+            })
+            .count(),
+        1
     );
     assert_eq!(
         run.receipts
@@ -1471,6 +1484,16 @@ async fn repeated_malformed_plans_stop_at_existing_budget() -> Result<()> {
             .count(),
         2
     );
+    let closing: Vec<_> = run
+        .receipts
+        .iter()
+        .filter(|receipt| receipt["event"] == "finish_only")
+        .collect();
+    assert_eq!(closing.len(), 1);
+    assert_eq!(closing[0]["accepted"], false);
+    assert_eq!(closing[0]["category"], "unknown_action");
+    assert_eq!(closing[0]["role"], "planner");
+    assert_eq!(closing[0]["served"], "h200/qwen");
     assert_eq!(
         requests
             .lock()
@@ -1478,7 +1501,7 @@ async fn repeated_malformed_plans_stop_at_existing_budget() -> Result<()> {
             .iter()
             .filter(|request| request.path == "/v1/chat/completions")
             .count(),
-        4
+        5
     );
     assert_eq!(
         Role::Planner
@@ -1507,6 +1530,407 @@ async fn repeated_malformed_plans_stop_at_existing_budget() -> Result<()> {
         assert!(entry["gap"].as_str().unwrap().contains("unknown_action"));
         assert!(!entry.to_string().contains(sentinel));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn planner_prompt_offers_optional_judge_without_forcing_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let (_, run, grant) = fixture(&dir, None, 4)?;
+    let payload = Role::Planner.request(&run, &grant)?;
+    let system = payload["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("optional"), "{system}");
+    assert!(system.contains("not every turn"), "{system}");
+    assert!(system.contains("group/decision"), "{system}");
+    assert!(system.contains("never replaces original-quote citation verification"), "{system}");
+    assert!(system.contains("not a vote"), "{system}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_only_closing_turn_delivers_verified_finish_after_malformed_exhaustion(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-closing-private-sentinel-8a90";
+    let malformed = json!({"secret": sentinel}).to_string();
+    for gaps in [Vec::<&str>::new(), vec!["scope remains open"]] {
+        let replies = vec![
+            planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+            planner_body(&malformed),
+            planner_body(&malformed),
+            planner_body(
+                &json!({"action":"finish","findings":[{
+                    "claim":"public line one",
+                    "conditions":"documented",
+                    "support":[{"reference":"doc@1-1","quote":"public line one"}],
+                    "counterexamples":[]
+                }],"gaps":gaps})
+                .to_string(),
+            ),
+        ];
+        let (url, requests) = scripted_gateway(replies).await;
+        let configured = profile(&format!("{url}/v1"))?;
+        let stored = secrets(configured.clone());
+        let (_, mut run, _grant) = fixture(&dir, None, 4)?;
+
+        let mut drive = gateway_drive(&configured, &stored);
+        assert_eq!(run.step(&dir, "plan", &mut drive).await?["action"], "read");
+        run.step(&dir, "read", &mut Drive::default()).await?;
+        assert_eq!(run.spent, 2);
+        assert_eq!(run.windows.len(), 1);
+
+        let mut drive = gateway_drive(&configured, &stored);
+        let result = run.step(&dir, "plan", &mut drive).await?;
+        assert_eq!(
+            result["terminal"],
+            if gaps.is_empty() { "delivered" } else { "partial" }
+        );
+        assert_eq!(run.spent, 4);
+        assert_eq!(run.authorize(&dir)?.budget, 4);
+        assert!(run.pending.is_none());
+        assert!(run.stopped.is_none());
+
+        let actions: Vec<_> = run
+            .actions
+            .iter()
+            .filter(|entry| entry["result"].is_object())
+            .collect();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["action"]["action"], "read");
+        assert!(run
+            .actions
+            .iter()
+            .all(|entry| entry["action"]["action"] != "judge"));
+
+        let status = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(
+            status["outcome"],
+            if gaps.is_empty() { "delivered" } else { "partial" }
+        );
+        assert_eq!(status["spent"], 4);
+        let delivery = &status["delivery"];
+        assert_eq!(delivery["findings"][0]["claim"], "public line one");
+        assert_eq!(delivery["findings"][0]["conditions"], "documented");
+        assert_eq!(delivery["findings"][0]["support"][0]["reference"], "doc@1-1");
+        assert_eq!(
+            delivery["findings"][0]["support"][0]["quote"],
+            "public line one"
+        );
+        assert_eq!(delivery["gaps"], json!(gaps));
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4);
+        assert!(captured
+            .iter()
+            .all(|request| request.path == "/v1/chat/completions"));
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|request| request.body["model"] == "h200/qwen")
+                .count(),
+            4
+        );
+        let closing = captured.last().unwrap();
+        let closing_system = closing.body["messages"][0]["content"].as_str().unwrap();
+        assert!(closing_system.contains("\"action\":\"finish\""));
+        assert!(!closing_system.contains("\"action\":\"search\""));
+        assert!(!closing_system.contains("\"action\":\"read\""));
+        assert!(!closing_system.contains("\"action\":\"judge\""));
+        let context: Value =
+            serde_json::from_str(closing.body["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(context["remaining_actions"], 0);
+        assert!(context["budget_rule"]
+            .as_str()
+            .unwrap()
+            .starts_with("Only finish fits"));
+        assert_eq!(context["unresolved_goal"], "What is documented?");
+        assert_eq!(context["evidence"]["doc@1-1"], "public line one");
+        assert_eq!(context["history"].as_array().unwrap().len(), 3);
+        let history_gaps: Vec<_> = context["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["gap"].as_str())
+            .collect();
+        assert_eq!(history_gaps.len(), 2);
+        assert!(history_gaps
+            .iter()
+            .all(|gap| gap.contains("missing_field at action")));
+        assert_eq!(context["gaps"], json!(history_gaps));
+        let finish_only = context["finish_only"].as_str().unwrap();
+        assert!(finish_only.contains("finish-only"));
+        assert!(finish_only.contains("\"action\":\"finish\""));
+        assert!(!closing.body.to_string().contains(sentinel));
+        for text in [
+            serde_json::to_string(&run)?,
+            serde_json::to_string(&run.receipts)?,
+            serde_json::to_string(&run.actions)?,
+            serde_json::to_string(&status)?,
+        ] {
+            assert!(!text.contains(sentinel));
+        }
+        let closing_receipts: Vec<_> = run
+            .receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "finish_only")
+            .collect();
+        assert_eq!(closing_receipts.len(), 1);
+        assert_eq!(closing_receipts[0]["accepted"], true);
+        assert_eq!(closing_receipts[0]["category"], "finish_accepted");
+        assert_eq!(closing_receipts[0]["served"], "h200/qwen");
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| {
+                    receipt["event"] == "request" && receipt["mode"] == "finish_only"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| receipt["event"] == "budget_exhausted")
+                .count(),
+            0
+        );
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| receipt["event"] == "completed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| receipt["event"] == "plan_rejected")
+                .count(),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finish_only_closing_failures_fall_back_to_budget_exhausted_without_retry_or_charge(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-closing-failure-sentinel-3c17";
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "non_finish_search",
+            planner_body(&json!({"action":"search","source":"doc","query":"public"}).to_string()),
+        ),
+        (
+            "non_finish_judge",
+            planner_body(
+                &json!({"action":"judge","claim":sentinel,"question":"q",
+                "cite":{"reference":"doc@1-1","quote":"public line one"}})
+                    .to_string(),
+            ),
+        ),
+        (
+            "invalid_json",
+            planner_body(&format!("not json {sentinel}")),
+        ),
+        (
+            "missing_field",
+            planner_body(&json!({"action":"finish","findings":[]}).to_string()),
+        ),
+        (
+            "finish_empty",
+            planner_body(&json!({"action":"finish","findings":[],"gaps":[]}).to_string()),
+        ),
+        (
+            "finish_unverified_citation",
+            planner_body(
+                &json!({"action":"finish","findings":[{
+                    "claim":sentinel,"conditions":"documented",
+                    "support":[{"reference":"doc@1-1","quote":sentinel}],
+                    "counterexamples":[]
+                }],"gaps":[]})
+                    .to_string(),
+            ),
+        ),
+    ];
+    for (category, closing_reply) in cases {
+        let malformed = json!({"secret": sentinel}).to_string();
+        let replies = vec![
+            planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+            planner_body(&malformed),
+            planner_body(&malformed),
+            closing_reply,
+        ];
+        let (url, requests) = scripted_gateway(replies).await;
+        let configured = profile(&format!("{url}/v1"))?;
+        let stored = secrets(configured.clone());
+        let (_, mut run, _grant) = fixture(&dir, None, 4)?;
+
+        let mut drive = gateway_drive(&configured, &stored);
+        assert_eq!(run.step(&dir, "plan", &mut drive).await?["action"], "read");
+        run.step(&dir, "read", &mut Drive::default()).await?;
+
+        let mut drive = gateway_drive(&configured, &stored);
+        let result = run.step(&dir, "plan", &mut drive).await?;
+        let terminal = result["terminal"].as_str().unwrap_or("");
+        assert!(
+            terminal == "unresolved" || terminal == "partial",
+            "{category}: {result}"
+        );
+        assert_eq!(run.spent, 4, "{category}");
+        assert_eq!(run.authorize(&dir)?.budget, 4, "{category}");
+        assert!(run.pending.is_none(), "{category}");
+        assert!(run.stopped.is_none(), "{category}");
+        let delivery = run.delivery.as_ref().context("missing budget delivery")?;
+        assert_eq!(delivery["findings"], json!([]), "{category}");
+        assert_eq!(
+            delivery["gaps"][0],
+            "research budget exhausted before a verified conclusion",
+            "{category}"
+        );
+        let status = run.status(&run.authorize(&dir)?)?;
+        assert!(status.to_string().contains("\"findings\":[]"), "{category}");
+
+        let actions: Vec<_> = run
+            .actions
+            .iter()
+            .filter(|entry| entry["result"].is_object())
+            .collect();
+        assert_eq!(actions.len(), 1, "{category}");
+        assert_eq!(actions[0]["action"]["action"], "read", "{category}");
+        assert!(
+            run.actions.iter().all(|entry| {
+                entry["action"]["action"] != "search" && entry["action"]["action"] != "judge"
+            }),
+            "{category}"
+        );
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4, "{category}");
+        assert!(captured
+            .iter()
+            .all(|request| request.path == "/v1/chat/completions"));
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|request| request.body["model"] == "h200/qwen")
+                .count(),
+            4,
+            "{category}"
+        );
+        let closing_receipts: Vec<_> = run
+            .receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "finish_only")
+            .collect();
+        assert_eq!(closing_receipts.len(), 1, "{category}");
+        assert_eq!(closing_receipts[0]["accepted"], false, "{category}");
+        assert_eq!(closing_receipts[0]["category"], category, "{category}");
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| {
+                    receipt["event"] == "request" && receipt["mode"] == "finish_only"
+                })
+                .count(),
+            1,
+            "{category}"
+        );
+        assert_eq!(
+            run.receipts
+                .iter()
+                .filter(|receipt| receipt["event"] == "budget_exhausted")
+                .count(),
+            1,
+            "{category}"
+        );
+        for text in [
+            serde_json::to_string(&run)?,
+            serde_json::to_string(&run.receipts)?,
+            serde_json::to_string(&run.actions)?,
+            serde_json::to_string(&status)?,
+            captured.last().unwrap().body.to_string(),
+        ] {
+            assert!(!text.contains(sentinel), "{category} leaked private sentinel");
+        }
+
+        let saved = serde_json::to_vec(&run)?;
+        let mut restored: Run = serde_json::from_slice(&saved)?;
+        let mut drive = gateway_drive(&configured, &stored);
+        let repeated = restored.step(&dir, "plan", &mut drive).await?;
+        assert_eq!(repeated["terminal"], terminal, "{category}");
+        assert_eq!(restored.delivery, run.delivery, "{category}");
+        assert_eq!(restored.spent, 4, "{category}");
+        assert_eq!(requests.lock().unwrap().len(), 4, "{category}");
+        assert_eq!(
+            restored
+                .receipts
+                .iter()
+                .filter(|receipt| receipt["event"] == "finish_only")
+                .count(),
+            1,
+            "{category}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_failure_keeps_rejected_search_gap() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let long = "x".repeat(300);
+    let replies = vec![
+        planner_body(&json!({"action":"search","source":"doc","query":long}).to_string()),
+        planner_body(&json!({"secret":"bad closing"}).to_string()),
+    ];
+    let (url, requests) = scripted_gateway(replies).await;
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, _grant) = fixture(&dir, None, 2)?;
+    let mut drive = gateway_drive(&configured, &stored);
+    assert_eq!(
+        run.step(&dir, "plan", &mut drive).await?["action"],
+        "search"
+    );
+    let result = run.step(&dir, "search", &mut drive).await?;
+    assert_eq!(result["terminal"], "unresolved");
+    assert_eq!(run.spent, 2);
+    let gap = run.actions[0]["gap"]
+        .as_str()
+        .context("missing search gap")?;
+    let delivery = run.delivery.as_ref().context("missing budget delivery")?;
+    assert_eq!(
+        delivery["gaps"],
+        json!([
+            "research budget exhausted before a verified conclusion",
+            gap
+        ])
+    );
+    let contexts: Vec<Value> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| {
+            serde_json::from_str(request.body["messages"][1]["content"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[1]["remaining_actions"], 0);
+    assert_eq!(contexts[1]["gaps"][0], gap);
+    assert_eq!(
+        contexts[1]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["rejected"],
+        "search"
+    );
     Ok(())
 }
 
