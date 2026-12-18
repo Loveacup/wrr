@@ -112,13 +112,13 @@ For **one library**, the owner can replace `sources` with a single `library` obj
 
 Use the same `start` command. For local inspection run `wrr research --grant grant.json search "$id" a aurora` for collection `a`. One search costs one action and looks up one lowercased token, with at most 24 hits. Use the returned `source` handle and `line` in `read`. A session can hold up to 64 authorized files. Discovery opens no original text, follows no links and never scans the library on failure. A missing index or excluded hit leaves `Some evidence unavailable`. Reads verify the whole snapshot. Revoking even one disclosure invalidates the whole session on the next grant check. Restoring the grant cannot revive that session. Only an explicit new `start` creates a new budget and new handles. Previously exported text and local receipts are not erased.
 
-For autonomous research, set `allow_models` to `true` only with authorization to disclose the goal and sources to the gateway. Provide `MAGPIE_API_KEY` and run one command.
+For autonomous research, set `allow_models` to `true` only with authorization to disclose the goal and sources to the gateway. Configure the trusted Magpie API base in `magpie_url` (HTTPS, or HTTP only on loopback) and an operator-authorized 1Password reference at `op_secret_refs.MAGPIE_API_KEY` with one explicit field segment, for example `op://<1P_VAULT>/<1P_ITEM>/password` (the daily configuration conventionally binds the approved item's `password` field), then run one command. Research resolves only that configured field through the existing non-interactive 1Password Service Account path: exactly one matching item field must exist with a non-empty value; missing fields, extra path segments, zero or multiple matches and empty values fail without falling back to `credential`, default field lists or the first CONCEALED field. It does not read `MAGPIE_API_KEY` from the caller environment or fall back to plaintext configuration. Missing, invalid or unavailable configuration stops the session before any action is charged.
 
 ```sh
 wrr research --grant grant.json start 'Which documented features work in this environment?'
 ```
 
-The foreground task chooses its own actions until it delivers findings and gaps, stops or requests help. No manual `search` or `read` is needed. The only model endpoint is the loopback Magpie gateway on port 3425. Planning uses the configured chat model. Optional semantic judgments use `group/decision` via SystemOne with the cited text and related references chosen for the question. The planner receives the results and any rejected citation checks. Use `cite ID REFERENCE` with the same grant to expand a finding. Each search, read or model attempt consumes one unit. If the budget runs out before a verified delivery, the result records the gap. No paid source adapters or automatic transport retries run. Missing credentials, refusals, permission errors and malformed responses stop the task. Use `resume ID` for an interrupted session or to continue from `--prepare` with an existing model grant.
+The foreground task chooses its own actions until it delivers findings and gaps, stops or requests help. No manual `search` or `read` is needed. The only model endpoint is the trusted `magpie_url` gateway; proxies and redirects are disabled. Planning uses `h200/qwen` by default, and an explicit grant `planner` still takes priority. Optional semantic judgments use `group/decision` via SystemOne with the cited text and related references chosen for the question. The planner receives the results and any rejected citation checks. Use `cite ID REFERENCE` with the same grant to expand a finding. Each search, read or model attempt consumes one unit. If the budget runs out before a verified delivery, the result records the gap. No paid source adapters or automatic transport retries run. Missing credentials, refusals, permission errors and malformed responses stop the task. Use `resume ID` for an interrupted session or to continue from `--prepare` with an existing model grant.
 
 Local search terms can contain up to 256 UTF-8 bytes. A longer term costs one search attempt and returns a gap with the byte count. The source stays unsearched for that attempt. Within the remaining budget, the planner can choose another term or finish with the gap.
 
@@ -204,12 +204,13 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
   "local_judge_api_key_envs": ["WRR_LOCAL_API_KEY"],
   "planner_url": "http://127.0.0.1:8088/v1",
   "planner_model": "Qwen3.5-27B",
-  "magpie_url": null,
+  "magpie_url": "https://<TRUSTED_GATEWAY>/v1",
   "sops_bundle_path": "~/.config/wrr/secrets.sops.json",
   "env_file_path": "~/.config/wrr/.env",
   "op_env_path": "~/.config/wrr/op-service-account.env",
   "op_secret_refs": {
-    "GEMINI_API_KEY": "<1P_VAULT>/<1P_ITEM>/credential"
+    "GEMINI_API_KEY": "<1P_VAULT>/<1P_ITEM>/credential",
+    "MAGPIE_API_KEY": "<1P_VAULT>/<1P_ITEM>/password"
   },
   "opencli_remote_ssh": null,
   "hindsight_url": "http://127.0.0.1:18888",
@@ -273,7 +274,7 @@ All isolation fields default to off, so existing profiles behave exactly as befo
 1. Process environment variables (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `BRAVE_SEARCH_API_KEY`, `BOCHA_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GROK_RELAY_API_KEY`, `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
 2. Optional local `.env` file (`WRR_ENV_FILE` or `env_file_path` in `profile.json`)
 3. Optional SOPS + age encrypted JSON bundle (`WRR_SOPS_BUNDLE` or `sops_bundle_path`, decrypted in memory via `sops --decrypt`)
-4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries)
+4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries). `wrr research` requires `op_secret_refs.MAGPIE_API_KEY` with one explicit field segment; it resolves only that configured field when exactly one matching item field has a non-empty value (no field fallback) and never falls back to steps 1–3 for that credential.
 
 When `GITHUB_TOKEN` or `GH_TOKEN` is resolved via `SecretStore`, `github` executes queries and `wrr open https://github.com/<owner>/<repo>[/...]` directly over authenticated GitHub REST without requiring the `gh` CLI.
 

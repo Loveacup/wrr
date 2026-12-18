@@ -57,6 +57,60 @@ struct SecretStoreInner {
     sops_map: RwLock<HashMap<String, String>>,
     sops_key_names_loaded: RwLock<bool>,
     sops_key_names: RwLock<HashSet<String>>,
+    /// Test-only seam: one synthetic 1Password item's `fields` array replacing the real CLI.
+    op_item_override: Option<(String, String, Vec<serde_json::Value>)>,
+}
+
+/// Strict 1Password reference parser used ONLY by `SecretStore::get_managed_ref`
+/// (the research managed-credential entry). Other credentials continue to use
+/// `parse_op_secret_ref` and `get_op_ref_for_names` unchanged.
+///
+/// Accepts `<vault>/<item>/<field>` or `op://<vault>/<item>/<field>` with exactly one
+/// explicit field segment. The configured field name is kept verbatim; nothing here
+/// hardcodes `password` or supplies a default/fallback field.
+fn parse_strict_managed_ref(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix("op://").unwrap_or(trimmed);
+    let mut parts = body.split('/');
+    let vault = parts.next()?.trim();
+    let item = parts.next()?.trim();
+    let field = parts.next()?.trim();
+    if parts.next().is_some() || vault.is_empty() || item.is_empty() || field.is_empty() {
+        return None;
+    }
+    Some((vault.to_string(), item.to_string(), field.to_string()))
+}
+
+/// Match exactly one configured field in a 1Password item and return its non-empty value.
+/// Used ONLY by `SecretStore::get_managed_ref` (research entry); other credentials keep
+/// the legacy preference/fallback chain in `get_op_item_field`.
+///
+/// Case policy matches the existing id/label rule: `id` matches the configured field
+/// exactly (case-sensitive), while `label` matches ASCII case-insensitively. Zero
+/// matches, multiple matches (ambiguity), or a missing/empty value all fail; there is
+/// no fallback to `credential`, default field lists, or the first CONCEALED field.
+fn strict_managed_field_value(
+    fields: &[serde_json::Value],
+    field_name: &str,
+) -> Result<String> {
+    let mut matches = fields.iter().filter(|field| {
+        let id = field.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let label = field.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        id == field_name || label.eq_ignore_ascii_case(field_name)
+    });
+    let Some(field) = matches.next() else {
+        return Err(anyhow!("no matching managed field in 1Password item"));
+    };
+    if matches.next().is_some() {
+        return Err(anyhow!("ambiguous managed field in 1Password item"));
+    }
+    field
+        .get("value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("empty managed field in 1Password item"))
 }
 
 impl SecretStore {
@@ -96,6 +150,26 @@ impl SecretStore {
                 env_file_loaded: RwLock::new(true),
                 sops_loaded: RwLock::new(true),
                 sops_key_names_loaded: RwLock::new(true),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Construct an isolated `SecretStore` bound to `profile` that resolves one synthetic
+    /// 1Password item (`vault`/`item_id` with the given `fields`) instead of invoking the
+    /// real `op` CLI. Any other item lookup fails without touching the CLI. Process env is
+    /// ignored. For isolated tests only.
+    pub fn with_profile_and_synthetic_op_item(
+        profile: ProfileConfig,
+        vault: &str,
+        item_id: &str,
+        fields: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SecretStoreInner {
+                profile_override: Some(profile),
+                ignore_process_env: true,
+                op_item_override: Some((vault.to_string(), item_id.to_string(), fields)),
                 ..Default::default()
             }),
         }
@@ -310,44 +384,64 @@ impl SecretStore {
             .filter(|v| !v.is_empty())
     }
 
-    /// Resolve a secret using `op_secret_refs` configured in `~/.config/wrr/profile.json`.
-    pub async fn get_op_ref_for_names(&self, names: &[&str]) -> Result<String> {
+    /// Resolve a credential strictly from the operator-managed 1Password reference in
+    /// `profile.op_secret_refs`. Never falls back to process environment, `.env`, or SOPS.
+    ///
+    /// The configured reference must explicitly name exactly one field; only that field
+    /// is matched in the 1Password item (exactly once, non-empty), with no fallback to
+    /// other fields. Used by the research entry only; other credentials keep the legacy
+    /// `get_op_ref_for_names` path.
+    pub async fn get_managed_ref(&self, name: &str) -> Result<String> {
         let profile = self.effective_profile();
-        for name in names {
-            if let Some(raw_ref) = profile.op_secret_refs.get(*name) {
-                if let Some((vault, item_id, field)) = parse_op_secret_ref(raw_ref) {
-                    let prefs: Vec<&str> = match field.as_deref() {
-                        Some(f) => vec![f, "credential", "password"],
-                        None => vec!["credential", "password"],
-                    };
-                    if let Ok(val) = self.get_op_item_field(&vault, &item_id, &prefs).await {
-                        self.inner
-                            .cache
-                            .write()
-                            .await
-                            .insert((*name).to_string(), val.clone());
-                        return Ok(val);
-                    }
-                }
-            }
-        }
-        Err(anyhow!(
-            "no matching secret found in env, SOPS bundle, or profile op_secret_refs for {:?}",
-            names
-        ))
+        let raw = profile
+            .op_secret_refs
+            .get(name)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("missing managed credential reference op_secret_refs.{name}"))?;
+        let (vault, item_id, field) = parse_strict_managed_ref(raw)
+            .ok_or_else(|| anyhow!("invalid managed credential reference op_secret_refs.{name}"))?;
+        let unavailable = || {
+            anyhow!(
+                "managed credential reference op_secret_refs.{name} unavailable via 1Password Service Account"
+            )
+        };
+        self.get_strict_op_field(&vault, &item_id, &field)
+            .await
+            .map_err(|_| unavailable())
     }
 
-    /// Resolve a field from a 1Password item strictly non-interactively via Service Account.
-    /// NEVER triggers 1Password desktop GUI unlock (`OP_BIOMETRIC_UNLOCK_ENABLED=false`).
-    pub async fn get_op_item_field(
+    /// Strict configured-field lookup for `get_managed_ref` only. Uses a field-scoped
+    /// cache so values resolved by other credential paths or other fields are never reused.
+    async fn get_strict_op_field(
         &self,
         vault: &str,
         item_id: &str,
-        preferred_field_ids: &[&str],
+        field: &str,
     ) -> Result<String> {
-        let cache_key = format!("1p:{}/{}", vault, item_id);
-        if let Some(v) = self.inner.cache.read().await.get(&cache_key).cloned() {
-            return Ok(v);
+        let cache_key = format!("1p-strict:{vault}/{item_id}/{field}");
+        if let Some(value) = self.inner.cache.read().await.get(&cache_key).cloned() {
+            return Ok(value);
+        }
+        let fields = self.fetch_op_item_fields(vault, item_id).await?;
+        let value = strict_managed_field_value(&fields, field)?;
+        self.inner.cache.write().await.insert(cache_key, value.clone());
+        Ok(value)
+    }
+
+    /// Fetch a 1Password item's `fields` array via the existing non-interactive Service
+    /// Account path (or the isolated synthetic test item when configured).
+    async fn fetch_op_item_fields(
+        &self,
+        vault: &str,
+        item_id: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        if let Some((vault_override, item_override, fields)) = self.inner.op_item_override.clone()
+        {
+            if vault_override == vault && item_override == item_id {
+                return Ok(fields);
+            }
+            return Err(anyhow!("synthetic 1Password item unavailable"));
         }
 
         let op_vars = match self.effective_op_env_path() {
@@ -390,9 +484,53 @@ impl SecretStore {
             .get("fields")
             .and_then(|v| v.as_array())
             .ok_or_else(|| anyhow!("no fields array in 1Password item"))?;
+        Ok(fields.clone())
+    }
+
+    /// Resolve a secret using `op_secret_refs` configured in `~/.config/wrr/profile.json`.
+    pub async fn get_op_ref_for_names(&self, names: &[&str]) -> Result<String> {
+        let profile = self.effective_profile();
+        for name in names {
+            if let Some(raw_ref) = profile.op_secret_refs.get(*name) {
+                if let Some((vault, item_id, field)) = parse_op_secret_ref(raw_ref) {
+                    let prefs: Vec<&str> = match field.as_deref() {
+                        Some(f) => vec![f, "credential", "password"],
+                        None => vec!["credential", "password"],
+                    };
+                    if let Ok(val) = self.get_op_item_field(&vault, &item_id, &prefs).await {
+                        self.inner
+                            .cache
+                            .write()
+                            .await
+                            .insert((*name).to_string(), val.clone());
+                        return Ok(val);
+                    }
+                }
+            }
+        }
+        Err(anyhow!(
+            "no matching secret found in env, SOPS bundle, or profile op_secret_refs for {:?}",
+            names
+        ))
+    }
+
+    /// Resolve a field from a 1Password item strictly non-interactively via Service Account.
+    /// NEVER triggers 1Password desktop GUI unlock (`OP_BIOMETRIC_UNLOCK_ENABLED=false`).
+    pub async fn get_op_item_field(
+        &self,
+        vault: &str,
+        item_id: &str,
+        preferred_field_ids: &[&str],
+    ) -> Result<String> {
+        let cache_key = format!("1p:{}/{}", vault, item_id);
+        if let Some(v) = self.inner.cache.read().await.get(&cache_key).cloned() {
+            return Ok(v);
+        }
+
+        let fields = self.fetch_op_item_fields(vault, item_id).await?;
 
         for pref in preferred_field_ids {
-            for f in fields {
+            for f in &fields {
                 let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let flabel = f.get("label").and_then(|v| v.as_str()).unwrap_or("");
                 if fid == *pref || flabel.eq_ignore_ascii_case(pref) {
@@ -408,7 +546,7 @@ impl SecretStore {
         }
 
         // Fallback to first CONCEALED field with value
-        for f in fields {
+        for f in &fields {
             if f.get("type").and_then(|v| v.as_str()) == Some("CONCEALED") {
                 if let Some(val) = f.get("value").and_then(|v| v.as_str()) {
                     if !val.trim().is_empty() {

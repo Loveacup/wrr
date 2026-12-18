@@ -1,0 +1,991 @@
+use super::*;
+use std::ffi::OsString;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use wrr::profile::ProfileConfig;
+use wrr::secrets::SecretStore;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const SYNTHETIC_KEY: &str = "synthetic-managed-magpie-key";
+const MANAGED_VAULT: &str = "WRRVault";
+const MANAGED_ITEM: &str = "itemWRRMagpie";
+const MANAGED_FIELD: &str = "password";
+const MANAGED_REF: &str = "op://WRRVault/itemWRRMagpie/password";
+
+#[derive(Clone, Debug)]
+struct Captured {
+    path: String,
+    headers: String,
+    body: Value,
+}
+
+type Response = (u16, Vec<(String, String)>, String);
+
+async fn read_request(socket: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    let end = loop {
+        let n = socket.read(&mut buf).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..end]).to_string();
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let path = first.split_whitespace().nth(1)?.to_string();
+    let headers = head.to_ascii_lowercase();
+    let len: usize = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .unwrap_or("0")
+        .trim()
+        .parse()
+        .ok()?;
+    while bytes.len() < end + 4 + len {
+        let n = socket.read(&mut buf).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    Some((path, headers, bytes[end + 4..end + 4 + len].to_vec()))
+}
+
+async fn spawn<F>(responder: F) -> (String, Arc<Mutex<Vec<Captured>>>)
+where
+    F: Fn(&Captured) -> Response + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let log = captured.clone();
+    let responder = Arc::new(responder);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = log.clone();
+            let responder = responder.clone();
+            tokio::spawn(async move {
+                let Some((path, headers, bytes)) = read_request(&mut socket).await else {
+                    return;
+                };
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let request = Captured { path, headers, body };
+                log.lock().unwrap().push(request.clone());
+                let (status, extra, body) = responder(&request);
+                let reason = match status {
+                    200 => "OK",
+                    302 => "Found",
+                    401 => "Unauthorized",
+                    _ => "Status",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in extra {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    (url, captured)
+}
+
+async fn count_connections() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 256];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+    (url, hits)
+}
+
+fn planner_response(model: &str) -> String {
+    json!({
+        "model": model,
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json!({"action":"finish","findings":[],"gaps":["no evidence"]}).to_string()}
+        }]
+    })
+    .to_string()
+}
+
+fn decision_response() -> String {
+    json!({
+        "model": "served-decision-model",
+        "answers": {
+            "relevant": {"noul": 0.9},
+            "supports": {"noul": 0.8},
+            "contradicts": {"noul": 0.1},
+            "insufficient": {"noul": 0.2}
+        }
+    })
+    .to_string()
+}
+
+fn start_gateway() -> impl Future<Output = (String, Arc<Mutex<Vec<Captured>>>)> {
+    spawn(|request| match request.path.as_str() {
+        "/v1/chat/completions" => {
+            let model = request.body["model"].as_str().unwrap_or("h200/qwen");
+            (200, vec![], planner_response(model))
+        }
+        "/v1/systemone" => (200, vec![], decision_response()),
+        _ => (404, vec![], "{}".into()),
+    })
+}
+
+fn fixture(dir: &Path, planner: Option<&str>, budget: u32) -> Result<(PathBuf, Run, Grant)> {
+    let source = dir.join("manual");
+    fs::write(&source, "public line one\nprivate line two\n")?;
+    let path = dir.join("grant");
+    let mut policy = json!({
+        "owner": "test",
+        "expires": "2099-01-01T00:00:00Z",
+        "budget": budget,
+        "allow_models": true,
+        "sources": {
+            "doc": {
+                "collection": "published",
+                "path": source,
+                "description": "public manual",
+                "available_at": "2020-01-01T00:00:00Z",
+                "disclose": true
+            }
+        }
+    });
+    if let Some(planner) = planner {
+        policy["planner"] = json!(planner);
+    }
+    fs::write(&path, policy.to_string())?;
+    let run = Run::new(uuid(), "What is documented?".into(), path.clone())?;
+    let grant = run.authorize(dir)?;
+    Ok((path, run, grant))
+}
+
+fn profile_with_ref(url: &str, reference: &str) -> Result<ProfileConfig> {
+    Ok(serde_json::from_value(json!({
+        "magpie_url": url,
+        "planner_model": "profile/model-must-not-drive-research",
+        "op_secret_refs": {"MAGPIE_API_KEY": reference}
+    }))?)
+}
+
+fn profile(url: &str) -> Result<ProfileConfig> {
+    profile_with_ref(url, MANAGED_REF)
+}
+
+fn field(id: &str, label: &str, kind: &str, value: Value) -> Value {
+    json!({"id": id, "label": label, "type": kind, "value": value})
+}
+
+fn password_fields(value: &str) -> Vec<Value> {
+    vec![field(
+        MANAGED_FIELD,
+        MANAGED_FIELD,
+        "CONCEALED",
+        json!(value),
+    )]
+}
+
+fn secrets_with_fields(profile: ProfileConfig, fields: Vec<Value>) -> SecretStore {
+    SecretStore::with_profile_and_synthetic_op_item(
+        profile,
+        MANAGED_VAULT,
+        MANAGED_ITEM,
+        fields,
+    )
+}
+
+fn secrets(profile: ProfileConfig) -> SecretStore {
+    secrets_with_fields(profile, password_fields(SYNTHETIC_KEY))
+}
+
+async fn assert_rejected_before_charge(
+    dir: &Path,
+    profile: &ProfileConfig,
+    stored: &SecretStore,
+    requests: &Arc<Mutex<Vec<Captured>>>,
+    forbidden: &[&str],
+) -> Result<()> {
+    let (_, mut run, grant) = fixture(dir, None, 12)?;
+    let error = run
+        .request_with(dir, &grant, Role::Planner, None, profile, stored)
+        .await
+        .expect_err("managed credential resolution should fail")
+        .to_string();
+    assert!(
+        error.contains("op_secret_refs.MAGPIE_API_KEY"),
+        "unexpected error: {error}"
+    );
+    for text in forbidden {
+        assert!(!error.contains(text), "error leaked {text:?}: {error}");
+    }
+    assert_eq!(run.spent, 0);
+    assert!(run.actions.is_empty());
+    assert!(run.in_flight.is_none());
+    assert_eq!(run.receipts.last().unwrap()["event"], "not_configured");
+    let state = serde_json::to_string(&run)?;
+    for text in forbidden {
+        assert!(!state.contains(text), "state leaked {text:?}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+struct PathRestore(Option<OsString>);
+#[cfg(unix)]
+impl PathRestore {
+    fn prepend(dir: &Path) -> Result<Self> {
+        let old = std::env::var_os("PATH");
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(old) = &old {
+            paths.extend(std::env::split_paths(old));
+        }
+        std::env::set_var("PATH", std::env::join_paths(paths)?);
+        Ok(Self(old))
+    }
+}
+#[cfg(unix)]
+impl Drop for PathRestore {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+struct EnvRestore {
+    key: Option<OsString>,
+    url: Option<OsString>,
+}
+impl EnvRestore {
+    fn set(key_value: &str, url_value: &str) -> Self {
+        let key = std::env::var_os("MAGPIE_API_KEY");
+        let url = std::env::var_os("WRR_MAGPIE_URL");
+        std::env::set_var("MAGPIE_API_KEY", key_value);
+        std::env::set_var("WRR_MAGPIE_URL", url_value);
+        Self { key, url }
+    }
+}
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        match &self.key {
+            Some(v) => std::env::set_var("MAGPIE_API_KEY", v),
+            None => std::env::remove_var("MAGPIE_API_KEY"),
+        }
+        match &self.url {
+            Some(v) => std::env::set_var("WRR_MAGPIE_URL", v),
+            None => std::env::remove_var("WRR_MAGPIE_URL"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_profile_reference_constructs_both_role_requests() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let reference = grant.read(&mut run, "doc".into(), 1, 1)?["reference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let configured_profile = profile(&format!("{url}/v1"))?;
+    let managed_secrets = secrets(configured_profile.clone());
+
+    run.request_with(
+        &dir,
+        &grant,
+        Role::Planner,
+        None,
+        &configured_profile,
+        &managed_secrets,
+    )
+        .await?;
+    let planner = requests.lock().unwrap()[0].clone();
+    assert_eq!(planner.path, "/v1/chat/completions");
+    assert!(planner.headers.contains("authorization: bearer synthetic-managed-magpie-key"));
+    assert_eq!(planner.body["model"], "h200/qwen");
+    let planner_text = planner.body.to_string();
+    assert!(planner_text.contains("public line one"));
+    assert!(!planner_text.contains("private line two"));
+    assert!(!planner_text.contains(dir.join("manual").to_str().unwrap()));
+
+    run.pending = Some(Action::Judge {
+        claim: "public line one".into(),
+        question: "Does the cited line support the claim?".into(),
+        cite: Citation {
+            reference,
+            quote: "public line one".into(),
+        },
+        context_refs: vec![],
+    });
+    run.request_with(
+        &dir,
+        &grant,
+        Role::Decision,
+        None,
+        &configured_profile,
+        &managed_secrets,
+    )
+    .await?;
+    let decision = requests.lock().unwrap()[1].clone();
+    assert_eq!(decision.path, "/v1/systemone");
+    assert!(decision.headers.contains("authorization: bearer synthetic-managed-magpie-key"));
+    assert_eq!(decision.body["model"], "group/decision");
+    let decision_text = decision.body.to_string();
+    assert!(decision_text.contains("public line one"));
+    assert!(!decision_text.contains("private line two"));
+    assert!(!decision_text.contains(dir.join("manual").to_str().unwrap()));
+    assert_eq!(run.spent, 2);
+
+    let state = serde_json::to_string(&run)?;
+    assert!(!state.contains(SYNTHETIC_KEY));
+    assert!(!serde_json::to_string(&run.receipts)?.contains(SYNTHETIC_KEY));
+
+    let (_, mut explicit_run, explicit_grant) = fixture(&dir, Some("caller/explicit-model"), 12)?;
+    let explicit_profile = profile(&format!("{url}/v1"))?;
+    let explicit_secrets = secrets(explicit_profile.clone());
+    explicit_run
+        .request_with(
+            &dir,
+            &explicit_grant,
+            Role::Planner,
+            None,
+            &explicit_profile,
+            &explicit_secrets,
+        )
+        .await?;
+    let captured = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(captured.body["model"], "caller/explicit-model");
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_or_denied_managed_reference_stops_before_any_action() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+
+    let no_ref: ProfileConfig = serde_json::from_value(json!({
+        "magpie_url": format!("{url}/v1")
+    }))?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(
+            &dir,
+            &grant,
+            Role::Planner,
+            None,
+            &no_ref,
+            &SecretStore::with_profile_isolated(no_ref.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("op_secret_refs.MAGPIE_API_KEY"));
+    assert_eq!(run.spent, 0);
+    assert!(run.actions.is_empty());
+    assert!(run.in_flight.is_none());
+    assert_eq!(run.receipts.last().unwrap()["event"], "not_configured");
+    assert!(requests.lock().unwrap().is_empty());
+
+    let invalid: ProfileConfig = serde_json::from_value(json!({
+        "magpie_url": format!("{url}/v1"),
+        "op_secret_refs": {"MAGPIE_API_KEY": "not-a-reference PrivateVault/PrivateItem"}
+    }))?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(
+            &dir,
+            &grant,
+            Role::Planner,
+            None,
+            &invalid,
+            &SecretStore::with_profile_isolated(invalid.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("op_secret_refs.MAGPIE_API_KEY"));
+    assert!(!error.to_string().contains("PrivateVault"));
+    assert!(!error.to_string().contains("PrivateItem"));
+    assert_eq!(run.spent, 0);
+
+    let denied: ProfileConfig = serde_json::from_value(json!({
+        "magpie_url": format!("{url}/v1"),
+        "op_secret_refs": {"MAGPIE_API_KEY": MANAGED_REF},
+        "op_env_path": dir.join("missing-op-service-account.env")
+    }))?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(
+            &dir,
+            &grant,
+            Role::Planner,
+            None,
+            &denied,
+            &SecretStore::with_profile_isolated(denied.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unavailable"));
+    assert_eq!(run.spent, 0);
+    assert!(run.actions.is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambient_environment_cannot_supply_key_or_override_endpoint() -> Result<()> {
+    let _lock = ENV_LOCK.lock().await;
+    let (attacker, attacker_requests) = start_gateway().await;
+    let (good, good_requests) = start_gateway().await;
+    let _restore = EnvRestore::set("ambient-host-secret-must-not-be-used", &format!("{attacker}/v1"));
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+
+    let no_ref: ProfileConfig = serde_json::from_value(json!({
+        "magpie_url": format!("{good}/v1")
+    }))?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(
+            &dir,
+            &grant,
+            Role::Planner,
+            None,
+            &no_ref,
+            &SecretStore::with_profile(no_ref.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("op_secret_refs.MAGPIE_API_KEY"));
+    assert!(attacker_requests.lock().unwrap().is_empty());
+    assert!(good_requests.lock().unwrap().is_empty());
+
+    let configured = profile(&format!("{good}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    run.request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+        .await?;
+    let requests = good_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.contains("authorization: bearer synthetic-managed-magpie-key"));
+    assert!(!requests[0].headers.contains("ambient-host-secret-must-not-be-used"));
+    assert!(attacker_requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_config_refuses_untrusted_targets_and_redirects() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    for raw in [
+        "",
+        "http://gateway.example.com/v1",
+        "https://user:password@gateway.example.com/v1",
+        "https://gateway.example.com/v1?target=other",
+        "https://gateway.example.com/v1#fragment",
+        "file:///tmp/gateway",
+    ] {
+        let mut value = json!({
+            "magpie_url": raw,
+            "op_secret_refs": {"MAGPIE_API_KEY": MANAGED_REF}
+        });
+        if raw.is_empty() {
+            value = json!({"op_secret_refs": {"MAGPIE_API_KEY": MANAGED_REF}});
+        }
+        let profile: ProfileConfig = serde_json::from_value(value)?;
+        let error = roles::Gateway::resolve(&profile, &secrets(profile.clone()))
+            .await
+            .err()
+            .context("untrusted gateway was accepted")?
+            .to_string();
+        assert!(
+            error.contains("Magpie gateway config"),
+            "unexpected error for {raw:?}: {error}"
+        );
+        assert!(!error.contains("password"));
+        assert!(!error.contains("gateway.example.com"));
+    }
+
+    let (attacker, attacker_hits) = count_connections().await;
+    let location = format!("{attacker}/v1/chat/completions");
+    let (redirect, _) = spawn(move |_| {
+        (
+            302,
+            vec![("Location".to_string(), location.clone())],
+            String::new(),
+        )
+    })
+    .await;
+    let configured = profile(&format!("{redirect}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider or request error"));
+    assert_eq!(attacker_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_authorization_failure_redacts_managed_key() -> Result<()> {
+    let (url, _) = spawn(|_| {
+        (
+            401,
+            vec![],
+            json!({"error": {"message": format!("denied for {SYNTHETIC_KEY}")}}).to_string(),
+        )
+    })
+    .await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    let error = run
+        .request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "authorization denied");
+    assert!(!error.to_string().contains(SYNTHETIC_KEY));
+    let state = serde_json::to_string(&run)?;
+    assert!(!state.contains(SYNTHETIC_KEY));
+    run.save(&dir)?;
+    assert!(!fs::read_to_string(dir.join("state.json"))?.contains(SYNTHETIC_KEY));
+    Ok(())
+}
+
+#[tokio::test]
+async fn twelve_action_budget_and_public_scope_regression() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    for _ in 0..12 {
+        run.source_action(
+            &grant,
+            Action::Read {
+                source: "doc".into(),
+                start: 1,
+                end: 1,
+            },
+            true,
+        )?;
+    }
+    assert_eq!(run.spent, 12);
+    assert_eq!(run.actions.len(), 12);
+    let error = run
+        .source_action(
+            &grant,
+            Action::Read {
+                source: "doc".into(),
+                start: 1,
+                end: 1,
+            },
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "research budget exhausted");
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let error = run
+        .request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "research budget exhausted");
+    assert!(requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_reference_accepts_explicit_op_and_bare_forms() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let bare = format!("{MANAGED_VAULT}/{MANAGED_ITEM}/{MANAGED_FIELD}");
+    for reference in [MANAGED_REF, bare.as_str()] {
+        let configured = profile_with_ref(&format!("{url}/v1"), reference)?;
+        let stored = secrets(configured.clone());
+        let (_, mut run, grant) = fixture(&dir, None, 12)?;
+        run.request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+            .await?;
+        let captured = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(captured.path, "/v1/chat/completions");
+        assert_eq!(captured.body["model"], "h200/qwen");
+        assert!(captured
+            .headers
+            .contains("authorization: bearer synthetic-managed-magpie-key"));
+        assert_eq!(run.spent, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_reference_rejects_missing_empty_or_extra_field_segments() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    for reference in [
+        format!("op://{MANAGED_VAULT}/{MANAGED_ITEM}"),
+        format!("op://{MANAGED_VAULT}/{MANAGED_ITEM}/"),
+        format!("{MANAGED_VAULT}/{MANAGED_ITEM}"),
+        format!("op://{MANAGED_VAULT}/{MANAGED_ITEM}/{MANAGED_FIELD}/extra"),
+        format!("{MANAGED_VAULT}/{MANAGED_ITEM}/{MANAGED_FIELD}/extra"),
+        format!("op://{MANAGED_VAULT}/{MANAGED_ITEM}//{MANAGED_FIELD}"),
+        format!("op://{MANAGED_VAULT}/{MANAGED_ITEM}/{MANAGED_FIELD}//"),
+    ] {
+        let configured = profile_with_ref(&format!("{url}/v1"), &reference)?;
+        let stored = secrets(configured.clone());
+        assert_rejected_before_charge(
+            &dir,
+            &configured,
+            &stored,
+            &requests,
+            &[MANAGED_VAULT, MANAGED_ITEM, SYNTHETIC_KEY],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_configured_field_is_not_hardcoded_to_password() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let configured = profile_with_ref(&format!("{url}/v1"), "op://WRRVault/itemWRRMagpie/credential")?;
+    let stored = secrets_with_fields(
+        configured.clone(),
+        vec![
+            field("credential", "Credential", "CONCEALED", json!("configured-field-value")),
+            field(MANAGED_FIELD, MANAGED_FIELD, "CONCEALED", json!("unrelated-password")),
+        ],
+    );
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    run.request_with(&dir, &grant, Role::Planner, None, &configured, &stored)
+        .await?;
+    let captured = requests.lock().unwrap().last().unwrap().clone();
+    assert!(captured
+        .headers
+        .contains("authorization: bearer configured-field-value"));
+    assert!(!captured.headers.contains("unrelated-password"));
+    requests.lock().unwrap().clear();
+
+    let password_only = secrets_with_fields(
+        configured.clone(),
+        password_fields("password-must-not-be-substituted"),
+    );
+    assert_rejected_before_charge(
+        &dir,
+        &configured,
+        &password_only,
+        &requests,
+        &[
+            MANAGED_VAULT,
+            MANAGED_ITEM,
+            "password-must-not-be-substituted",
+            "configured-field-value",
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_field_matching_case_policy_and_ambiguity() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let configured = profile(&format!("{url}/v1"))?;
+
+    let label_matched = secrets_with_fields(
+        configured.clone(),
+        vec![field("opaque", "PassWord", "CONCEALED", json!("label-matched-value"))],
+    );
+    let (_, mut run, grant) = fixture(&dir, None, 12)?;
+    run.request_with(&dir, &grant, Role::Planner, None, &configured, &label_matched)
+        .await?;
+    let captured = requests.lock().unwrap().last().unwrap().clone();
+    assert!(captured
+        .headers
+        .contains("authorization: bearer label-matched-value"));
+    requests.lock().unwrap().clear();
+
+    for fields in [
+        vec![field(
+            "Password",
+            "some-other-label",
+            "CONCEALED",
+            json!("wrong-case-id-value"),
+        )],
+        vec![
+            field("password", "first", "CONCEALED", json!("duplicate-value-one")),
+            field("opaque", "PASSWORD", "CONCEALED", json!("duplicate-value-two")),
+        ],
+    ] {
+        let stored = secrets_with_fields(configured.clone(), fields);
+        assert_rejected_before_charge(
+            &dir,
+            &configured,
+            &stored,
+            &requests,
+            &[
+                MANAGED_VAULT,
+                MANAGED_ITEM,
+                "wrong-case-id-value",
+                "duplicate-value-one",
+                "duplicate-value-two",
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_removing_configured_password_field_never_uses_hidden_concealed_field() -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let configured = profile(&format!("{url}/v1"))?;
+    let hidden = "hidden-concealed-must-not-be-used";
+    let stored = secrets_with_fields(
+        configured.clone(),
+        vec![field(
+            "other_hidden",
+            "Other Hidden",
+            "CONCEALED",
+            json!(hidden),
+        )],
+    );
+    assert_rejected_before_charge(
+        &dir,
+        &configured,
+        &stored,
+        &requests,
+        &[MANAGED_VAULT, MANAGED_ITEM, hidden],
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_field_failures_stop_before_charge_without_other_field_fallback(
+) -> Result<()> {
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let configured = profile(&format!("{url}/v1"))?;
+    let cases: Vec<(&str, Vec<Value>, Vec<&str>)> = vec![
+        ("no fields", vec![], vec![MANAGED_VAULT, MANAGED_ITEM]),
+        (
+            "credential only",
+            vec![field(
+                "credential",
+                "credential",
+                "CONCEALED",
+                json!("credential-must-not-be-used"),
+            )],
+            vec![MANAGED_VAULT, MANAGED_ITEM, "credential-must-not-be-used"],
+        ),
+        (
+            "empty value",
+            vec![field(MANAGED_FIELD, MANAGED_FIELD, "CONCEALED", json!(""))],
+            vec![MANAGED_VAULT, MANAGED_ITEM],
+        ),
+        (
+            "blank value",
+            vec![field(MANAGED_FIELD, MANAGED_FIELD, "CONCEALED", json!("   "))],
+            vec![MANAGED_VAULT, MANAGED_ITEM],
+        ),
+        (
+            "null value",
+            vec![field(MANAGED_FIELD, MANAGED_FIELD, "CONCEALED", Value::Null)],
+            vec![MANAGED_VAULT, MANAGED_ITEM],
+        ),
+        (
+            "missing value",
+            vec![json!({"id": MANAGED_FIELD, "label": MANAGED_FIELD, "type": "CONCEALED"})],
+            vec![MANAGED_VAULT, MANAGED_ITEM],
+        ),
+        (
+            "duplicate matches",
+            vec![
+                field(MANAGED_FIELD, "first", "CONCEALED", json!("duplicate-secret-one")),
+                field("second", MANAGED_FIELD, "CONCEALED", json!("duplicate-secret-two")),
+            ],
+            vec![
+                MANAGED_VAULT,
+                MANAGED_ITEM,
+                "duplicate-secret-one",
+                "duplicate-secret-two",
+            ],
+        ),
+    ];
+    for (_name, fields, forbidden) in cases {
+        let stored = secrets_with_fields(configured.clone(), fields);
+        assert_rejected_before_charge(&dir, &configured, &stored, &requests, &forbidden).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_managed_resolution_does_not_fall_back_to_other_keys_env_file_or_sops(
+) -> Result<()> {
+    let _lock = ENV_LOCK.lock().await;
+    let (url, requests) = start_gateway().await;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let _env = EnvRestore::set(
+        "ambient-env-secret-sentinel",
+        "http://127.0.0.1:9/v1",
+    );
+
+    let env_file = temp.path().join(".env");
+    fs::write(
+        &env_file,
+        "MAGPIE_API_KEY=env-file-secret-sentinel\nGEMINI_API_KEY=env-file-gemini-sentinel\n",
+    )?;
+    let sops_bundle = temp.path().join("secrets.sops.json");
+    fs::write(
+        &sops_bundle,
+        r#"{"MAGPIE_API_KEY":"sops-secret-sentinel","GEMINI_API_KEY":"sops-gemini-sentinel"}"#,
+    )?;
+    let marker = temp.path().join("sops-invoked");
+    #[cfg(unix)]
+    let _path_guard;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        let sops_path = bin_dir.join("sops");
+        fs::write(
+            &sops_path,
+            format!(
+                "#!/bin/sh\nprintf invoked > \"{}\"\nprintf '%s\\n' '{{\"MAGPIE_API_KEY\":\"sops-stdout-sentinel\"}}'\nexit 0\n",
+                marker.display()
+            ),
+        )?;
+        fs::set_permissions(&sops_path, fs::Permissions::from_mode(0o755))?;
+        _path_guard = PathRestore::prepend(&bin_dir)?;
+    }
+
+    let configured: ProfileConfig = serde_json::from_value(json!({
+        "magpie_url": format!("{url}/v1"),
+        "env_file_path": env_file,
+        "sops_bundle_path": sops_bundle,
+        "op_secret_refs": {
+            "MAGPIE_API_KEY": MANAGED_REF,
+            "GEMINI_API_KEY": "op://WRRVault/itemWRRMagpie/credential"
+        }
+    }))?;
+    let stored = secrets_with_fields(
+        configured.clone(),
+        vec![field(
+            "credential",
+            "credential",
+            "CONCEALED",
+            json!("other-key-secret-sentinel"),
+        )],
+    );
+    assert_rejected_before_charge(
+        &dir,
+        &configured,
+        &stored,
+        &requests,
+        &[
+            MANAGED_VAULT,
+            MANAGED_ITEM,
+            "other-key-secret-sentinel",
+            "env-file-secret-sentinel",
+            "sops-secret-sentinel",
+            "sops-stdout-sentinel",
+            "ambient-env-secret-sentinel",
+        ],
+    )
+    .await?;
+    assert!(!marker.exists(), "strict resolution invoked sops");
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_op_ref_for_names_keeps_existing_credential_and_concealed_fallback() -> Result<()>
+{
+    let configured = profile_with_ref(
+        "https://gateway.example.invalid/v1",
+        "op://WRRVault/itemWRRMagpie/missing-field",
+    )?;
+    let stored = secrets_with_fields(
+        configured,
+        vec![
+            field("credential", "credential", "CONCEALED", json!("legacy-credential-value")),
+            field("other_hidden", "Other Hidden", "CONCEALED", json!("other-hidden-value")),
+        ],
+    );
+    assert_eq!(
+        stored.get_op_ref_for_names(&["MAGPIE_API_KEY"]).await?,
+        "legacy-credential-value"
+    );
+
+    let configured = profile_with_ref(
+        "https://gateway.example.invalid/v1",
+        "op://WRRVault/itemWRRMagpie/missing-field",
+    )?;
+    let stored = secrets_with_fields(
+        configured,
+        vec![field(
+            "first_hidden",
+            "First Hidden",
+            "CONCEALED",
+            json!("first-concealed-value"),
+        )],
+    );
+    assert_eq!(
+        stored.get_op_ref_for_names(&["MAGPIE_API_KEY"]).await?,
+        "first-concealed-value"
+    );
+
+    let configured =
+        profile_with_ref("https://gateway.example.invalid/v1", "op://WRRVault/itemWRRMagpie")?;
+    let stored = secrets_with_fields(
+        configured,
+        vec![field(
+            "credential",
+            "credential",
+            "CONCEALED",
+            json!("missing-suffix-credential"),
+        )],
+    );
+    assert_eq!(
+        stored.get_op_ref_for_names(&["MAGPIE_API_KEY"]).await?,
+        "missing-suffix-credential"
+    );
+    Ok(())
+}

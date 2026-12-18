@@ -1,5 +1,7 @@
 mod evidence;
 #[cfg(test)]
+mod gateway_tests;
+#[cfg(test)]
 mod library_tests;
 mod replies;
 mod roles;
@@ -16,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
+use wrr::profile::ProfileConfig;
+use wrr::secrets::SecretStore;
 use wrr::session::{acquire_file_lock, atomic_write_bytes, cache_root};
 
 #[derive(clap::Args, Debug)]
@@ -318,6 +322,21 @@ impl Run {
         role: Role,
         answer: Option<Value>,
     ) -> Result<()> {
+        let profile = wrr::profile::load_profile();
+        let secrets = SecretStore::with_profile(profile.clone());
+        self.request_with(dir, grant, role, answer, &profile, &secrets)
+            .await
+    }
+
+    async fn request_with(
+        &mut self,
+        dir: &Path,
+        grant: &Grant,
+        role: Role,
+        answer: Option<Value>,
+        profile: &ProfileConfig,
+        secrets: &SecretStore,
+    ) -> Result<()> {
         ensure!(grant.allow_models, "model use disabled");
         let host = answer.is_some();
         let (ticket, response) = if let Some(value) = answer {
@@ -328,10 +347,13 @@ impl Run {
             ensure!(self.handoff.is_none(), "waiting for host");
             let payload = role.request(self, grant)?;
             let requested = role.model(grant);
-            if !std::env::var("MAGPIE_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
-                self.receipts.push(json!({"event":"not_configured","role":role,"requested":requested,"at":Local::now()}));
-                bail!("Magpie not configured");
-            }
+            let gateway = match roles::Gateway::resolve(profile, secrets).await {
+                Ok(gateway) => gateway,
+                Err(error) => {
+                    self.receipts.push(json!({"event":"not_configured","role":role,"requested":requested,"at":Local::now()}));
+                    bail!("{error}");
+                }
+            };
             self.charge(grant)?;
             let ticket = uuid();
             self.in_flight = Some(ticket.clone());
@@ -344,7 +366,7 @@ impl Run {
                 self.receipts.pop();
                 return Err(error);
             }
-            let result = roles::call(role, payload, &ticket).await?;
+            let result = roles::call(role, payload, &ticket, &gateway).await?;
             (ticket, result)
         };
         self.authorize(dir)?;
