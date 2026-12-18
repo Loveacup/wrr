@@ -935,6 +935,581 @@ async fn strict_managed_resolution_does_not_fall_back_to_other_keys_env_file_or_
     Ok(())
 }
 
+fn planner_body(content: &str) -> Value {
+    json!({
+        "model": "h200/qwen",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"content": content}
+        }]
+    })
+}
+
+async fn scripted_gateway(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+    spawn(move |request| match request.path.as_str() {
+        "/v1/chat/completions" => {
+            let body = queue.lock().unwrap().pop_front().unwrap_or_else(|| {
+                planner_body(
+                    &json!({"action":"finish","findings":[],"gaps":["stub exhausted"]})
+                        .to_string(),
+                )
+            });
+            (200, vec![], body.to_string())
+        }
+        "/v1/systemone" => (200, vec![], decision_response()),
+        _ => (404, vec![], "{}".into()),
+    })
+    .await
+}
+
+fn gateway_drive(configured: &ProfileConfig, stored: &SecretStore) -> Drive {
+    Drive {
+        gateway: Some((configured.clone(), stored.clone())),
+        ..Drive::default()
+    }
+}
+
+#[tokio::test]
+async fn malformed_planner_reply_replans_within_budget_and_delivers() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-private-reply-sentinel-6b2f";
+    let replies = vec![
+        planner_body(&json!({"action":"search","source":"doc","query":"public"}).to_string()),
+        planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+        planner_body(
+            &json!({"action":"read","source":"doc","start":1,"end":1,"reason":sentinel})
+                .to_string(),
+        ),
+        planner_body(
+            &json!({"action":"finish","findings":[{
+                "claim":"public line one",
+                "conditions":"documented",
+                "support":[{"reference":"doc@1-1","quote":"public line one"}],
+                "counterexamples":[]
+            }],"gaps":[]})
+            .to_string(),
+        ),
+    ];
+    let (url, requests) = scripted_gateway(replies).await;
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, _grant) = fixture(&dir, None, 8)?;
+
+    for expected in ["search", "read"] {
+        let mut drive = gateway_drive(&configured, &stored);
+        let plan = run.step(&dir, "plan", &mut drive).await?;
+        assert_eq!(plan["action"], expected);
+        let done = run.step(&dir, expected, &mut Drive::default()).await?;
+        assert!(done["terminal"].is_null());
+    }
+    assert_eq!(run.spent, 4);
+    assert!(run.actions.iter().all(|entry| entry.get("rejected").is_none()));
+
+    let mut drive = gateway_drive(&configured, &stored);
+    let plan = run.step(&dir, "plan", &mut drive).await?;
+    assert_eq!(plan["action"], "finish");
+    assert!(run.stopped.is_none());
+    // Four planner attempts (the malformed 3rd plus one retry) and two actions.
+    assert_eq!(run.spent, 6);
+    let rejected: Vec<_> = run
+        .actions
+        .iter()
+        .filter(|action| action["rejected"] == "plan")
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    let gap = rejected[0]["gap"]
+        .as_str()
+        .context("missing plan gap")?
+        .to_owned();
+    assert!(gap.contains("unknown_field"), "unexpected gap: {gap}");
+    assert!(!gap.contains(sentinel));
+
+    let finished = run.step(&dir, "finish", &mut Drive::default()).await?;
+    assert_eq!(finished["terminal"], "delivered");
+    let status = run.status(&run.authorize(&dir)?)?;
+    assert_eq!(status["outcome"], "delivered");
+    assert_eq!(status["spent"], 6);
+    let delivery = &status["delivery"];
+    assert_eq!(delivery["findings"][0]["support"][0]["reference"], "doc@1-1");
+    assert_eq!(delivery["findings"][0]["support"][0]["quote"], "public line one");
+    assert_eq!(delivery["gaps"], json!([]));
+    assert_eq!(
+        run.authorize(&dir)?.inspect(&run, "doc@1-1")?["text"],
+        "public line one"
+    );
+
+    let planner_calls: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(planner_calls.len(), 4);
+    let retry_context: Value = serde_json::from_str(
+        planner_calls[3].body["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(retry_context["remaining_actions"], 2);
+    let feedback = retry_context["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["rejected"] == "plan")
+        .context("missing rejection feedback")?;
+    assert_eq!(feedback["gap"], gap.as_str());
+    assert!(!planner_calls[3].body.to_string().contains(sentinel));
+
+    let tickets: Vec<_> = run
+        .receipts
+        .iter()
+        .filter(|receipt| {
+            receipt["event"] == "request" && receipt["role"] == "planner"
+        })
+        .map(|receipt| receipt["ticket"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tickets.len(), 4);
+    let third = &tickets[2];
+    assert!(run
+        .receipts
+        .iter()
+        .filter(|receipt| receipt["event"] == "completed")
+        .all(|receipt| receipt["ticket"] != *third));
+    let rejected_receipt = run
+        .receipts
+        .iter()
+        .find(|receipt| receipt["event"] == "plan_rejected" && receipt["ticket"] == *third)
+        .context("missing plan_rejected receipt")?;
+    assert_eq!(rejected_receipt["category"], "unknown_field");
+    assert!(rejected_receipt.get("field").is_none());
+    assert_eq!(rejected_receipt["host"], false);
+    assert_eq!(rejected_receipt["served"], "h200/qwen");
+    let completed: Vec<_> = run
+        .receipts
+        .iter()
+        .filter(|receipt| receipt["event"] == "completed")
+        .collect();
+    assert_eq!(completed.len(), 3);
+    assert!(completed.iter().any(|receipt| receipt["ticket"] == *tickets[3]));
+    let state = serde_json::to_string(&run)?;
+    let receipts = serde_json::to_string(&run.receipts)?;
+    for text in [&state, &receipts] {
+        assert!(!text.contains(sentinel));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn normal_planned_research_still_delivers_and_cites() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let replies = vec![
+        planner_body(&json!({"action":"search","source":"doc","query":"public"}).to_string()),
+        planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+        planner_body(
+            &json!({"action":"finish","findings":[{
+                "claim":"public line one",
+                "conditions":"documented",
+                "support":[{"reference":"doc@1-1","quote":"public line one"}],
+                "counterexamples":[]
+            }],"gaps":[]})
+            .to_string(),
+        ),
+    ];
+    let (url, requests) = scripted_gateway(replies).await;
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, _grant) = fixture(&dir, None, 8)?;
+
+    for expected in ["search", "read", "finish"] {
+        let mut drive = gateway_drive(&configured, &stored);
+        let plan = run.step(&dir, "plan", &mut drive).await?;
+        assert_eq!(plan["action"], expected);
+        let done = run.step(&dir, expected, &mut Drive::default()).await?;
+        if expected == "finish" {
+            assert_eq!(done["terminal"], "delivered");
+        } else {
+            assert!(done["terminal"].is_null());
+        }
+    }
+    assert_eq!(run.spent, 5);
+    assert!(run.actions.iter().all(|entry| entry.get("rejected").is_none()));
+    let status = run.status(&run.authorize(&dir)?)?;
+    assert_eq!(status["outcome"], "delivered");
+    assert_eq!(status["spent"], 5);
+    assert_eq!(status["delivery"]["findings"][0]["claim"], "public line one");
+    assert_eq!(
+        run.authorize(&dir)?.inspect(&run, "doc@1-1")?["text"],
+        "public line one"
+    );
+    let planner_calls: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .cloned()
+        .collect();
+    assert_eq!(planner_calls.len(), 3);
+    let mut remaining = Vec::new();
+    for call in &planner_calls {
+        let context: Value =
+            serde_json::from_str(call.body["messages"][1]["content"].as_str().unwrap())?;
+        remaining.push(context["remaining_actions"].as_u64().unwrap());
+    }
+    assert_eq!(remaining, vec![7, 5, 3]);
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "completed")
+            .count(),
+        3
+    );
+    assert!(run
+        .receipts
+        .iter()
+        .all(|receipt| receipt["event"] != "plan_rejected"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_planner_cases_are_strict_and_sanitized() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-private-case-sentinel-4d81";
+    let valid_finish = json!({"action":"finish","findings":[],"gaps":["no verified evidence"]})
+        .to_string();
+    let cases: Vec<(Value, &str, Option<&str>)> = vec![
+        (
+            planner_body(&json!({"action": format!("unknown-{sentinel}")}).to_string()),
+            "unknown_action",
+            Some("action"),
+        ),
+        (
+            planner_body(&json!({"action":"read","source":"doc","start":1}).to_string()),
+            "missing_field",
+            Some("end"),
+        ),
+        (
+            planner_body(
+                &json!({"action":"read","source":"doc","start":sentinel,"end":1}).to_string(),
+            ),
+            "invalid_type",
+            Some("start"),
+        ),
+        (
+            planner_body(
+                &json!({"action":"read","source":"doc","start":-1,"end":1}).to_string(),
+            ),
+            "invalid_value",
+            Some("start"),
+        ),
+        (
+            planner_body(
+                &json!({"action":"read","source":"doc","start":1,"end":1,"extra":sentinel})
+                    .to_string(),
+            ),
+            "unknown_field",
+            None,
+        ),
+        (
+            planner_body(
+                &json!({"action":"search","source":"doc","query":[sentinel]}).to_string(),
+            ),
+            "invalid_type",
+            Some("query"),
+        ),
+        (
+            planner_body(
+                &json!({"action":"finish","findings":[{
+                    "claim":"c","conditions":"c",
+                    "support":[{"reference":"doc@1-1","quote":[sentinel]}],
+                    "counterexamples":[]
+                }],"gaps":[]})
+                .to_string(),
+            ),
+            "invalid_type",
+            Some("findings[].support[].quote"),
+        ),
+        (
+            planner_body(&format!("not json {sentinel}")),
+            "invalid_json",
+            None,
+        ),
+        (
+            json!({
+                "model": "h200/qwen",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": null}
+                }]
+            }),
+            "missing_plan",
+            None,
+        ),
+    ];
+    for (malformed, category, field) in cases {
+        let (url, requests) =
+            scripted_gateway(vec![malformed, planner_body(&valid_finish)]).await;
+        let configured = profile(&format!("{url}/v1"))?;
+        let stored = secrets(configured.clone());
+        let (_, mut run, _grant) = fixture(&dir, None, 5)?;
+        let mut drive = gateway_drive(&configured, &stored);
+        let plan = run.step(&dir, "plan", &mut drive).await?;
+        assert_eq!(plan["action"], "finish", "category {category}");
+        assert!(run.stopped.is_none(), "category {category}");
+        assert_eq!(run.spent, 2, "category {category}");
+        assert!(run.pending.is_some(), "category {category}");
+        assert_eq!(run.actions.len(), 1, "category {category}");
+        assert_eq!(run.actions[0]["rejected"], "plan");
+        let gap = run.actions[0]["gap"].as_str().unwrap();
+        assert!(gap.contains(category), "category {category}: {gap}");
+        if let Some(field) = field {
+            assert!(gap.contains(field), "field {field}: {gap}");
+        }
+        let state = serde_json::to_string(&run)?;
+        let receipts = serde_json::to_string(&run.receipts)?;
+        for text in [&state, &receipts, &run.actions[0].to_string()] {
+            assert!(!text.contains(sentinel), "leaked sentinel for {category}");
+        }
+        {
+            let captured = requests.lock().unwrap();
+            assert_eq!(captured.len(), 2, "category {category}");
+            let second: Value = serde_json::from_str(
+                captured[1].body["messages"][1]["content"].as_str().unwrap(),
+            )?;
+            assert_eq!(second["history"][0]["rejected"], "plan");
+            assert!(!captured[1].body.to_string().contains(sentinel));
+        }
+        let rejected = run
+            .receipts
+            .iter()
+            .find(|receipt| receipt["event"] == "plan_rejected")
+            .context("missing plan_rejected receipt")?;
+        assert_eq!(rejected["category"], category);
+        assert_eq!(rejected["field"].as_str(), field);
+        run.step(&dir, "finish", &mut Drive::default()).await?;
+        let status = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(status["outcome"], "unresolved");
+        assert_eq!(status["delivery"]["gaps"], json!(["no verified evidence"]));
+        assert_eq!(run.actions.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_citations_and_unverified_judgments_are_not_accepted() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-unverified-quote-sentinel-91c7";
+    let valid_finish = json!({"action":"finish","findings":[{
+        "claim":"public line one",
+        "conditions":"documented",
+        "support":[{"reference":"doc@1-1","quote":"public line one"}],
+        "counterexamples":[]
+    }],"gaps":[]})
+    .to_string();
+    for bad_finish in [
+        json!({"action":"finish","findings":[{
+            "claim":"c","conditions":"c",
+            "support":[{"reference":"doc@1-1","quote":sentinel}],
+            "counterexamples":[]
+        }],"gaps":[]}),
+        json!({"action":"finish","findings":[{
+            "claim":"c","conditions":"c",
+            "support":[{"reference":"doc@1-2","quote":"public line one"}],
+            "counterexamples":[]
+        }],"gaps":[]}),
+    ] {
+        let replies = vec![
+            planner_body(&json!({"action":"search","source":"doc","query":"public"}).to_string()),
+            planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+            planner_body(&bad_finish.to_string()),
+            planner_body(&valid_finish),
+        ];
+        let (url, _) = scripted_gateway(replies).await;
+        let configured = profile(&format!("{url}/v1"))?;
+        let stored = secrets(configured.clone());
+        let (_, mut run, _grant) = fixture(&dir, None, 8)?;
+        for expected in ["search", "read"] {
+            let mut drive = gateway_drive(&configured, &stored);
+            assert_eq!(
+                run.step(&dir, "plan", &mut drive).await?["action"],
+                expected
+            );
+            run.step(&dir, expected, &mut Drive::default()).await?;
+        }
+        let mut drive = gateway_drive(&configured, &stored);
+        assert_eq!(run.step(&dir, "plan", &mut drive).await?["action"], "finish");
+        let rejected = run.step(&dir, "finish", &mut Drive::default()).await?;
+        assert!(rejected["terminal"].is_null());
+        assert!(run.delivery.is_none());
+        let entry = run.actions.last().context("missing finish rejection")?;
+        assert_eq!(entry["rejected"], "finish");
+        let gap = entry["gap"].as_str().unwrap();
+        assert!(
+            gap.contains("use only read references and exact quotes up to 800 bytes"),
+            "{gap}"
+        );
+        assert!(!gap.contains(sentinel));
+        let mut drive = gateway_drive(&configured, &stored);
+        assert_eq!(run.step(&dir, "plan", &mut drive).await?["action"], "finish");
+        let finished = run.step(&dir, "finish", &mut Drive::default()).await?;
+        assert_eq!(finished["terminal"], "delivered");
+        assert_eq!(run.spent, 6);
+        let status = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(status["outcome"], "delivered");
+        assert_eq!(
+            run.authorize(&dir)?.inspect(&run, "doc@1-1")?["text"],
+            "public line one"
+        );
+        let state = serde_json::to_string(&run)?;
+        assert!(!state.contains(sentinel));
+    }
+
+    let (_, mut run, grant) = fixture(&dir, None, 4)?;
+    grant.read(&mut run, "doc".into(), 1, 1)?;
+    run.pending = Some(Action::Judge {
+        claim: "c".into(),
+        question: "q".into(),
+        cite: Citation {
+            reference: "doc@1-1".into(),
+            quote: sentinel.into(),
+        },
+        context_refs: vec![],
+    });
+    run.step(&dir, "judge", &mut Drive::default()).await?;
+    assert!(run.pending.is_none());
+    assert!(run.delivery.is_none());
+    let entry = run.actions.last().context("missing judge rejection")?;
+    assert_eq!(entry["rejected"], "judge");
+    assert!(!entry.to_string().contains(sentinel));
+
+    run.pending = Some(Action::Judge {
+        claim: "c".into(),
+        question: "q".into(),
+        cite: Citation {
+            reference: "doc@1-1".into(),
+            quote: "public line one".into(),
+        },
+        context_refs: vec!["doc@2-2".into()],
+    });
+    run.step(&dir, "judge", &mut Drive::default()).await?;
+    assert!(run.pending.is_none());
+    assert_eq!(
+        run.actions.last().context("missing judge rejection")?["rejected"],
+        "judge"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_malformed_plans_stop_at_existing_budget() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let sentinel = "synthetic-repeated-sentinel-e72a";
+    let malformed = json!({"action":"unknown","secret":sentinel}).to_string();
+    let replies = vec![
+        planner_body(&json!({"action":"search","source":"doc","query":"public"}).to_string()),
+        planner_body(&json!({"action":"read","source":"doc","start":1,"end":1}).to_string()),
+        planner_body(&malformed),
+        planner_body(&malformed),
+        planner_body(&malformed),
+    ];
+    let (url, requests) = scripted_gateway(replies).await;
+    let configured = profile(&format!("{url}/v1"))?;
+    let stored = secrets(configured.clone());
+    let (_, mut run, grant) = fixture(&dir, None, 6)?;
+    for expected in ["search", "read"] {
+        let mut drive = gateway_drive(&configured, &stored);
+        assert_eq!(
+            run.step(&dir, "plan", &mut drive).await?["action"],
+            expected
+        );
+        run.step(&dir, expected, &mut Drive::default()).await?;
+    }
+    assert_eq!(run.spent, 4);
+    let mut drive = gateway_drive(&configured, &stored);
+    let result = run.step(&dir, "plan", &mut drive).await?;
+    assert_eq!(result["terminal"], "unresolved");
+    assert!(run.stopped.is_none());
+    assert!(run.pending.is_none());
+    assert_eq!(run.spent, 6);
+    let delivery = run.delivery.as_ref().context("missing budget delivery")?;
+    assert_eq!(delivery["findings"], json!([]));
+    assert_eq!(
+        delivery["gaps"][0],
+        "research budget exhausted before a verified conclusion"
+    );
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "budget_exhausted")
+            .count(),
+        1
+    );
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "request" && receipt["role"] == "planner")
+            .count(),
+        4
+    );
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "completed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt["event"] == "plan_rejected")
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path == "/v1/chat/completions")
+            .count(),
+        4
+    );
+    assert_eq!(
+        Role::Planner
+            .request(&run, &grant)
+            .unwrap_err()
+            .to_string(),
+        "research budget exhausted"
+    );
+    let status = run.status(&run.authorize(&dir)?)?;
+    assert_eq!(status["outcome"], "partial");
+    assert_eq!(status["spent"], 6);
+    assert_eq!(
+        status["delivery"]["gaps"][0],
+        "research budget exhausted before a verified conclusion"
+    );
+    assert_eq!(status["partial"]["evidence"][0]["reference"], "doc@1-1");
+    let state = serde_json::to_string(&run)?;
+    assert!(!state.contains(sentinel));
+    let rejected: Vec<_> = run
+        .actions
+        .iter()
+        .filter(|action| action["rejected"] == "plan")
+        .collect();
+    assert_eq!(rejected.len(), 2);
+    for entry in rejected {
+        assert!(entry["gap"].as_str().unwrap().contains("unknown_action"));
+        assert!(!entry.to_string().contains(sentinel));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn legacy_op_ref_for_names_keeps_existing_credential_and_concealed_fallback() -> Result<()>
 {

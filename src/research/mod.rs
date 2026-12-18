@@ -333,78 +333,108 @@ impl Run {
         dir: &Path,
         grant: &Grant,
         role: Role,
-        answer: Option<Value>,
+        mut answer: Option<Value>,
         profile: &ProfileConfig,
         secrets: &SecretStore,
     ) -> Result<()> {
         ensure!(grant.allow_models, "model use disabled");
-        let host = answer.is_some();
-        let (ticket, response) = if let Some(value) = answer {
-            let handoff = self.handoff.as_ref().context("no pending handoff")?;
-            ensure!(handoff.accepted && handoff.role == role, "wrong role");
-            (handoff.ticket.clone(), roles::host_answer(value))
-        } else {
-            ensure!(self.handoff.is_none(), "waiting for host");
-            let payload = role.request(self, grant)?;
-            let requested = role.model(grant);
-            let gateway = match roles::Gateway::resolve(profile, secrets).await {
-                Ok(gateway) => gateway,
-                Err(error) => {
-                    self.receipts.push(json!({"event":"not_configured","role":role,"requested":requested,"at":Local::now()}));
-                    bail!("{error}");
-                }
-            };
-            self.charge(grant)?;
-            let ticket = uuid();
-            self.in_flight = Some(ticket.clone());
-            self.receipts.push(json!({"event":"request","ticket":ticket,"role":role,"requested":role.model(grant),"at":Local::now(),"input_sha256":hash(&serde_json::to_vec(&payload)?)}));
-            self.save(dir)?;
-            if let Err(error) = self.recheck_replies(dir, grant) {
-                // Nothing was sent. Release the reservation before drive saves the stop.
-                self.in_flight = None;
-                self.spent -= 1;
-                self.receipts.pop();
-                return Err(error);
-            }
-            let result = roles::call(role, payload, &ticket, &gateway).await?;
-            (ticket, result)
-        };
-        self.authorize(dir)?;
-        self.in_flight = None;
-        match response {
-            Response::Stop(reason) => {
-                self.receipts
-                    .push(json!({"event":"stop","ticket":ticket,"role":role,"reason":reason}));
-                bail!("{reason}");
-            }
-            Response::Temporary(reason) if !host => {
-                self.receipts.push(json!({"event":"handoff_requested","role":role,"ticket":ticket,"reason":reason}));
-                self.handoff = Some(Handoff {
-                    role,
-                    ticket,
-                    accepted: false,
-                });
-            }
-            Response::Temporary(_) => bail!("host did not complete the requested role"),
-            Response::Answer(data) => {
-                let answer = roles::decode(role, &data, grant, host)?;
-                match role {
-                    Role::Planner => {
-                        self.pending = Some(
-                            serde_json::from_value(answer).context("invalid planning action")?,
-                        )
+        loop {
+            let host = answer.is_some();
+            let (ticket, response) = if let Some(value) = answer.take() {
+                let handoff = self.handoff.as_ref().context("no pending handoff")?;
+                ensure!(handoff.accepted && handoff.role == role, "wrong role");
+                (handoff.ticket.clone(), roles::host_answer(value))
+            } else {
+                ensure!(self.handoff.is_none(), "waiting for host");
+                let payload = role.request(self, grant)?;
+                let requested = role.model(grant);
+                let gateway = match roles::Gateway::resolve(profile, secrets).await {
+                    Ok(gateway) => gateway,
+                    Err(error) => {
+                        self.receipts.push(json!({"event":"not_configured","role":role,"requested":requested,"at":Local::now()}));
+                        bail!("{error}");
                     }
+                };
+                self.charge(grant)?;
+                let ticket = uuid();
+                self.in_flight = Some(ticket.clone());
+                self.receipts.push(json!({"event":"request","ticket":ticket,"role":role,"requested":role.model(grant),"at":Local::now(),"input_sha256":hash(&serde_json::to_vec(&payload)?)}));
+                self.save(dir)?;
+                if let Err(error) = self.recheck_replies(dir, grant) {
+                    // Nothing was sent. Release the reservation before drive saves the stop.
+                    self.in_flight = None;
+                    self.spent -= 1;
+                    self.receipts.pop();
+                    return Err(error);
+                }
+                let result = roles::call(role, payload, &ticket, &gateway).await?;
+                (ticket, result)
+            };
+            self.authorize(dir)?;
+            self.in_flight = None;
+            match response {
+                Response::Stop(reason) => {
+                    self.receipts
+                        .push(json!({"event":"stop","ticket":ticket,"role":role,"reason":reason}));
+                    bail!("{reason}");
+                }
+                Response::Temporary(reason) if !host => {
+                    self.receipts.push(json!({"event":"handoff_requested","role":role,"ticket":ticket,"reason":reason}));
+                    self.handoff = Some(Handoff {
+                        role,
+                        ticket,
+                        accepted: false,
+                    });
+                    return Ok(());
+                }
+                Response::Temporary(_) => bail!("host did not complete the requested role"),
+                Response::Answer(data) => match role {
+                    Role::Planner => match roles::decode_planner(&data, grant, host)? {
+                        roles::PlanOutcome::Action(action) => {
+                            self.pending = Some(action);
+                            self.receipts.push(json!({"event":"completed","role":role,"ticket":ticket,"host":host,"served":data["model"],"at":Local::now()}));
+                            self.handoff = None;
+                            return Ok(());
+                        }
+                        roles::PlanOutcome::Rejected(issue) => {
+                            let mut receipt = json!({
+                                "event": "plan_rejected",
+                                "role": role,
+                                "ticket": ticket,
+                                "host": host,
+                                "served": data["model"],
+                                "category": issue.category,
+                                "at": Local::now(),
+                            });
+                            if let Some(field) = issue.field {
+                                receipt["field"] = json!(field);
+                            }
+                            self.receipts.push(receipt);
+                            if host {
+                                bail!("{}", issue.feedback());
+                            }
+                            // Record only the sanitized classification in planner-visible history and
+                            // retry within the existing budget. The malformed reply is never an action.
+                            self.reject_proposal("plan", &issue.feedback());
+                            self.pending = None;
+                            if self.spent >= grant.budget {
+                                // Let step record the existing budget-exhaustion gap.
+                                return Ok(());
+                            }
+                        }
+                    },
                     Role::Decision => {
+                        let answer = roles::decode_decision(&data)?;
                         self.actions.push(
                             json!({"action":self.pending.take(),"result":answer,"ticket":ticket}),
                         );
+                        self.receipts.push(json!({"event":"completed","role":role,"ticket":ticket,"host":host,"served":data["model"],"at":Local::now()}));
+                        self.handoff = None;
+                        return Ok(());
                     }
-                }
-                self.receipts.push(json!({"event":"completed","role":role,"ticket":ticket,"host":host,"served":data["model"],"at":Local::now()}));
-                self.handoff = None;
+                },
             }
         }
-        Ok(())
     }
 
     fn reject_proposal(&mut self, action: &str, reason: &str) {
@@ -517,6 +547,16 @@ impl Run {
             "plan" => {
                 if drive.local {
                     self.pending = Some(drive.manual.take().context("missing local read")?);
+                } else if let Some((profile, secrets)) = take_gateway(drive) {
+                    self.request_with(
+                        dir,
+                        &grant,
+                        Role::Planner,
+                        drive.answer.take(),
+                        &profile,
+                        &secrets,
+                    )
+                    .await?;
                 } else {
                     self.request(dir, &grant, Role::Planner, drive.answer.take())
                         .await?;
@@ -621,6 +661,20 @@ struct Drive {
     manual: Option<Action>,
     answer: Option<Value>,
     cancel: bool,
+    #[cfg(test)]
+    gateway: Option<(ProfileConfig, SecretStore)>,
+}
+
+fn take_gateway(drive: &mut Drive) -> Option<(ProfileConfig, SecretStore)> {
+    #[cfg(test)]
+    {
+        drive.gateway.take()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = drive;
+        None
+    }
 }
 
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
