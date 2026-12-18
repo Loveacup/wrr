@@ -14,6 +14,8 @@ pub(in crate::research) struct Library {
     read: Vec<PathBuf>,
     #[serde(default)]
     disclose: Vec<PathBuf>,
+    #[serde(default)]
+    attributions: BTreeMap<String, Attribution>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +108,7 @@ impl Library {
             collection: self.collection.clone(),
             path,
             origin: None,
+            attribution: self.attributions.get(row.path.to_str()?).cloned(),
             description: "Authorized library snapshot".into(),
             available_at: row.available_at,
             disclose: true,

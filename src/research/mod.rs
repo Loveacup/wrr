@@ -119,6 +119,8 @@ struct Run {
     clock: DateTime<FixedOffset>,
     grant: PathBuf,
     revision: String,
+    #[serde(default = "uuid")]
+    group_key: String,
     profile: Option<PathBuf>,
     had_profile: bool,
     seq: u64,
@@ -185,6 +187,7 @@ impl Run {
             goal,
             clock: Local::now().fixed_offset(),
             revision: hash(&fs::read(&grant)?),
+            group_key: uuid(),
             grant,
             profile,
             had_profile,
@@ -244,6 +247,7 @@ impl Run {
             out["ready"] = json!(true);
         }
         grant.replies.review(self, grant, &mut out)?;
+        grant.summarize_sources(self, &mut out);
         if !out["delivery"].is_null() {
             let outcome = delivery_outcome(&out["delivery"]);
             if outcome != "unresolved" {
@@ -256,7 +260,7 @@ impl Run {
         let mut remaining = 12288;
         let mut omitted = false;
         for (reference, window) in &self.windows {
-            let Some(item) = grant.preview(reference, window)? else {
+            let Some(item) = grant.preview(self, reference, window)? else {
                 continue;
             };
             let size = serde_json::to_vec(&item)?.len() + 1;
@@ -1002,11 +1006,19 @@ mod tests {
         assert_eq!(status["outcome"], "delivered");
         assert_eq!(status["as_of"], cutoff);
         assert_eq!(status["clock"], ctx["clock"]);
+        assert_eq!(
+            status["source_counts"][0],
+            json!({"findings":[0],"known":0,"independent":0,"unknown":true})
+        );
         for (reference, window) in &run.windows {
             let original = grant.inspect(&run, reference)?;
             assert_eq!(original["as_of"], cutoff);
             assert_eq!(original["clock"], ctx["clock"]);
             assert_eq!(original["text"], ctx["evidence"][reference]);
+            assert!(original.get("path").is_none());
+            for field in ["group", "version", "published_at", "updated_at"] {
+                assert!(original[field].is_null());
+            }
             let source = &policy["sources"][&window.source];
             assert_eq!(
                 ctx["sources"][&window.source]["available_at"],
@@ -1207,6 +1219,140 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_attribution_does_not_echo_private_values() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("grant");
+        fs::write(&path,json!({"owner":"lab","expires":"2099-01-01T00:00:00Z","budget":3,
+            "sources":{"doc":{"path":dir.join("doc"),"collection":"lab","description":"test","disclose":true,
+            "available_at":"2020-01-01T00:00:00Z","attribution":{"independent":"private-source"}}}}).to_string())?;
+        let run = Run::new(uuid(), "test".into(), path)?;
+        let error = run
+            .authorize(&dir)
+            .err()
+            .context("malformed grant accepted")?;
+        assert!(!format!("{error:#}").contains("private-source"));
+        Ok(())
+    }
+
+    #[test]
+    fn source_counts_combine_repeated_claims_only_in_the_same_scope() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("grant");
+        let mut sources = json!({});
+        for alias in ["a", "b", "c"] {
+            fs::write(dir.join(alias), "works")?;
+            sources[alias] = json!({"path":dir.join(alias),"collection":"lab","description":"test","disclose":true,
+                "available_at":"2020-01-01T00:00:00Z","attribution":{"source":alias,"independent":true,"disclose":["group","independent"]}});
+        }
+        fs::write(
+            &path,
+            json!({"owner":"lab","expires":"2099-01-01T00:00:00Z","budget":3,"sources":sources})
+                .to_string(),
+        )?;
+        let mut run = Run::new(uuid(), "test".into(), path)?;
+        let grant = run.authorize(&dir)?;
+        for alias in ["a", "b", "c"] {
+            run.source_action(
+                &grant,
+                Action::Read {
+                    source: alias.into(),
+                    start: 1,
+                    end: 1,
+                },
+                true,
+            )?;
+        }
+        let findings = [
+            ("offline", "a"),
+            ("online", "c"),
+            ("offline", "b"),
+            ("offline", "a"),
+        ]
+        .into_iter()
+        .map(|(condition, alias)| Finding {
+            claim: "works".into(),
+            conditions: condition.into(),
+            support: vec![Citation {
+                reference: format!("{alias}@1-1"),
+                quote: "works".into(),
+            }],
+            counterexamples: vec![],
+        })
+        .collect();
+        run.finish(&grant, findings, vec![])?;
+        assert_eq!(
+            run.status(&grant)?["source_counts"],
+            json!([
+            {"findings":[0,2,3],"known":2,"independent":2,"unknown":false},
+            {"findings":[1],"known":1,"independent":1,"unknown":false}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identical_reply_corrections_preserve_each_verified_version() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let path = dir.join("grant");
+        let replies = dir.join("replies");
+        let at = "2020-01-01T00:00:00Z";
+        let mut sources = json!({});
+        let mut items = Vec::new();
+        for (alias, group) in [
+            ("base", "A"),
+            ("copy", "A"),
+            ("update", "A"),
+            ("field", "B"),
+        ] {
+            fs::write(
+                dir.join(alias),
+                if alias == "base" { "works" } else { "fails" },
+            )?;
+            sources[alias] = json!({"path":dir.join(alias),"collection":"lab","description":"test","disclose":true,
+                "available_at":at,"attribution":{"source":group,"independent":true,"disclose":["group","independent"]}});
+            if alias != "base" {
+                items.push(json!({"excerpt":"correction","at":at,"conditions":"offline","kind":{"fact":{
+                    "source":alias,"start":1,"end":1,"quote":"fails","counter_to":{"claim":"works","conditions":"offline"}}}}));
+            }
+        }
+        fs::write(
+            &path,
+            json!({"owner":"lab","expires":"2099-01-01T00:00:00Z","budget":4,"sources":sources,
+            "reply_review":{"collection":"lab","version":"A","path":replies}})
+            .to_string(),
+        )?;
+        let mut run = Run::new(uuid(), "test".into(), path)?;
+        let grant = run.authorize(&dir)?;
+        for alias in ["base", "copy", "update", "field"] {
+            run.source_action(
+                &grant,
+                Action::Read {
+                    source: alias.into(),
+                    start: 1,
+                    end: 1,
+                },
+                true,
+            )?;
+        }
+        run.finish(&grant,serde_json::from_value(json!([{"claim":"works","conditions":"offline","support":[{"reference":"base@1-1","quote":"works"}],"counterexamples":[]}]))?,vec![])?;
+        let base = run.status(&grant)?;
+        fs::write(&replies,json!([{"owner":"lab","goal":"test","version":"A","disclose":true,"available_at":at,"items":items}]).to_string())?;
+        let updated = run.status(&run.authorize(&dir)?)?;
+        assert_eq!(updated["source_counts"][0]["independent"], 2);
+        assert_eq!(
+            updated["delivery"]["findings"][0]["counterexamples"],
+            json!([
+            {"reference":"copy@1-1","quote":"fails"},{"reference":"update@1-1","quote":"fails"},{"reference":"field@1-1","quote":"fails"}])
+        );
+        assert_eq!(updated["outcome"], "partial");
+        fs::write(&replies, "[]")?;
+        assert_eq!(run.status(&run.authorize(&dir)?)?, base);
         Ok(())
     }
 

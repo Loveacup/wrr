@@ -46,11 +46,68 @@ pub(super) struct Source {
     collection: String,
     pub(super) path: PathBuf,
     origin: Option<String>,
+    attribution: Option<Attribution>,
     description: String,
     available_at: DateTime<FixedOffset>,
     disclose: bool,
     #[serde(skip)]
     snapshot: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Disclosure {
+    Group,
+    Independent,
+    PublishedAt,
+    UpdatedAt,
+    Version,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attribution {
+    source: Option<String>,
+    published_at: Option<DateTime<FixedOffset>>,
+    updated_at: Option<DateTime<FixedOffset>>,
+    version: Option<String>,
+    #[serde(default)]
+    independent: bool,
+    #[serde(default)]
+    disclose: Vec<Disclosure>,
+}
+
+#[derive(Serialize)]
+struct Group {
+    id: String,
+    independent: bool,
+}
+
+impl Source {
+    fn group(&self, run: &Run) -> Option<Group> {
+        use ring::hmac;
+        let (source, independent) = self.approved_source()?;
+        // The public session ID would allow dictionary guesses of private source names.
+        let key = hmac::Key::new(hmac::HMAC_SHA256, run.group_key.as_bytes());
+        let tag = hmac::sign(&key, source.as_bytes());
+        let id = Uuid::from_slice(&tag.as_ref()[..16]).unwrap();
+        Some(Group {
+            id: id.to_string(),
+            independent,
+        })
+    }
+
+    fn approved_source(&self) -> Option<(&str, bool)> {
+        let info = self.attribution.as_ref()?;
+        let source = info.source.as_deref()?.trim();
+        if source.is_empty() || !info.disclose.contains(&Disclosure::Group) {
+            return None;
+        }
+        Some((
+            source,
+            info.independent && info.disclose.contains(&Disclosure::Independent),
+        ))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,7 +127,14 @@ impl Grant {
             path == run.grant && hash(&bytes) == run.revision,
             "grant changed or revoked"
         );
-        let mut grant: Self = serde_json::from_slice(&bytes).context("invalid research grant")?;
+        // Serde's diagnostics can quote private identifiers and undisclosed values.
+        let mut grant: Self = serde_json::from_slice(&bytes).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid research grant at line {} column {}",
+                err.line(),
+                err.column()
+            )
+        })?;
         ensure!(
             !grant.owner.trim().is_empty() && grant.expires > Utc::now(),
             "expired grant"
@@ -142,6 +206,17 @@ impl Grant {
             .origin
             .as_deref()
             .unwrap_or(&window.snapshot)
+    }
+
+    // A reply may repeat a quote across distinct authorized versions. Keep each version
+    // for inspection. Legacy reply deduplication is never used as a source count.
+    pub fn reply_key<'a>(&'a self, window: &'a Window) -> (bool, &'a str) {
+        let source = &self.sources[&window.source];
+        if source.approved_source().is_some() {
+            (true, &window.source)
+        } else {
+            (false, self.origin(window))
+        }
     }
 
     pub fn source_info(&self, id: &str) -> Value {
@@ -251,7 +326,7 @@ impl Grant {
             && self.excerpt(window)?.contains(&cite.quote))
     }
 
-    pub fn preview(&self, reference: &str, window: &Window) -> Result<Option<Value>> {
+    pub fn preview(&self, run: &Run, reference: &str, window: &Window) -> Result<Option<Value>> {
         let original = self.excerpt(window)?;
         let text = original.trim();
         if text.is_empty() {
@@ -259,10 +334,12 @@ impl Grant {
         }
         let quote = &text[..text.floor_char_boundary(800)];
         let src = &self.sources[&window.source];
-        Ok(Some(
-            json!({"reference":reference,"quote":quote,"truncated":quote.len()<text.len(),
-            "source":window.source,"collection":src.collection,"available_at":src.available_at}),
-        ))
+        let mut preview = json!({"reference":reference,"quote":quote,"truncated":quote.len()<text.len(),
+            "source":window.source,"collection":src.collection,"available_at":src.available_at});
+        if let Some(group) = src.group(run) {
+            preview["group"] = json!(group);
+        }
+        Ok(Some(preview))
     }
 
     pub fn include_cutoff(&self, run: &Run, out: &mut Value) {
@@ -272,11 +349,78 @@ impl Grant {
         }
     }
 
+    // Project the current, reviewed delivery without changing its size, hash or saved state.
+    pub fn summarize_sources(&self, run: &Run, out: &mut Value) {
+        let Some(findings) = out["delivery"]["findings"].as_array() else {
+            return;
+        };
+        if findings.is_empty() {
+            return;
+        }
+        #[derive(Default)]
+        struct Scope {
+            findings: Vec<usize>,
+            known: BTreeMap<String, bool>,
+            unknown: bool,
+        }
+        let mut groups = BTreeMap::new();
+        let mut indices = BTreeMap::new();
+        let mut scopes = Vec::new();
+        for (index, finding) in findings.iter().enumerate() {
+            let key = (
+                finding["claim"].as_str().unwrap(),
+                finding["conditions"].as_str().unwrap(),
+            );
+            let position = indices.entry(key).or_insert_with(|| {
+                scopes.push(Scope::default());
+                scopes.len() - 1
+            });
+            let scope = &mut scopes[*position];
+            scope.findings.push(index);
+            for side in ["support", "counterexamples"] {
+                for cite in finding[side].as_array().unwrap() {
+                    let reference = cite["reference"].as_str().unwrap();
+                    let group = groups
+                        .entry(reference)
+                        .or_insert_with(|| self.sources[&run.windows[reference].source].group(run));
+                    if let Some(group) = group {
+                        *scope.known.entry(group.id.clone()).or_default() |= group.independent;
+                    } else {
+                        scope.unknown = true;
+                    }
+                }
+            }
+        }
+        out["source_groups"] = json!(groups);
+        out["source_counts"] = scopes.into_iter().map(|scope| {
+            let independent = scope.known.values().filter(|v| **v).count();
+            json!({"findings":scope.findings,"known":scope.known.len(),"independent":independent,"unknown":scope.unknown})
+        }).collect();
+    }
+
     pub fn inspect(&self, run: &Run, reference: &str) -> Result<Value> {
         let window = run.windows.get(reference).context("unknown reference")?;
         let src = &self.sources[&window.source];
-        let mut out = json!({"reference":reference,"window":window,"collection":src.collection,"path":src.path,
+        let mut out = json!({"reference":reference,"window":window,"collection":src.collection,
             "available_at":src.available_at,"text":self.excerpt(window)?});
+        out["group"] = json!(src.group(run));
+        if let Some(info) = &src.attribution {
+            for (field, permission, time) in [
+                ("published_at", Disclosure::PublishedAt, info.published_at),
+                ("updated_at", Disclosure::UpdatedAt, info.updated_at),
+            ] {
+                if info.disclose.contains(&permission)
+                    && time.is_some_and(|t| t <= src.available_at)
+                {
+                    out[field] = json!(time);
+                }
+            }
+            if info.disclose.contains(&Disclosure::Version)
+                && info.version.as_ref().is_some_and(|v| !v.trim().is_empty())
+            {
+                out["version"] = json!(info.version);
+            }
+        }
         self.include_cutoff(run, &mut out);
         Ok(out)
     }

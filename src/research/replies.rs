@@ -224,7 +224,7 @@ impl Material {
         if !originals.is_empty() {
             context["known_originals"] = json!({
                 "by_origin": originals.into_values().collect::<Vec<_>>(),
-                "guidance": "Each group is one original. Keys point to verified evidence windows. True flags a possible counterexample. Check the claim and conditions against the text. Reuse citations, investigate remaining gaps and exceptions, and recheck when needed."
+                "guidance": "These are lookup groups only. Never infer independence from them. Keys point to verified evidence windows. True flags a possible counterexample. Check the claim and conditions against the text. Reuse citations, investigate remaining gaps and exceptions, and recheck when needed."
             });
         }
     }
@@ -301,7 +301,7 @@ impl Material {
                     }
                     let window = &run.windows[&cite.reference];
                     if !originals.insert((
-                        grant.origin(window),
+                        grant.reply_key(window),
                         quote,
                         json!(counter_to).to_string(),
                     )) {
@@ -318,7 +318,7 @@ impl Material {
                             let cited = |key: &str| -> Result<bool> {
                                 for c in finding[key].as_array().unwrap() {
                                     let original = &run.windows[c["reference"].as_str().unwrap()];
-                                    if grant.origin(original) != grant.origin(window) {
+                                    if grant.reply_key(original) != grant.reply_key(window) {
                                         continue;
                                     }
                                     if c["quote"] == *quote {

@@ -128,7 +128,26 @@ Read `status ID` with the original grant after an interruption. A successful pro
 
 When a delivery exceeds 12,288 bytes, `delivery.omitted` signals that some inline quotes were replaced by `quote_bytes`. Run `cite ID REFERENCE` for the corresponding support or counterexample and take the UTF-8 byte range `[start, end)` of its decoded `text`. Claims, conditions and gaps stay intact. If this still exceeds the limit, the planner must reduce the proposal. For an oversized reply review, check `reply_review.original_delivery` alongside `changes` and `items` before relying on the original findings.
 
+**Migration for research callers.** Both grant modes now omit `cite.path`. Callers that opened that absolute host path must instead use the delivered `reference` with `research --grant GRANT cite ID REFERENCE` and read `text`, `window.start`, `window.end` and `window.snapshot`. This rechecks access without charging an action. `window.source` remains the approved alias or session handle. Keep aliases safe for disclosure. Original text is returned verbatim and can itself contain paths. Ordinary `query` and `open` are unchanged.
+
 With an explicit grant cutoff, the result, `status` and `cite` include top-level `as_of` and the original session `clock`. Source snapshots must be available by the earlier of the two. `cite.available_at` describes snapshot availability only. Check the original text for event and publication dates. A recent reprint can describe an old event. If the relevant date is unknown, leave it unknown.
+
+**Optional source attribution.** Only the grant owner can declare a common original or independent observation. Put the following object under `sources.ALIAS.attribution` for a file, or in `library.attributions` keyed by the exact relative snapshot path from the approved map, such as `public/report.md`. Both library permissions still apply. Use a single attribution only when it covers the whole snapshot. Leave ambiguous or mixed material unattributed.
+
+```json
+{
+  "source": "owner-private-observation-key",
+  "independent": true,
+  "published_at": "2022-01-03T00:00:00Z",
+  "updated_at": "2024-04-30T00:00:00Z",
+  "version": "2.1",
+  "disclose": ["group", "independent", "published_at", "updated_at", "version"]
+}
+```
+
+Reuse the same nonblank `source` across copies, revisions and corrections. Assign distinct keys to genuinely separate observations. `group` permits a session-local opaque ID only. The raw key stays private. Include `independent` in `disclose` and set it to `true` only for owner-confirmed independent evidence. A false output flag means independence is unconfirmed. Omitted permissions default to none. `cite` returns each listed date or business version only when supplied. Dates use RFC 3339 and must fall on or before snapshot availability. An absent field means unknown. Keep version labels safe for disclosure. No attribution fields are added to model requests. Changing the grant requires a new session.
+
+For delivered findings, match `status.source_groups[reference]` to `cite.group`. A partial preview can also show `group`. A null or missing group carries no vote, including for old grants with `origin`. `status.source_counts` lists zero-based `findings` indices sharing an exact claim and conditions. `known` counts distinct approved groups across support and counterexamples together. `independent` counts the subset with at least one explicit attestation in those citations. `unknown` flags any ungrouped citation. These numbers measure sources across both sides of a question. Read the individual quotes and counterexamples before drawing a conclusion. Counts never clear gaps or determine the outcome.
 
 Without findings, `partial.evidence` contains exact previews of authorized reads with collection and availability dates. Search hits alone do not qualify. `partial.assessments` preserves completed judgments with their original questions and scores. Neither establishes a conclusion. `partial.unresolved_goal` keeps the open question. Use `cite ID REFERENCE` to expand a preview or counterexample and `audit ID` to find additional references when `omitted` is true. Status and citation reads recheck access without spending actions or resuming the task.
 

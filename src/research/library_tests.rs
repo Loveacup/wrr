@@ -102,6 +102,308 @@ async fn search(run: &mut Run, dir: &Path) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn file_attribution() -> Result<()> {
+    attributed_delivery(false, false).await
+}
+
+#[tokio::test]
+#[ignore = "requires built binary, isolated QMD CLI and profile"]
+async fn library_attribution() -> Result<()> {
+    attributed_delivery(true, true).await
+}
+
+#[tokio::test]
+#[ignore = "requires built binary and isolated profile"]
+async fn file_attribution_cli() -> Result<()> {
+    attributed_delivery(false, true).await
+}
+
+async fn discovered_ids(run: &mut Run, dir: &Path) -> Result<Vec<String>> {
+    let result = search(run, dir).await?;
+    let mut ids = vec![String::new(); 6];
+    for hit in result["hits"].as_array().unwrap() {
+        ids[hit["line"].as_u64().unwrap() as usize - 1] =
+            hit["source"].as_str().unwrap().to_owned();
+    }
+    Ok(ids)
+}
+
+async fn attributed_delivery(library: bool, cli: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let path = dir.join("grant");
+    let mut policy = json!({"owner":"host","expires":"2099-01-01T00:00:00Z",
+         "as_of":"2024-05-01T00:00:00Z","budget":8,"sources":{}});
+    let rows = [
+        ("public/a.md", DRY),
+        ("public/b.md", "aurora works in dry air"),
+        ("field/c.md", WET),
+        ("field/d.md", DRY),
+        ("field/e.md", DRY),
+        ("field/f.md", DRY),
+    ];
+    if library {
+        let texts: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (_, text))| format!("{}{text}", "\n".repeat(i)))
+            .collect();
+        let indexed: Vec<_> = rows
+            .iter()
+            .zip(&texts)
+            .map(|((name, _), text)| (*name, text.as_str()))
+            .collect();
+        policy["library"] = index(&dir, "a", &indexed)?;
+    }
+    let mut ids = Vec::new();
+    for (i, (name, text)) in rows.iter().enumerate() {
+        let id = format!("doc{i}");
+        if !library {
+            fs::write(dir.join(&id), text)?;
+            policy["sources"][&id] = json!({"path":dir.join(&id),"collection":"a","description":"test",
+                 "origin":"legacy-private","available_at":"2024-05-01T00:00:00Z","disclose":true});
+        }
+        if i < 5 {
+            let attribution = if library {
+                &mut policy["library"]["attributions"][*name]
+            } else {
+                &mut policy["sources"][&id]["attribution"]
+            };
+            *attribution = json!({
+                 "source": (["private-A","private-A","private-A","private-B","private-C"][i]),
+                 "independent":true,"disclose":if i==4 {vec!["group"]} else {vec!["group","independent"]}});
+            if i == 0 {
+                attribution["published_at"] = json!("2020-01-01T00:00:00Z");
+                attribution["updated_at"] = json!("2024-05-01T00:00:01Z");
+                attribution["version"] = json!("undisclosed-v1");
+                attribution["disclose"] =
+                    json!(["group", "independent", "published_at", "updated_at"]);
+            } else if i == 2 {
+                attribution["published_at"] = json!("2019-02-01T00:00:00Z");
+                attribution["updated_at"] = json!("2024-04-01T00:00:00Z");
+                attribution["version"] = json!("revision-2");
+                attribution["disclose"] = json!(["group", "independent", "updated_at", "version"]);
+            } else if i == 3 {
+                attribution["disclose"] = json!([
+                    "group",
+                    "independent",
+                    "published_at",
+                    "updated_at",
+                    "version"
+                ]);
+            }
+        }
+        ids.push(id);
+    }
+    fs::write(&path, policy.to_string())?;
+    let mut task = Run::new(uuid(), "aurora".into(), path.clone())?;
+    if library {
+        ids = discovered_ids(&mut task, &dir).await?;
+    }
+    let mut support = Vec::new();
+    let mut counterexamples = Vec::new();
+    for (i, source) in ids.iter().enumerate() {
+        let start = if library { i + 1 } else { 1 };
+        task.pending = Some(Action::Read {
+            source: source.clone(),
+            start,
+            end: start,
+        });
+        task.step(
+            &dir,
+            "read",
+            &mut Drive {
+                local: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let reference = task.actions.last().unwrap()["result"]["reference"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cite = Citation {
+            reference,
+            quote: rows[i].1.into(),
+        };
+        if i == 2 {
+            counterexamples.push(cite)
+        } else {
+            support.push(cite)
+        }
+    }
+    let partial = task.status(&task.authorize(&dir)?)?;
+    task.pending = Some(Action::Finish {
+        findings: vec![Finding {
+            claim: "works".into(),
+            conditions: "dry".into(),
+            support,
+            counterexamples,
+        }],
+        gaps: vec!["unresolved exception".into()],
+    });
+    task.step(&dir, "finish", &mut Drive::default()).await?;
+    let status = task.status(&task.authorize(&dir)?)?;
+    eprintln!("status {status}");
+    assert_eq!(
+        status["source_counts"][0],
+        json!({"findings":[0],"known":3,"independent":2,"unknown":true})
+    );
+    assert_eq!(status["outcome"], "partial");
+    assert_eq!(status["delivery"]["gaps"], json!(["unresolved exception"]));
+    assert_eq!(status["spent"], if library { 7 } else { 6 });
+    task.save(&dir)?;
+    let restored: Run = serde_json::from_slice(&fs::read(dir.join("state.json"))?)?;
+    let grant = restored.authorize(&dir)?;
+    assert_eq!(restored.status(&grant)?, status);
+    let session = dir.join("research").join(&restored.id);
+    let invoke = |command: &str, reference: Option<&str>| -> Result<std::process::Output> {
+        let output = std::process::Command::new(
+            std::env::var_os("WRR_TEST_BIN").context("set WRR_TEST_BIN")?,
+        )
+        .env_remove("MAGPIE_API_KEY")
+        .env("WRR_CACHE_DIR", &dir)
+        .args(["research", "--grant"])
+        .arg(&path)
+        .args([command, &restored.id])
+        .args(reference)
+        .output()?;
+        eprintln!(
+            "CLI {command} {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    };
+    let reply = |command, reference| -> Result<Value> {
+        let output = invoke(command, reference)?;
+        ensure!(output.status.success(), "CLI failed");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    if cli {
+        fs::create_dir_all(&session)?;
+        restored.save(&session)?;
+        assert_eq!(reply("status", None)?, status);
+    }
+    let finding = &status["delivery"]["findings"][0];
+    let mut groups = Vec::new();
+    for citation in finding["support"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(finding["counterexamples"].as_array().unwrap())
+    {
+        let reference = citation["reference"].as_str().unwrap();
+        let original = grant.inspect(&restored, reference)?;
+        if cli {
+            assert_eq!(reply("cite", Some(reference))?, original);
+        }
+        eprintln!("cite {original}");
+        assert_eq!(original["text"], citation["quote"]);
+        assert!(original.get("path").is_none());
+        assert!(!original.to_string().contains(dir.to_str().unwrap()));
+        assert!(!status.to_string().contains(dir.to_str().unwrap()));
+        let line = if library {
+            ids.iter()
+                .position(|id| original["window"]["source"] == *id)
+                .unwrap()
+                + 1
+        } else {
+            1
+        };
+        assert_eq!(original["window"]["start"], line);
+        assert_eq!(original["window"]["end"], line);
+        assert_eq!(original["group"], status["source_groups"][reference]);
+        let preview = partial["partial"]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["reference"] == reference)
+            .unwrap();
+        assert_eq!(preview["group"], original["group"]);
+        assert_eq!(
+            original["published_at"],
+            if groups.is_empty() {
+                json!("2020-01-01T00:00:00Z")
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            original["updated_at"],
+            if groups.len() == 5 {
+                json!("2024-04-01T00:00:00Z")
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            original["version"],
+            if groups.len() == 5 {
+                json!("revision-2")
+            } else {
+                Value::Null
+            }
+        );
+        assert!(!status.to_string().contains("revision-2"));
+        for hidden in [
+            "private-",
+            "legacy-private",
+            "undisclosed-v1",
+            "2019-02-01",
+            "2024-05-01T00:00:01",
+        ] {
+            assert!(!original.to_string().contains(hidden));
+            assert!(!status.to_string().contains(hidden));
+        }
+        groups.push(original["group"].clone());
+    }
+    assert_eq!(groups.len(), 6);
+    assert!(groups[0]["id"].is_string());
+    assert_eq!(groups[0], groups[1]);
+    assert_eq!(groups[0], groups[5]);
+    assert_ne!(groups[0], groups[2]);
+    assert_eq!(groups[2]["independent"], true);
+    assert_eq!(groups[3]["independent"], false);
+    assert!(groups[4].is_null());
+    let mut fresh = Run::new(uuid(), "aurora".into(), path.clone())?;
+    if library {
+        ids = discovered_ids(&mut fresh, &dir).await?;
+    }
+    let current = fresh.authorize(&dir)?;
+    let read = current.read(&mut fresh, ids[0].clone(), 1, 1)?;
+    assert_ne!(
+        current.inspect(&fresh, read["reference"].as_str().unwrap())?["group"],
+        groups[0]
+    );
+    if cli {
+        assert_eq!(reply("status", None)?, status);
+    }
+    let original = fs::read(&path)?;
+    if library {
+        policy["library"]["attributions"][rows[0].0]["disclose"] = json!([]);
+    } else {
+        policy["sources"][&ids[0]]["attribution"]["disclose"] = json!([]);
+    }
+    fs::write(&path, policy.to_string())?;
+    for revoked in [true, false] {
+        if !revoked {
+            fs::write(&path, &original)?;
+        }
+        assert!(restored.authorize(&dir).is_err());
+        if cli {
+            for reference in status["source_groups"].as_object().unwrap().keys() {
+                let output = invoke("cite", Some(reference))?;
+                assert!(!output.status.success() && output.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("revoked"));
+            }
+            assert!(!invoke("status", None)?.status.success());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated QMD CLI and profile"]
 async fn library_discovery() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -303,6 +605,10 @@ async fn deliver(dir: &Path, grant: PathBuf, wet: bool) -> Result<Run> {
     assert_eq!(
         status["delivery"]["gaps"],
         json!(["Some evidence unavailable"])
+    );
+    assert_eq!(
+        status["source_counts"][0],
+        json!({"findings":[0],"known":0,"independent":0,"unknown":true})
     );
     let finding = &status["delivery"]["findings"][0];
     assert_eq!(finding["support"][0]["quote"], DRY);
