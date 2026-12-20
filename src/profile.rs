@@ -106,6 +106,10 @@ pub struct ProfileConfig {
     /// Also refuses explicit `--remote` and enables Obsidian isolation mode.
     #[serde(default)]
     pub disable_remote_fallback: bool,
+    #[serde(default)]
+    pub research_webhook_url: Option<String>,
+    #[serde(default)]
+    pub research_events_path: Option<String>,
     /// Source IDs hard-blocked from routing, explicit `--sources`, `open` auto-detection, and `doctor`.
     #[serde(default)]
     pub disabled_sources: Vec<String>,
@@ -150,6 +154,8 @@ impl Default for ProfileConfig {
             obsidian_vault_roots: Vec::new(),
             obsidian_query_all_collections: false,
             disable_remote_fallback: false,
+            research_webhook_url: None,
+            research_events_path: None,
             disabled_sources: Vec::new(),
         }
     }
@@ -253,8 +259,12 @@ pub fn validate_profile_file(path: &Path) -> anyhow::Result<ProfileConfig> {
             unknown.join(", ")
         ));
     }
-    let cfg: ProfileConfig = serde_json::from_value(value)
-        .with_context(|| format!("explicit profile {} has invalid field types", path.display()))?;
+    let cfg: ProfileConfig = serde_json::from_value(value).with_context(|| {
+        format!(
+            "explicit profile {} has invalid field types",
+            path.display()
+        )
+    })?;
     for entry in &cfg.disabled_sources {
         if let Err(why) = validate_disabled_source_entry(entry) {
             return Err(anyhow!(

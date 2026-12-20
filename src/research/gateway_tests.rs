@@ -8,6 +8,8 @@ use tokio::net::{TcpListener, TcpStream};
 use wrr::profile::ProfileConfig;
 use wrr::secrets::SecretStore;
 
+#[path = "wave1b.rs"]
+mod wave1b;
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const SYNTHETIC_KEY: &str = "synthetic-managed-magpie-key";
 const MANAGED_VAULT: &str = "WRRVault";

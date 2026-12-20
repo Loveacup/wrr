@@ -3,6 +3,8 @@ mod evidence;
 mod gateway_tests;
 #[cfg(test)]
 mod library_tests;
+mod notify;
+mod progress;
 mod replies;
 mod roles;
 
@@ -84,7 +86,7 @@ enum Action {
         claim: String,
         question: String,
         cite: Citation,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_or_vec")]
         context_refs: Vec<String>,
     },
     Finish {
@@ -99,6 +101,7 @@ struct Finding {
     claim: String,
     conditions: String,
     support: Vec<Citation>,
+    #[serde(default, deserialize_with = "null_or_vec")]
     counterexamples: Vec<Citation>,
 }
 
@@ -130,6 +133,8 @@ struct Run {
     seq: u64,
     last: Value,
     spent: u32,
+    #[serde(default)]
+    budget_limit: u32,
     selection: Value,
     actions: Vec<Value>,
     receipts: Vec<Value>,
@@ -140,6 +145,20 @@ struct Run {
     handoff: Option<Handoff>,
     in_flight: Option<String>,
     stopped: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    notified_event: Option<String>,
+    #[serde(default)]
+    consecutive_plan_rejections: u32,
+    #[serde(default)]
+    consecutive_proposal_rejections: u32,
+    #[serde(default)]
+    consecutive_duplicates: u32,
+    #[serde(default)]
+    consecutive_zero_gain: u32,
+    #[serde(default)]
+    closing_attempted: bool,
     delivery: Option<Value>,
 }
 
@@ -175,8 +194,23 @@ fn judge_verdict(result: &Value) -> &'static str {
     }
 }
 
+fn null_or_vec<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
+fn norm_claim(s: &str) -> String {
+    s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '。'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn judgment_covers(action: &Value, finding: &Finding) -> bool {
-    action["claim"].as_str().map(str::trim) == Some(finding.claim.trim())
+    action["claim"]
+        .as_str()
+        .is_some_and(|s| norm_claim(s) == norm_claim(&finding.claim))
         && finding.support.iter().any(|cite| {
             action["cite"]["reference"].as_str() == Some(cite.reference.as_str())
                 && action["cite"]["quote"].as_str() == Some(cite.quote.as_str())
@@ -209,9 +243,79 @@ fn fits_delivery(run: &Run, grant: &Grant, delivery: &mut Value) -> Result<bool>
         }
     }
     delivery["omitted"] = json!(true);
+    if serde_json::to_vec(delivery)?.len() > DELIVERY_LIMIT
+        && !delivery["findings"].as_array().unwrap().is_empty()
+    {
+        delivery["gaps"].as_array_mut().unwrap().push(json!(
+            "Additional verified findings omitted due to 12288-byte delivery limit"
+        ));
+        while delivery["findings"].as_array_mut().unwrap().pop().is_some() {
+            if serde_json::to_vec(delivery)?.len() <= DELIVERY_LIMIT {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     Ok(serde_json::to_vec(delivery)?.len() <= DELIVERY_LIMIT)
 }
 
+const INVALID_FINDING: &str = "Unverified finding omitted";
+const GAP_ATTRIBUTION_OMITTED: &str = "Unverified attribution omitted";
+
+fn gap_has_unverified_attribution(gap: &str, grant: &Grant) -> bool {
+    static MARKERS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)[@"'“”‘’「」『』《》]|\d+\.\d|\bv\d|(?:version|版本)\s*\d"#)
+            .unwrap()
+    });
+    MARKERS.is_match(gap)
+        || grant.sources.keys().any(|id| {
+            let id = id.to_lowercase();
+            gap.match_indices(&id).any(|(pos, _)| {
+                let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                !gap[..pos].ends_with(word) && !gap[pos + id.len()..].starts_with(word)
+            })
+        })
+}
+
+fn gap_restates_excerpt(gap: &str, excerpt: &str) -> bool {
+    let normalize = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let gap = normalize(gap);
+    let text = normalize(excerpt);
+    if text.is_empty() {
+        return false;
+    }
+    if gap.contains(&text) || (gap.chars().count() >= 6 && text.contains(&gap)) {
+        return true;
+    }
+    gap.char_indices()
+        .zip(gap.char_indices().skip(11))
+        .any(|((a, _), (b, c))| text.contains(&gap[a..b + c.len_utf8()]))
+}
+
+fn sanitize_model_gaps(run: &Run, grant: &Grant, gaps: &mut Vec<String>) -> Result<()> {
+    gaps.retain(|g| !g.trim().is_empty());
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    let excerpts = run
+        .windows
+        .values()
+        .map(|w| grant.excerpt(w))
+        .collect::<Result<Vec<_>>>()?;
+    for gap in gaps {
+        if gap_has_unverified_attribution(&gap.to_lowercase(), grant)
+            || excerpts.iter().any(|text| gap_restates_excerpt(gap, text))
+        {
+            *gap = GAP_ATTRIBUTION_OMITTED.into();
+        }
+    }
+    Ok(())
+}
 impl Run {
     fn new(id: String, goal: String, grant: PathBuf) -> Result<Self> {
         ensure!(
@@ -232,6 +336,7 @@ impl Run {
             seq: 0,
             last: Value::Null,
             spent: 0,
+            budget_limit: 0,
             selection: Value::Null,
             actions: vec![],
             receipts: vec![],
@@ -241,6 +346,13 @@ impl Run {
             handoff: None,
             in_flight: None,
             stopped: None,
+            stop_reason: None,
+            notified_event: None,
+            consecutive_plan_rejections: 0,
+            consecutive_proposal_rejections: 0,
+            consecutive_duplicates: 0,
+            consecutive_zero_gain: 0,
+            closing_attempted: false,
             delivery: None,
         })
     }
@@ -321,8 +433,10 @@ impl Run {
                     .collect()
             })
             .unwrap_or_default();
-        let latest: Vec<Option<usize>> =
-            delivered.iter().map(|finding| self.latest_judgment(finding)).collect();
+        let latest: Vec<Option<usize>> = delivered
+            .iter()
+            .map(|finding| self.latest_judgment(finding))
+            .collect();
         let mut records = Vec::new();
         for index in self.completed_judgment_indices() {
             let entry = &self.actions[index];
@@ -385,7 +499,9 @@ impl Run {
         let mut used = 0usize;
         let mut omitted = false;
         for record in self.judgment_records() {
-            let size = serde_json::to_vec(&record).map(|bytes| bytes.len() + 1).unwrap_or(usize::MAX);
+            let size = serde_json::to_vec(&record)
+                .map(|bytes| bytes.len() + 1)
+                .unwrap_or(usize::MAX);
             if used + size > DELIVERY_LIMIT {
                 omitted = true;
                 break;
@@ -401,6 +517,9 @@ impl Run {
     fn status(&self, grant: &Grant) -> Result<Value> {
         let mut out = json!({"id":self.id,"spent":self.spent});
         grant.include_cutoff(self, &mut out);
+        if let Some(reason) = &self.stop_reason {
+            out["stop_reason"] = json!(reason);
+        }
         if let Some(reason) = &self.stopped {
             out["stopped"] = json!(reason);
         } else if let Some(ticket) = &self.in_flight {
@@ -571,13 +690,16 @@ impl Run {
                     return Err(error);
                 }
                 let result =
-                    roles::call_with_timeout(role, payload, &ticket, &gateway, call.timeout).await?;
+                    roles::call_with_timeout(role, payload, &ticket, &gateway, call.timeout)
+                        .await?;
                 (ticket, result)
             };
             self.authorize(dir)?;
             self.in_flight = None;
             match response {
                 Response::Stop(reason) => {
+                    self.stopped = Some(reason.into());
+                    self.pending = None;
                     self.receipts
                         .push(json!({"event":"stop","ticket":ticket,"role":role,"reason":reason}));
                     bail!("{reason}");
@@ -593,8 +715,9 @@ impl Run {
                 }
                 Response::Temporary(_) => bail!("host did not complete the requested role"),
                 Response::Answer(data) => match role {
-                    Role::Planner => match roles::decode_planner(&data, grant, host)? {
+                    Role::Planner => match roles::decode_planner(&data, grant, host, false)? {
                         roles::PlanOutcome::Action(action) => {
+                            self.consecutive_plan_rejections = 0;
                             self.pending = Some(action);
                             self.receipts.push(json!({"event":"completed","role":role,"ticket":ticket,"host":host,"served":data["model"],"at":Local::now()}));
                             self.handoff = None;
@@ -621,6 +744,13 @@ impl Run {
                             // retry within the existing budget. The malformed reply is never an action.
                             self.reject_proposal("plan", &issue.feedback());
                             self.pending = None;
+                            self.consecutive_plan_rejections += 1;
+                            self.consecutive_duplicates = 0;
+                            self.consecutive_proposal_rejections = 0;
+                            if self.consecutive_plan_rejections >= 3 {
+                                self.stop_reason = Some("no_progress_malformed_plan".into());
+                                return Ok(());
+                            }
                             if self.spent >= grant.budget {
                                 // Let step record the existing budget-exhaustion gap.
                                 return Ok(());
@@ -642,6 +772,12 @@ impl Run {
     }
 
     fn reject_proposal(&mut self, action: &str, reason: &str) {
+        if !matches!(action, "plan" | "duplicate") && !self.closing_attempted {
+            self.consecutive_proposal_rejections += 1;
+            if self.consecutive_proposal_rejections >= 3 {
+                self.stop_reason = Some("no_progress_repeated_rejection".into());
+            }
+        }
         // Let the planner repair its proposal or report the gap. Never feed an unverified claim
         // back as evidence, and never turn an authorization failure into a planning retry.
         self.actions
@@ -662,6 +798,7 @@ impl Run {
         findings: Vec<Finding>,
         mut gaps: Vec<String>,
     ) -> Result<()> {
+        sanitize_model_gaps(self, grant, &mut gaps)?;
         if self.library_gap(grant) && !gaps.iter().any(|g| g == evidence::library::GAP) {
             gaps.push(evidence::library::GAP.into());
         }
@@ -669,39 +806,56 @@ impl Run {
             self.reject_proposal("finish", "no findings or gaps");
             return Ok(());
         }
-        for f in &findings {
-            if f.claim.trim().is_empty() || f.conditions.trim().is_empty() || f.support.is_empty() {
-                self.reject_proposal("finish", "uncited or unqualified finding");
-                return Ok(());
-            }
-            for cite in f.support.iter().chain(&f.counterexamples) {
-                if !grant.verify(self, cite)? {
-                    self.reject_proposal(
-                        "finish",
-                        "use only read references and exact quotes up to 800 bytes",
-                    );
-                    return Ok(());
+        if let Some(reason) = self.stop_reason.as_deref().filter(|r| *r != "budget_exhausted") {
+            gaps.push(format!("Research stopped early ({reason})"));
+        }
+        let mut verified = Vec::new();
+        let mut rejected = None;
+        for f in findings {
+            let mut issue = None;
+            if norm_claim(&f.claim).is_empty()
+                || f.conditions.trim().is_empty()
+                || f.support.is_empty()
+            {
+                issue = Some("uncited or unqualified finding");
+            } else {
+                for cite in f.support.iter().chain(&f.counterexamples) {
+                    if !grant.verify(self, cite)? {
+                        issue = Some("use only read references and exact quotes up to 800 bytes");
+                        break;
+                    }
                 }
             }
+            if let Some(reason) = issue.or_else(|| self.judgment_issue(grant, &f)) {
+                if !self.closing_attempted {
+                    self.reject_proposal("finish", reason);
+                    return Ok(());
+                }
+                rejected = Some(reason);
+            } else {
+                verified.push(f);
+            }
         }
-        for f in &findings {
-            if let Some(reason) = self.judgment_issue(grant, f) {
+        if let Some(reason) = rejected {
+            if verified.is_empty() && gaps.is_empty() {
                 self.reject_proposal("finish", reason);
                 return Ok(());
             }
+            gaps.push(INVALID_FINDING.into());
         }
-        let mut delivery = json!({"findings":findings,"gaps":gaps});
+        let mut delivery = json!({"findings":verified,"gaps":gaps});
         if !fits_delivery(self, grant, &mut delivery)? {
             self.reject_proposal("finish", "reduce delivery to 12288 bytes");
             return Ok(());
         }
-        let event = if findings.is_empty() {
+        let count = delivery["findings"].as_array().unwrap().len();
+        let event = if count == 0 {
             "unresolved"
         } else {
             "verified_delivery"
         };
         self.receipts.push(
-            json!({"event":event,"at":Local::now(),"findings":findings.len(),"gaps":gaps.len()}),
+            json!({"event":event,"at":Local::now(),"findings":count,"gaps":delivery["gaps"].as_array().unwrap().len()}),
         );
         self.delivery = Some(delivery);
         Ok(())
@@ -775,13 +929,19 @@ impl Run {
             self.receipts.pop();
             return Err(error);
         }
-        let response =
-            roles::call_with_timeout(Role::Planner, payload, &ticket, &gateway, drive_timeout(drive))
-                .await?;
+        let response = roles::call_with_timeout(
+            Role::Planner,
+            payload,
+            &ticket,
+            &gateway,
+            drive_timeout(drive),
+        )
+        .await?;
         self.authorize(dir)?;
         self.in_flight = None;
         match response {
             Response::Stop(reason) => {
+                self.stopped = Some(reason.into());
                 self.receipts.push(json!({
                     "event": "stop",
                     "ticket": ticket,
@@ -792,26 +952,14 @@ impl Run {
                 bail!("{reason}");
             }
             Response::Temporary(_) => {
-                self.finish_only_receipt(
-                    &ticket,
-                    None,
-                    false,
-                    "temporary_unavailable",
-                    None,
-                );
+                self.finish_only_receipt(&ticket, None, false, "temporary_unavailable", None);
             }
-            Response::Answer(data) => match roles::decode_planner(&data, grant, false) {
+            Response::Answer(data) => match roles::decode_planner(&data, grant, false, true) {
                 Ok(roles::PlanOutcome::Action(Action::Finish { findings, gaps })) => {
                     self.finish(grant, findings, gaps)?;
                     let served = data["model"].as_str();
                     if self.delivery.is_some() {
-                        self.finish_only_receipt(
-                            &ticket,
-                            served,
-                            true,
-                            "finish_accepted",
-                            None,
-                        );
+                        self.finish_only_receipt(&ticket, served, true, "finish_accepted", None);
                     } else {
                         let category = self
                             .actions
@@ -855,6 +1003,16 @@ impl Run {
     }
 
     fn source_action(&mut self, grant: &Grant, action: Action, local: bool) -> Result<()> {
+        self.apply_source_action(grant, action, local, None)
+    }
+
+    fn apply_source_action(
+        &mut self,
+        grant: &Grant,
+        action: Action,
+        local: bool,
+        text: Option<String>,
+    ) -> Result<()> {
         let source = match &action {
             Action::Search { source, .. } | Action::Read { source, .. } => source,
             _ => bail!("invalid source action"),
@@ -867,6 +1025,7 @@ impl Run {
             );
         }
         self.charge(grant)?;
+        let read_text = || text.map_or_else(|| grant.text(source), Ok);
         let result = match &action {
             Action::Search { query, .. } if query.len() > Grant::MAX_QUERY_BYTES => {
                 self.reject_proposal(
@@ -878,9 +1037,9 @@ impl Run {
                 );
                 return Ok(());
             }
-            Action::Search { source, query } => grant.search(source, query)?,
+            Action::Search { query, .. } => Grant::search_text(&read_text()?, query)?,
             Action::Read { source, start, end } => {
-                grant.read(self, source.clone(), *start, *end)?
+                grant.read_text(self, source.clone(), *start, *end, read_text()?)?
             }
             _ => unreachable!(),
         };
@@ -890,6 +1049,7 @@ impl Run {
 
     async fn step(&mut self, dir: &Path, phase: &str, drive: &mut Drive) -> Result<Value> {
         let grant = self.authorize(dir)?;
+        ensure!(self.stopped.is_none(), "session closed");
         ensure!(
             !drive.local || matches!(phase, "cards" | "plan" | "search" | "read"),
             "local inspection cannot run model roles"
@@ -902,6 +1062,7 @@ impl Run {
                 "terminal": self.delivery.as_ref().map(delivery_outcome),
             }));
         }
+        let before = (self.actions.len(), self.windows.len(), self.handles.len());
         let mut selected = None;
         let mut pause = false;
         match phase {
@@ -915,7 +1076,10 @@ impl Run {
                 } else if self.handoff.is_none() && self.spent >= grant.budget {
                     // No charged planner call beyond the original action budget.
                 } else {
-                    self.request_drive(dir, &grant, Role::Planner, drive).await?;
+                    Box::pin(self.request_drive(dir, &grant, Role::Planner, drive)).await?;
+                    if self.block_duplicate() {
+                        selected = Some("plan");
+                    }
                 }
                 if let Some(action) = &self.pending {
                     selected = Some(match action {
@@ -942,7 +1106,7 @@ impl Run {
                         "judgment needs verified references and an exact original quote",
                     );
                 } else {
-                    self.request_drive(dir, &grant, Role::Decision, drive).await?;
+                    Box::pin(self.request_drive(dir, &grant, Role::Decision, drive)).await?;
                 }
             }
             "search" | "read" => {
@@ -963,7 +1127,17 @@ impl Run {
                     };
                     self.actions.push(json!({"action":action,"result":result,"at":Local::now(),"origin":if drive.local {"caller"}else{"planner"}}));
                 } else {
-                    self.source_action(&grant, action, drive.local)?;
+                    ensure!(self.spent < grant.budget, "research budget exhausted");
+                    let text = match &action {
+                        Action::Search { query, .. } if query.len() > Grant::MAX_QUERY_BYTES => {
+                            None
+                        }
+                        Action::Search { source, .. } | Action::Read { source, .. } => {
+                            Some(grant.action_text(source).await?)
+                        }
+                        _ => bail!("invalid source action"),
+                    };
+                    self.apply_source_action(&grant, action, drive.local, text)?;
                 }
                 pause = drive.local;
             }
@@ -975,36 +1149,16 @@ impl Run {
             }
             _ => bail!("unknown durable phase"),
         }
+        if !drive.local && matches!(phase, "search" | "read" | "judge") {
+            self.track_gain(before.0, before.1, before.2);
+        }
         if !drive.local
             && self.delivery.is_none()
             && self.handoff.is_none()
-            && self.spent >= grant.budget
+            && (self.stop_reason.is_some() || self.spent >= grant.budget)
             && !matches!(self.pending, Some(Action::Finish { .. }))
         {
-            // The last planner call may still finish without another charge. Otherwise give one
-            // unpaid finish-only closing turn, then disclose exhaustion with the existing gaps.
-            self.pending = None;
-            let mut gaps: Vec<String> =
-                vec!["research budget exhausted before a verified conclusion".into()];
-            if self.library_gap(&grant) {
-                gaps.push(evidence::library::GAP.into());
-            }
-            if let Some(entry) = self.actions.last().filter(|a| a["rejected"] == "search") {
-                gaps.push(
-                    entry["gap"]
-                        .as_str()
-                        .context("missing search gap")?
-                        .to_owned(),
-                );
-            }
-            if grant.allow_models {
-                self.finish_only_turn(dir, &grant, drive).await?;
-            }
-            if self.delivery.is_none() {
-                self.receipts
-                    .push(json!({"event":"budget_exhausted","at":Local::now()}));
-                self.delivery = Some(json!({"findings":[],"gaps":gaps}));
-            }
+            Box::pin(self.converge(dir, &grant, drive)).await?;
         }
         Ok(
             json!({"action":selected,"waiting":self.handoff.is_some(),"pause":pause,"terminal":self.delivery.as_ref().map(delivery_outcome)}),
@@ -1016,9 +1170,7 @@ fn finish_rejection_category(reason: &str) -> &'static str {
     match reason {
         "no findings or gaps" => "finish_empty",
         "uncited or unqualified finding" => "finish_unqualified",
-        "use only read references and exact quotes up to 800 bytes" => {
-            "finish_unverified_citation"
-        }
+        "use only read references and exact quotes up to 800 bytes" => "finish_unverified_citation",
         "reduce delivery to 12288 bytes" => "finish_too_large",
         FINISH_REQUIRED_JUDGMENT => "finish_judgment_required",
         FINISH_CONFLICT_JUDGMENT => "finish_conflict_judgment_required",
@@ -1127,6 +1279,58 @@ async fn delivered_read(dir: &Path, mut run: Run, action: Action) -> Result<Valu
 }
 
 async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
+    let limit = if drive.cancel {
+        WAIT_LIMIT
+    } else {
+        progress::wall_limit(&run.authorize(dir)?)
+    };
+    let result = tokio::time::timeout(limit, Box::pin(drive_pi(dir, run, &mut drive))).await;
+    Box::pin(settle_drive(dir, run, &drive, result)).await
+}
+
+async fn settle_drive(
+    dir: &Path,
+    run: &mut Run,
+    drive: &Drive,
+    result: Result<Result<()>, tokio::time::error::Elapsed>,
+) -> Result<()> {
+    let error = match result {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    if drive.cancel
+        || run.stopped.is_some()
+        || run.delivery.is_some()
+        || run.handoff.is_some()
+        || !error.is::<tokio::time::error::Elapsed>()
+    {
+        return Err(error);
+    }
+    Box::pin(wall_timeout(dir, run, drive)).await
+}
+
+async fn wall_timeout(dir: &Path, run: &mut Run, drive: &Drive) -> Result<()> {
+    let grant = run.authorize(dir)?;
+    run.stop_reason = Some("wall_timeout".into());
+    if let Some(ticket) = run.in_flight.take() {
+        run.receipts
+            .push(json!({"event":"interrupted","ticket":ticket}));
+    }
+    let result = Box::pin(run.converge(dir, &grant, drive)).await;
+    if let Err(error) = &result {
+        run.stopped = Some(error.to_string());
+    }
+    run.save(dir)?;
+    result
+}
+
+async fn send_pi(pipe: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {
+    tokio::time::timeout(WAIT_LIMIT, pipe.write_all(format!("{value}\n").as_bytes())).await??;
+    Ok(())
+}
+
+async fn drive_pi(dir: &Path, run: &mut Run, drive: &mut Drive) -> Result<()> {
     let runtime = std::env::var_os("WRR_PI_RUNTIME")
         .context("set WRR_PI_RUNTIME to a project containing pi-durable 1.10.0")?;
     let planner = if drive.cancel {
@@ -1150,14 +1354,27 @@ async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
     let mut pipe = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let init = json!({"run":run.id,"database":dir.join("pi.sqlite"),"planner":planner,"instructions":roles::INSTRUCTIONS,"cancel":drive.cancel});
-    pipe.write_all(format!("{init}\n").as_bytes()).await?;
+    send_pi(&mut pipe, &init).await?;
     loop {
         let line = tokio::time::timeout(WAIT_LIMIT, lines.next_line())
             .await??
             .context("Pi session interrupted")?;
         let event: Value = serde_json::from_str(&line)?;
         if event["settled"].is_string() {
-            ensure!(child.wait().await?.success(), "Pi session did not close");
+            drop(pipe);
+            let status = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                child.wait(),
+            )
+            .await
+            {
+                Ok(status) => status?,
+                Err(timeout) => {
+                    child.kill().await?;
+                    return Err(timeout.into());
+                }
+            };
+            ensure!(status.success(), "Pi session did not close");
             return Ok(());
         }
         ensure!(!drive.cancel && event["run"] == run.id, "unexpected Pi run");
@@ -1168,7 +1385,7 @@ async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
                 "unconfirmed action requires reconciliation"
             );
             let phase = event["phase"].as_str().context("missing Pi phase")?;
-            run.last = match run.step(dir, phase, &mut drive).await {
+            run.last = match Box::pin(run.step(dir, phase, drive)).await {
                 Ok(value) => value,
                 Err(error) => {
                     run.stopped = Some(error.to_string());
@@ -1185,11 +1402,11 @@ async fn drive(dir: &Path, run: &mut Run, mut drive: Drive) -> Result<()> {
             {
                 let mut replay = run.last.clone();
                 replay["continue_after_replay"] = json!(true);
-                pipe.write_all(format!("{replay}\n").as_bytes()).await?;
+                send_pi(&mut pipe, &replay).await?;
                 continue;
             }
         }
-        pipe.write_all(format!("{}\n", run.last).as_bytes()).await?;
+        send_pi(&mut pipe, &run.last).await?;
     }
 }
 
@@ -1225,19 +1442,29 @@ pub(super) async fn run(args: Args) -> Result<()> {
     if matches!(args.command, Cancel { .. }) {
         atomic_write_bytes(&cancelled, b"cancelled")?;
     }
-    let _lock = acquire_file_lock(&dir.join("lock"))?;
+    let _lock = if matches!(args.command, Status { .. } | Cancel { .. }) {
+        wrr::session::acquire_file_lock_timeout(&dir.join("lock"))?
+    } else {
+        acquire_file_lock(&dir.join("lock"))?
+    };
     let load =
         || -> Result<Run> { Ok(serde_json::from_slice(&fs::read(dir.join("state.json"))?)?) };
     if matches!(args.command, Cancel { .. }) {
-        drive(
+        let mut run = load()?;
+        ensure!(run.id == id, "session scope mismatch");
+        let result = Box::pin(drive(
             &dir,
-            &mut load()?,
+            &mut run,
             Drive {
                 cancel: true,
                 ..Drive::default()
             },
-        )
-        .await?;
+        ))
+        .await;
+        let settings = notify::Settings::load(&run);
+        let budget = run.budget_limit;
+        Box::pin(notify::emit(&dir, &mut run, budget, &settings)).await;
+        result?;
         println!("{}", json!({"id":id,"cancelled":true}));
         return Ok(());
     }
@@ -1264,6 +1491,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         }
     }
     let grant = run.authorize(&dir)?;
+    run.budget_limit = grant.budget;
     let mut output = None;
     let mut mode = Drive::default();
     let mut execute = true;
@@ -1347,7 +1575,12 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 "session not parked for local inspection"
             );
         }
-        drive(&dir, &mut run, mode).await?;
+        let result = Box::pin(drive(&dir, &mut run, mode)).await;
+        if run.delivery.is_some() || run.stopped.is_some() || run.handoff.is_some() {
+            let settings = notify::Settings::load(&run);
+            Box::pin(notify::emit(&dir, &mut run, grant.budget, &settings)).await;
+        }
+        result?;
         if manual && run.stopped.is_none() {
             let entry = run.actions.last().context("missing action")?;
             output = Some(json!({"id":id,"result":entry.get("result").unwrap_or(entry)}));
@@ -2036,12 +2269,11 @@ mod tests {
             }
         }
         assert_eq!(closing_requests.lock().unwrap().len(), 1);
-        let (url, exhausted_requests) = super::gateway_tests::scripted_gateway(vec![
-            super::gateway_tests::planner_body(
+        let (url, exhausted_requests) =
+            super::gateway_tests::scripted_gateway(vec![super::gateway_tests::planner_body(
                 &json!({"secret":"synthetic-exhausted-closing"}).to_string(),
-            ),
-        ])
-        .await;
+            )])
+            .await;
         let configured = super::gateway_tests::profile(&format!("{url}/v1"))?;
         let stored = super::gateway_tests::secrets(configured.clone());
         let mut exhausted = new_run()?;

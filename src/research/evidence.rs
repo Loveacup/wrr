@@ -41,6 +41,12 @@ pub(super) struct Grant {
     pub as_of: Option<DateTime<FixedOffset>>,
     pub budget: u32,
     #[serde(default)]
+    pub max_wall_secs: Option<u64>,
+    #[serde(default)]
+    pub channel_catalog: bool,
+    #[serde(default)]
+    pub allowed_channels: Option<Vec<String>>,
+    #[serde(default)]
     pub allow_models: bool,
     #[serde(default)]
     pub decision_policy: DecisionPolicy,
@@ -259,30 +265,63 @@ impl Grant {
         )
     }
 
-    fn text(&self, source: &str) -> Result<String> {
-        let src = self.sources.get(source).context("source not authorized")?;
-        let mut text = String::new();
-        const LIMIT: u64 = 4 * 1024 * 1024;
-        fs::File::open(&src.path)?
-            .take(LIMIT + 1)
-            .read_to_string(&mut text)?;
-        ensure!(text.len() <= LIMIT as usize, "source exceeds 4 MiB");
+    fn start_text(
+        &self,
+        source: &str,
+        send: impl FnOnce(Result<String>) + Send + 'static,
+    ) -> Result<()> {
+        let path = self
+            .sources
+            .get(source)
+            .context("source not authorized")?
+            .path
+            .clone();
         #[cfg(test)]
         if self.library.is_some() {
-            super::library_tests::record_read(&src.path);
+            super::library_tests::record_read(&path);
         }
-        Ok(text)
+        std::thread::Builder::new().spawn(move || {
+            let read = || -> Result<String> {
+                const LIMIT: u64 = 4 * 1024 * 1024;
+                let mut text = String::new();
+                fs::File::open(path)?
+                    .take(LIMIT + 1)
+                    .read_to_string(&mut text)?;
+                ensure!(text.len() <= LIMIT as usize, "source exceeds 4 MiB");
+                Ok(text)
+            };
+            send(read());
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn text(&self, source: &str) -> Result<String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.start_text(source, move |result| {
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(WAIT_LIMIT)
+            .context("research read timed out")?
+    }
+
+    pub(super) async fn action_text(&self, source: &str) -> Result<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.start_text(source, move |result| {
+            let _ = tx.send(result);
+        })?;
+        tokio::time::timeout(WAIT_LIMIT, rx)
+            .await
+            .context("research read timed out")??
     }
 
     pub(super) const MAX_QUERY_BYTES: usize = 256;
 
-    pub fn search(&self, source: &str, query: &str) -> Result<Value> {
+    pub(super) fn search_text(text: &str, query: &str) -> Result<Value> {
         ensure!(
             !query.trim().is_empty() && query.len() <= Self::MAX_QUERY_BYTES,
             "invalid search term"
         );
         let needle = query.to_lowercase();
-        let text = self.text(source)?;
         let mut hits = text
             .lines()
             .enumerate()
@@ -294,8 +333,20 @@ impl Grant {
         )
     }
 
+    #[cfg(test)]
     pub fn read(&self, run: &mut Run, source: String, start: usize, end: usize) -> Result<Value> {
         let text = self.text(&source)?;
+        self.read_text(run, source, start, end, text)
+    }
+
+    pub(super) fn read_text(
+        &self,
+        run: &mut Run,
+        source: String,
+        start: usize,
+        end: usize,
+        text: String,
+    ) -> Result<Value> {
         let snapshot = hash(text.as_bytes());
         if let Some(expected) = &self.sources[&source].snapshot {
             ensure!(

@@ -147,7 +147,7 @@ impl Role {
                 } else {
                     INSTRUCTIONS
                 };
-                json!({"model":grant.planner,"messages":[{"role":"system","content":instructions},{"role":"user","content":context.to_string()}],"response_format":{"type":"json_object"},"stream":false})
+                return planner_payload(grant, instructions, context);
             }
             Self::Decision => {
                 let mut context = json!({"goal":run.goal,"clock":run.clock,"as_of":grant.as_of});
@@ -193,9 +193,67 @@ const CLOSING_INSTRUCTIONS: &str = r#"You are WRR's specialized researcher on a 
 {"action":"finish","findings":[{"claim":"...","conditions":"...","support":[{"reference":"read reference","quote":"exact substring"}],"counterexamples":[]}],"gaps":["..."]} (counterexamples use the same citation format; include contrary evidence, do not omit conflicting results. Empty findings require explicit gaps. Use only verified read references and exact quotes; report unsupported or conflicting claims as unresolved gaps. A finding with counterexamples or under decision_policy=required may be delivered only when judgments or history already contains an accepted group/decision judgment for its exact claim and a support citation; otherwise report it as an unresolved gap.)
 Return only necessary facts in the user's language."#;
 
+const PLANNER_REPLY_RULE: &str = r#"Always include a top-level action, even after judge. Example: {"action":"finish","findings":[],"gaps":["Scope unresolved"]}. Gaps describe uncertainty only. Never include source IDs, references, versions, quotations or restatements of evidence in gaps."#;
+const BUDGET_ONLY_FINISH: &str = "Only finish fits. Include supported findings with exact citations. Report unsupported or conflicting claims as unresolved gaps.";
+const BUDGET_ONE_LEFT: &str = "One search, read or judgment fits before a single free finish-only turn. You may also finish now.";
+
+fn planner_payload(grant: &Grant, instructions: &str, mut context: Value) -> Result<Value> {
+    let mut payload = json!({"model":grant.planner,"messages":[{"role":"system","content":format!("{instructions}\n{PLANNER_REPLY_RULE}")},{"role":"user"}],"response_format":{"type":"json_object"},"stream":false});
+    loop {
+        payload["messages"][1]["content"] = Value::String(context.to_string());
+        if serde_json::to_vec(&payload)?.len() <= 131072 {
+            return Ok(payload);
+        }
+        let history = context["history"].as_array_mut().unwrap();
+        let Some(index) = history
+            .iter()
+            .take(history.len().saturating_sub(2))
+            .position(|entry| entry.get("rejected").is_some())
+        else {
+            bail!("model context limit exceeded");
+        };
+        history.remove(index);
+        if context.get("gaps").is_some() {
+            context["gaps"] = history_gaps(&context["history"]);
+        }
+    }
+}
+
+fn history_gaps(history: &Value) -> Value {
+    Value::Array(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("gap")
+                    .or_else(|| entry["result"].get("gap"))
+                    .filter(|v| v.is_string())
+                    .cloned()
+            })
+            .collect(),
+    )
+}
+
 fn planner_context(run: &Run, grant: &Grant, closing: bool) -> Result<Value> {
     let mut context = json!({"goal":run.goal,"clock":run.clock,"as_of":grant.as_of});
     context["sources"] = grant.catalog();
+    if grant.channel_catalog {
+        let profile = match &run.profile {
+            Some(path) if run.had_profile || path.exists() => {
+                wrr::profile::validate_profile_file(path)?
+            }
+            _ => ProfileConfig::default(),
+        };
+        context["channel_catalog"] = json!(wrr::sources::build_dynamic_channel_catalog(
+            &profile,
+            &cache_root(),
+            grant.allowed_channels.as_deref(),
+            false,
+            chrono::Utc::now().timestamp_millis() as u128
+        ));
+    }
     context["decision_policy"] = json!(grant.decision_policy.as_str());
     let judgments = run.planning_judgments();
     if !judgments.is_empty() {
@@ -215,19 +273,12 @@ fn planner_context(run: &Run, grant: &Grant, closing: bool) -> Result<Value> {
     );
     if closing {
         context["unresolved_goal"] = json!(run.goal);
-        context["gaps"] = json!(run
-            .actions
-            .iter()
-            .filter_map(|entry| {
-                entry["gap"]
-                    .as_str()
-                    .or_else(|| entry["result"]["gap"].as_str())
-            })
-            .collect::<Vec<_>>());
+        context["stop_reason"] = json!(run.stop_reason);
         context["cards"] = run.selection["guidance"].clone();
         context["history"] = json!(run.actions);
+        context["gaps"] = history_gaps(&context["history"]);
         context["remaining_actions"] = json!(0);
-        context["budget_rule"] = json!("Only finish fits. Include supported findings with exact citations. Report unsupported or conflicting claims as unresolved gaps.");
+        context["budget_rule"] = json!(BUDGET_ONLY_FINISH);
         context["finish_only"] = json!("The research budget is exhausted. This is the single finish-only closing turn: only {\"action\":\"finish\",...} is accepted. No search, read or judge action is available or will be executed. Return verified findings with exact citations and conditions, or report unsupported or conflicting claims as unresolved gaps.");
     } else {
         grant.replies.guide_planner(run, grant, &mut context);
@@ -238,8 +289,8 @@ fn planner_context(run: &Run, grant: &Grant, closing: bool) -> Result<Value> {
             .saturating_sub(run.spent + u32::from(run.handoff.is_none()));
         context["remaining_actions"] = json!(remaining);
         context["budget_rule"] = json!(match remaining {
-            0 => "Only finish fits. Include supported findings with exact citations. Report unsupported or conflicting claims as unresolved gaps.",
-            1 => "One search, read or judgment fits, but it leaves no planning turn to deliver findings. Finish now at zero cost to preserve supported findings, exact citations and unresolved gaps.",
+            0 => BUDGET_ONLY_FINISH,
+            1 => BUDGET_ONE_LEFT,
             _ => "Each search, read or judgment consumes one action and the next planning turn costs another. Finish costs zero. For judgment, optionally include context_refs with other read references needed to assess scope or contrary evidence.",
         });
     }
@@ -249,12 +300,7 @@ fn planner_context(run: &Run, grant: &Grant, closing: bool) -> Result<Value> {
 pub(super) fn closing_request(run: &Run, grant: &Grant) -> Result<Value> {
     ensure!(grant.allow_models, "model use disabled");
     let context = planner_context(run, grant, true)?;
-    let payload = json!({"model":grant.planner,"messages":[{"role":"system","content":CLOSING_INSTRUCTIONS},{"role":"user","content":context.to_string()}],"response_format":{"type":"json_object"},"stream":false});
-    ensure!(
-        serde_json::to_vec(&payload)?.len() <= 131072,
-        "model context limit exceeded"
-    );
-    Ok(payload)
+    planner_payload(grant, CLOSING_INSTRUCTIONS, context)
 }
 
 pub(super) enum Response {
@@ -383,6 +429,11 @@ impl PlanIssue {
     }
 
     pub(super) fn feedback(&self) -> String {
+        if (self.category, self.field) == ("missing_field", Some("action")) {
+            return format!(
+                "invalid planning action (missing_field at action); {PLANNER_REPLY_RULE}"
+            );
+        }
         match self.field {
             Some(field) => format!(
                 "invalid planning action ({} at {}); return one JSON object for search, read, judge or finish using only its allowed keys and integer line numbers",
@@ -401,7 +452,12 @@ pub(super) enum PlanOutcome {
     Rejected(PlanIssue),
 }
 
-pub(super) fn decode_planner(data: &Value, grant: &Grant, host: bool) -> Result<PlanOutcome> {
+pub(super) fn decode_planner(
+    data: &Value,
+    grant: &Grant,
+    host: bool,
+    closing: bool,
+) -> Result<PlanOutcome> {
     let model = data["model"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -413,17 +469,39 @@ pub(super) fn decode_planner(data: &Value, grant: &Grant, host: bool) -> Result<
         "planning stopped"
     );
     let Some(content) = choice["message"]["content"].as_str() else {
-        return Ok(PlanOutcome::Rejected(PlanIssue::new(
-            "missing_plan",
-            None,
-        )));
+        return Ok(PlanOutcome::Rejected(PlanIssue::new("missing_plan", None)));
     };
-    let Ok(value) = serde_json::from_str::<Value>(content) else {
-        return Ok(PlanOutcome::Rejected(PlanIssue::new(
-            "invalid_json",
-            None,
-        )));
+    let content = content.trim();
+    let content = content
+        .strip_suffix("```")
+        .and_then(|body| body.split_once('\n'))
+        .filter(|(tag, body)| matches!(tag.trim_end(), "```" | "```json") && body.ends_with('\n'))
+        .map_or(content, |(_, body)| body);
+    let Ok(mut value) = serde_json::from_str::<Value>(content) else {
+        return Ok(PlanOutcome::Rejected(PlanIssue::new("invalid_json", None)));
     };
+    if closing
+        && value
+            .as_object()
+            .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "findings" | "gaps")))
+    {
+        value["action"] = json!("finish");
+    }
+    if value["action"] == "finish" && value["findings"].as_array().is_some_and(|a| !a.is_empty()) {
+        if value["gaps"].is_null() {
+            value["gaps"] = json!([]);
+        }
+        if closing {
+            let items = value["findings"].as_array_mut().unwrap();
+            let count = items.len();
+            items.retain(|item| check_finding(item).is_ok());
+            if count != items.len() {
+                if let Some(gaps) = value["gaps"].as_array_mut() {
+                    gaps.push(json!(super::INVALID_FINDING));
+                }
+            }
+        }
+    }
     Ok(match parse_action(&value) {
         Ok(action) => PlanOutcome::Action(action),
         Err(issue) => PlanOutcome::Rejected(issue),
@@ -512,7 +590,7 @@ fn classify_action(value: &Value) -> Result<(), PlanIssue> {
                 "cite.reference",
                 "cite.quote",
             )?;
-            if let Some(refs) = object.get("context_refs") {
+            if let Some(refs) = object.get("context_refs").filter(|v| !v.is_null()) {
                 for item in array(refs, "context_refs")? {
                     if !item.is_string() {
                         return Err(PlanIssue::new("invalid_type", Some("context_refs")));
@@ -635,10 +713,10 @@ fn check_finding(value: &Value) -> Result<(), PlanIssue> {
             "findings[].support[].quote",
         )?;
     }
-    for item in array(
-        required(object, "counterexamples", "findings[].counterexamples")?,
-        "findings[].counterexamples",
-    )? {
+    let Some(counterexamples) = object.get("counterexamples").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    for item in array(counterexamples, "findings[].counterexamples")? {
         citation(
             item,
             "findings[].counterexamples[]",

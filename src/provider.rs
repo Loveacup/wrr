@@ -397,6 +397,22 @@ pub fn dynamic_channel_labels(provider: &str, channel: &str) -> [ChannelLabel; 4
     ]
 }
 
+/// An advisory snapshot. Never participate in the registry's writer lock or migration.
+pub fn load_provider_runtime_readonly(
+    cache_dir: &std::path::Path,
+) -> HashMap<String, ProviderRuntime> {
+    let mut map: HashMap<String, ProviderRuntime> =
+        std::fs::read(cache_dir.join("provider_runtime.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+    for runtime in map.values_mut() {
+        runtime.config =
+            crate::sources::SourceRegistry::breaker_config(&runtime.accounting.last_fault);
+    }
+    map
+}
+
 pub fn runtime_map() -> HashMap<String, ProviderRuntime> {
     HashMap::new()
 }

@@ -459,6 +459,7 @@ impl SecretStore {
 
         let op_bin = resolve_binary_or_name("op");
         let mut cmd = Command::new(&op_bin);
+        cmd.kill_on_drop(true);
         sanitize_child_env(&mut cmd);
         cmd.env("OP_BIOMETRIC_UNLOCK_ENABLED", "false");
         cmd.env("OP_SERVICE_ACCOUNT_TOKEN", &sa_token);

@@ -140,6 +140,70 @@ pub fn disabled_source_error(id: &str) -> anyhow::Error {
     )
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct DynamicChannelEntry {
+    pub id: String,
+    pub channel_labels: [crate::provider::ChannelLabel; 4],
+    pub health: Option<HealthStatus>,
+    pub breaker_state: crate::provider::BreakerState,
+    pub p90_latency_ms: u64,
+    pub slow_demoted: bool,
+    pub half_open_probe_due: bool,
+    pub exploration_candidate: bool,
+}
+
+pub fn build_dynamic_channel_catalog(
+    profile: &crate::profile::ProfileConfig,
+    cache_dir: &Path,
+    allowed_sources: Option<&[String]>,
+    allow_paid: bool,
+    now_ms: u128,
+) -> Vec<DynamicChannelEntry> {
+    use crate::provider::{load_provider_runtime_readonly, BreakerState};
+    let mut runtime = load_provider_runtime_readonly(cache_dir);
+    let mut health = HashMap::new();
+    if let Some(report) = fs::read(cache_dir.join("health.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::types::DoctorReport>(&bytes).ok())
+    {
+        for channel in report.channels {
+            runtime.entry(channel.id.clone()).or_default();
+            health.insert(channel.id, channel.status);
+        }
+    }
+    let local = crate::profile::profile_locks_obsidian_scope(profile);
+    let mut entries = Vec::new();
+    for (id, r) in runtime {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_:-.".contains(&b))
+            || is_source_disabled_in(&profile.disabled_sources, &id)
+            || (local && id != "obsidian_qmd")
+            || allowed_sources.is_some_and(|ids| !ids.contains(&id))
+            || (!allow_paid
+                && (id == "monid" || id.starts_with("monid:") || r.accounting.total_cost_usd > 0.0))
+            || matches!(health.get(&id), Some(HealthStatus::Disabled))
+            || r.is_breaker_blocking_now(now_ms)
+        {
+            continue;
+        }
+        entries.push(DynamicChannelEntry {
+            channel_labels: dynamic_channel_labels(&id, &id),
+            health: health.remove(&id),
+            id,
+            breaker_state: r.state,
+            p90_latency_ms: r.accounting.p90_latency_ms(),
+            slow_demoted: r.slow_penalty_tier(now_ms) > 0,
+            half_open_probe_due: matches!(r.state, BreakerState::Open | BreakerState::HalfOpen),
+            exploration_candidate: r.accounting.attempts < 2,
+        });
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}
+
 impl SourceRegistry {
     pub fn new(secrets: SecretStore, health_map: HashMap<String, HealthStatus>) -> Self {
         let remote_hub = RemoteHubClient::from_env_and_profile(secrets.clone());
@@ -363,14 +427,18 @@ impl SourceRegistry {
     }
 
     pub fn runtime_snapshot(&self, id: &str) -> ProviderRuntime {
-        self.runtime.read().ok().and_then(|m| m.get(id).cloned()).unwrap_or_default()
+        self.runtime
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).cloned())
+            .unwrap_or_default()
     }
 
     fn runtime_file(&self) -> Option<PathBuf> {
         self.runtime_path.read().ok().and_then(|p| p.clone())
     }
 
-    fn breaker_config(fault: &str) -> crate::provider::BreakerConfig {
+    pub(crate) fn breaker_config(fault: &str) -> crate::provider::BreakerConfig {
         if fault == "quota_exhausted" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
@@ -1668,8 +1736,10 @@ pub fn extract_outbound_leads(raw: &str, self_locator: Option<&str>) -> Vec<Stri
     static RE_URL: OnceLock<Regex> = OnceLock::new();
     static RE_GH_REPO: OnceLock<Regex> = OnceLock::new();
     let re_url = RE_URL.get_or_init(|| Regex::new(r#"https?://[^\s\)\]>'"`,;]+"#).unwrap());
-    let re_gh = RE_GH_REPO
-        .get_or_init(|| Regex::new(r"(?i)^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)").unwrap());
+    let re_gh = RE_GH_REPO.get_or_init(|| {
+        Regex::new(r"(?i)^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+            .unwrap()
+    });
 
     let self_ck = self_locator.map(canonicalize_locator);
     let mut seen = std::collections::HashSet::new();

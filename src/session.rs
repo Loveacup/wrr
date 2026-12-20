@@ -20,6 +20,10 @@ mod platform_lock {
 
     impl FileLockGuard {
         pub fn acquire(lock_path: &Path) -> std::io::Result<Self> {
+            Self::acquire_inner(lock_path, false)
+        }
+
+        pub(super) fn acquire_inner(lock_path: &Path, bounded: bool) -> std::io::Result<Self> {
             let file = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -27,12 +31,25 @@ mod platform_lock {
                 .truncate(false)
                 .open(lock_path)?;
             let fd = file.as_raw_fd();
+            let start = std::time::Instant::now();
+            let flags = if bounded {
+                libc::LOCK_EX | libc::LOCK_NB
+            } else {
+                libc::LOCK_EX
+            };
             loop {
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                let rc = unsafe { libc::flock(fd, flags) };
                 if rc == 0 {
                     return Ok(Self { file });
                 }
                 let err = std::io::Error::last_os_error();
+                if bounded && start.elapsed() >= std::time::Duration::from_secs(15) {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                if bounded && err.kind() == std::io::ErrorKind::WouldBlock {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
                 if err.kind() != std::io::ErrorKind::Interrupted {
                     return Err(err);
                 }
@@ -119,6 +136,14 @@ mod platform_lock {
 }
 
 pub use platform_lock::FileLockGuard;
+
+/// Bound contention on an existing research directory to fifteen seconds.
+pub fn acquire_file_lock_timeout(path: &Path) -> Result<FileLockGuard> {
+    #[cfg(unix)]
+    return Ok(FileLockGuard::acquire_inner(path, true)?);
+    #[cfg(windows)]
+    acquire_file_lock(path)
+}
 
 /// Acquires an exclusive file lock on `lock_path` (creating parent dirs as needed).
 pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
