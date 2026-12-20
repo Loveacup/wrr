@@ -1372,27 +1372,39 @@ impl ResearchEngine {
                     .get(src_id)
                     .or_else(|| explicit_monid_adapters.get(src_id).cloned())
                 {
-                    for q in qs.iter().take(1) {
-                        ledger.record_query(q);
-                        let q_owned = q.clone();
-                        let a_clone = adapter.clone();
-                        let timeout_dur = source_timeout;
-                        let op_cache_dir = self.cache_dir.clone();
-                        search_futs.push(async move {
-                            let st0 = Instant::now();
-                            let id = a_clone.id();
-                            let res = self.search_source(&a_clone, &q_owned, timeout_dur).await;
-                            let elapsed = st0.elapsed().as_millis() as u64;
-                            if let Err(e) = &res {
-                                let msg = e.to_string();
-                                let (fc, rc) = classify_error(&msg);
-                                Self::record_op(op_cache_dir.as_ref(), id, elapsed, false, fc, &rc, &msg);
-                            } else {
-                                Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
-                            }
-                            (id.to_owned(), res)
-                        });
+                    let query_limit = if src_id == "obsidian_qmd" { 2 } else { 1 };
+                    let queries: Vec<String> = qs.iter().take(query_limit).cloned().collect();
+                    if let Some(first) = queries.first() {
+                        ledger.record_query(first);
                     }
+                    let a_clone = adapter.clone();
+                    let timeout_dur = source_timeout;
+                    let op_cache_dir = self.cache_dir.clone();
+                    search_futs.push(async move {
+                        let id = a_clone.id();
+                        let mut last_error = None;
+                        for (idx, query) in queries.iter().enumerate() {
+                            let st0 = Instant::now();
+                            let res = self.search_source(&a_clone, query, timeout_dur).await;
+                            let elapsed = st0.elapsed().as_millis() as u64;
+                            match &res {
+                                Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
+                                    Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
+                                    return (id.to_owned(), res);
+                                }
+                                Ok(_) => {
+                                    Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    let (fc, rc) = classify_error(&msg);
+                                    Self::record_op(op_cache_dir.as_ref(), id, elapsed, false, fc, &rc, &msg);
+                                    last_error = Some(res);
+                                }
+                            }
+                        }
+                        (id.to_owned(), last_error.unwrap_or_else(|| Ok((Vec::new(), Value::Null))))
+                    });
                 }
             }
             let search_outputs = futures::future::join_all(search_futs).await;
