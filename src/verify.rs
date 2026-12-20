@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Upper bound for automatic hop>=2 provider fan-out. Explicit `--sources` remains authoritative.
@@ -183,19 +183,41 @@ pub fn cap_automatic_hop_provider_fanout(
 }
 
 pub fn hop2_fallback_allowed(question: &str, provider: &str) -> bool {
-    let q = question.to_ascii_lowercase();
-    let words: Vec<&str> = q.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    hop2_fallback_allowed_with_context(question, None, &[], provider)
+}
+
+pub fn hop2_fallback_allowed_with_context(
+    question: &str,
+    context: Option<&str>,
+    open_gaps: &[crate::types::EvidenceGap],
+    provider: &str,
+) -> bool {
+    let mut corpus = question.to_ascii_lowercase();
+    if let Some(context) = context {
+        corpus.push(' ');
+        corpus.push_str(&context.to_ascii_lowercase());
+    }
+    for gap in open_gaps {
+        corpus.push(' ');
+        corpus.push_str(&gap.description.to_ascii_lowercase());
+    }
+    let words: Vec<&str> = corpus
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     let has = |term: &str| {
-        if term.chars().all(|c| !c.is_ascii_alphanumeric()) {
-            q.contains(term)
-        } else {
-            words.iter().any(|word| *word == term)
+        let term = term.to_ascii_lowercase();
+        if term == "open-source" {
+            return corpus.contains("open-source") || corpus.contains("opensource");
         }
+        words.iter().any(|word| {
+            *word == term || (term.len() > 4 && word.strip_suffix('s') == Some(term.as_str()))
+        }) || (term.chars().any(|c| !c.is_ascii_alphanumeric()) && corpus.contains(&term))
     };
     match provider {
-        "academic" => ["paper", "academic", "citation", "benchmark", "research", "论文", "学术", "引用", "基准"].iter().any(|x| has(x)),
-        "packages" => ["package", "dependency", "library", "crate", "npm", "pypi", "依赖", "库", "编程"].iter().any(|x| has(x)),
-        "github" => ["code", "repository", "repo", "issue", "open-source", "developer", "github", "代码", "仓库", "开源", "开发"].iter().any(|x| has(x)),
+        "academic" => ["paper", "papers", "academic", "citation", "citations", "benchmark", "research", "论文", "学术", "引用", "基准"].iter().any(|x| has(x)),
+        "packages" => ["package", "packages", "dependency", "dependencies", "library", "libraries", "crate", "npm", "pypi", "依赖", "依赖库", "第三方库", "开源库", "包管理", "版本依赖", "编程"].iter().any(|x| has(x)),
+        "github" => ["code", "repository", "repositories", "repo", "repos", "issue", "issues", "open-source", "developer", "github", "代码", "仓库", "开源", "开发"].iter().any(|x| has(x)),
         _ => true,
     }
 }
@@ -203,7 +225,58 @@ pub fn hop2_fallback_allowed(question: &str, provider: &str) -> bool {
 /// Apply the one automatic hop>=2 source policy immediately before dispatch.
 /// Explicit `--sources` bypasses this function and remains byte-for-byte intact.
 pub fn gate_automatic_hop_sources(question: &str, sources: &mut Vec<String>) {
-    sources.retain(|source| hop2_fallback_allowed(question, source));
+    gate_automatic_hop_sources_with_context(question, None, &[], sources);
+}
+
+pub fn gate_automatic_hop_sources_with_context(
+    question: &str,
+    context: Option<&str>,
+    open_gaps: &[crate::types::EvidenceGap],
+    sources: &mut Vec<String>,
+) {
+    sources.retain(|source| hop2_fallback_allowed_with_context(question, context, open_gaps, source));
+}
+
+fn order_automatic_sources(
+    sources: &mut Vec<String>,
+    descriptors: &[SourceDescriptor],
+    registry: &SourceRegistry,
+) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let mut original = HashMap::new();
+    for (idx, source) in sources.iter().enumerate() {
+        original.insert(source.clone(), idx);
+    }
+    sources.retain(|source| !registry.runtime_snapshot(source).is_breaker_blocking_now(now_ms));
+    sources.sort_by(|a, b| {
+        let ar = registry.runtime_snapshot(a);
+        let br = registry.runtime_snapshot(b);
+        let ascout = descriptors.iter().find(|d| d.id == *a).map(|d| d.is_scout).unwrap_or(false);
+        let bscout = descriptors.iter().find(|d| d.id == *b).map(|d| d.is_scout).unwrap_or(false);
+        ar.slow_penalty_tier(now_ms).cmp(&br.slow_penalty_tier(now_ms))
+            .then_with(|| ascout.cmp(&bscout))
+            .then_with(|| ar.accounting.p90_latency_ms().cmp(&br.accounting.p90_latency_ms()))
+            .then_with(|| original[a].cmp(&original[b]))
+    });
+    let has_fast_scout = sources.iter().any(|source| {
+        let is_scout = descriptors.iter().find(|d| d.id == *source).map(|d| d.is_scout).unwrap_or(false);
+        is_scout && registry.runtime_snapshot(source).slow_penalty_tier(now_ms) == 0
+    });
+    if has_fast_scout {
+        sources.retain(|source| {
+            let is_scout = descriptors.iter().find(|d| d.id == *source).map(|d| d.is_scout).unwrap_or(false);
+            !is_scout || registry.runtime_snapshot(source).slow_penalty_tier(now_ms) == 0
+        });
+    }
+    let mut scouts = 0usize;
+    sources.retain(|source| {
+        let is_scout = descriptors.iter().find(|d| d.id == *source).map(|d| d.is_scout).unwrap_or(false);
+        if is_scout { scouts += 1; scouts <= 2 } else { true }
+    });
 }
 
 pub fn model_from_metadata(metadata: &serde_json::Map<String, Value>) -> String {
@@ -1039,6 +1112,16 @@ impl ResearchEngine {
         let mut pending_next_queries: Vec<String> = Vec::new();
         let mut pending_next_sources: Vec<String> = Vec::new();
         let mut rerank_cache: HashMap<(String, u8, u8, u64), CachedRerank> = HashMap::new();
+        let mut tried_source_queries: HashSet<(String, String)> = ledger
+            .hop_trace
+            .iter()
+            .flat_map(|trace| {
+                trace.dialect_queries.iter().flat_map(|(source, queries)| {
+                    queries.iter().map(|query| (source.clone(), query.clone()))
+                })
+            })
+            .collect();
+        ledger.explicit_sources = opts.explicit_sources.clone();
 
         for hop in 1..=effective_max_hops {
             let hop_t0 = Instant::now();
@@ -1173,10 +1256,18 @@ impl ResearchEngine {
                 }
             }
 
+            if hop >= 2 && opts.explicit_sources.is_none() {
+                gate_automatic_hop_sources_with_context(
+                    &opts.question,
+                    opts.context.as_deref(),
+                    &ledger.open_gaps,
+                    &mut selected_source_ids,
+                );
+            }
             if opts.explicit_sources.is_none() {
-                selected_source_ids.retain(|id| {
-                    self.sources.runtime_snapshot(id).state != crate::provider::BreakerState::Open
-                });
+                order_automatic_sources(&mut selected_source_ids, &all_descriptors, &self.sources);
+                enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
+                selected_source_ids = cap_automatic_hop_provider_fanout(selected_source_ids, false);
             }
 
             let mut selected_descs: Vec<SourceDescriptor> = all_descriptors
@@ -1226,11 +1317,35 @@ impl ResearchEngine {
                     let q = counter_qs
                         .get(idx % counter_qs.len().max(1))
                         .cloned()
-                        .unwrap_or_else(|| format!("{} limitations tradeoffs", opts.question));
+                        .unwrap_or_else(|| {
+                            if opts.question.chars().any(|c| c as u32 >= 0x4e00) {
+                                opts.question.clone()
+                            } else {
+                                format!("{} limitations tradeoffs", opts.question)
+                            }
+                        });
                     map.insert(s.id.clone(), vec![q]);
                 }
                 map
             };
+
+            let mut novel_queries = BTreeMap::new();
+            for (source, queries) in dialect_queries {
+                let novel: Vec<String> = queries
+                    .into_iter()
+                    .filter(|query| tried_source_queries.insert((source.clone(), query.clone())))
+                    .collect();
+                if !novel.is_empty() {
+                    novel_queries.insert(source, novel);
+                }
+            }
+            let dialect_queries = novel_queries;
+            if hop >= 2 && dialect_queries.is_empty() {
+                early_stop_reason = Some("early_stop_no_novel_plan".to_string());
+                last_rationale =
+                    "No novel (source, query) plan remained after hop-2 deduplication.".to_string();
+                break;
+            }
 
             if hop == 1 {
                 if let Some(ref mut emit) = emitter {
@@ -1293,6 +1408,23 @@ impl ResearchEngine {
                             obj.insert("breaker_state".to_string(), json!(runtime.state));
                             obj.insert("attempts".to_string(), json!(runtime.accounting.attempts));
                             obj.insert("empty_results".to_string(), json!(runtime.accounting.empty_results));
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .ok()
+                                .map(|duration| duration.as_millis())
+                                .unwrap_or_default();
+                            obj.insert(
+                                "slow_count".to_string(),
+                                json!(runtime.accounting.slow_count),
+                            );
+                            obj.insert(
+                                "p90_latency_ms".to_string(),
+                                json!(runtime.accounting.p90_latency_ms()),
+                            );
+                            obj.insert(
+                                "slow_demoted".to_string(),
+                                json!(runtime.slow_penalty_tier(now_ms) > 0),
+                            );
                         }
                         if src.starts_with("model_search:") {
                             let reported = model_from_metadata(meta.as_object().unwrap_or(&serde_json::Map::new()));

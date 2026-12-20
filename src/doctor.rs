@@ -1681,6 +1681,15 @@ async fn probe_remote_hub_channel(
             models: vec!["remote_hub".into()],
             detail: format!("mode=remote_hub unreachable (non-fatal offline fallback: {})", msg),
         }),
+        Err(RemoteHubProbeError::RateLimited(msg)) => Some(ChannelHealth {
+            id: id.to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::UpstreamError,
+            latency_ms: None,
+            endpoint: Some(endpoints),
+            models: vec!["remote_hub".into()],
+            detail: format!("mode=remote_hub rate limited (non-fatal offline fallback: {})", msg),
+        }),
         Err(RemoteHubProbeError::NotConfigured) => None,
     }
 }
