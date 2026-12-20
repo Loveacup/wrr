@@ -1,0 +1,137 @@
+symbol.search --q --exchange --asset-type --limit
+symbol.list --exchange --asset-type --limit --offset
+market.snapshot --thscodes --limit --offset
+market.history --thscode --start-ms --end-ms --adjust
+market.corporate-actions --thscode --from-date --to-date
+financials.income --thscode --period --limit --start-ms --end-ms
+financials.balance-sheet --thscode --period --limit --start-ms --end-ms
+financials.cash-flow --thscode --period --limit --start-ms --end-ms
+financials.indicators --thscode --report
+valuation.snapshot --thscodes
+market.calendar NONE
+market.auction-snapshot --thscodes --stage
+market.auction-benchmark --date
+index.catalog --tag
+index.constituents --thscode
+index.snapshot --thscodes
+index.history --thscode --start-ms --end-ms
+fund.profile --thscode
+fund.holdings --thscode
+fund.nav --thscode --range --nav-type
+fund.nav-snapshot --thscodes
+fund.returns --thscode --thscodes
+fund.holders --thscode --merge-scope
+fund.snapshot --thscode
+fund.history --thscode --interval --start-ms --end-ms
+fund.company-detail --company-id
+fund.industry-allocation --thscode
+fund.indicators-history --thscode --start-ms --end-ms
+fund.drawdowns --thscode --thscodes
+fund.top-holders --thscode --limit
+fund.dividends --thscode
+fund.diagnostics --thscode
+fund.financial-indicators --thscode
+fund.income-statements --thscode
+fund.balance-sheets --thscode
+fund.manager-style --manager-id
+fund.manager-performance --manager-id --range
+fund.manager-experience --manager-id
+fund.manager-detail --manager-id
+fund.news --thscode --limit --offset
+fund.offerings --subscribe
+fund.stock-history --thscode --report-type --end-date
+fund.stock-report-dates --thscode --report-type
+fund.bond-history --thscode --report-type --end-date
+fund.bond-report-dates --thscode --report-type
+fund.asset-allocation --thscode
+fund.backtest-result --thscode --buy-conditions --sell-conditions --buy-frequency-type --max-buy-times --per-buy-amount
+fund.backtest-indicators NONE
+fund.indicators-line --indexes --time-range
+fund.indicators-table --code-selectors --indexes --page-info --sort
+fund.quota-summary --tab
+fund.quota-list --tab --buy
+futures.varieties NONE
+futures.variety-plates NONE
+futures.contract-detail --thscode
+futures.contracts --limit --offset
+futures.main-continuous NONE
+futures.main NONE
+futures.secondary-main NONE
+futures.commodity-indexes NONE
+futures.variety-positions --date
+futures.company-variety-positions --date --varieties
+futures.contract-positions --thscode --variety --date
+futures.contract-position-history --thscode --variety --company --start-date
+futures.position-companies NONE
+futures.warehouse-receipts --thscode --start-date --end-date
+futures.latest-basis NONE
+futures.basis-history --thscode --spot-indicator-id
+futures.trading-schedule --thscode --start-date --end-date
+futures.session-timeline --thscode
+futures.intraday --thscode --session
+futures.daily --thscode --start --end
+options.varieties NONE
+options.contract-detail --thscode
+options.contracts --limit --offset
+options.session-timeline --thscode
+options.intraday --thscode --session
+options.daily --thscode --start --end
+special.limit-up-pool --date-ms --page --size --sort-field --sort-dir
+special.limit-down-pool --date-ms --page --size --sort-field --sort-dir
+special.limit-break-pool --date-ms --page --size --sort-field --sort-dir
+special.limit-up-ladder NONE
+special.anomaly-list --tag-codes
+special.anomaly-stock --thscodes
+special.skyrocket --limit --period
+special.hot-stock --limit --period
+special.hot-stock-history --date
+special.hot-stock-trend --thscode --start-date --end-date
+special.dragon-tiger --board-type --date
+special.limit-up-statistics --date
+special.dragon-tiger-stock-institution --thscode --date --range-days
+special.dragon-tiger-department-classic-record --department-id
+special.dragon-tiger-department-history --department-id --page --size --min-net-buy-amount --sort-field --sort-dir
+special.abnormal-monitor --state --page --size
+special.auction-opportunities --date --warn-types --market --exclude-st --thscodes --sort-by --sort-order --page --size
+special.auction-opportunity-dates NONE
+ipo.a-share-calendar --market --status
+ipo.hk-applications --page
+ipo.hk-calendar --status
+ipo.hk-issue-detail --issue-code
+news.article-detail --client-type --encoded-seq
+news.flash-list --tag-id --seq
+news.flash-refresh --tag-id --seq --create-time-ms
+news.notice-list --thscode --ctime --limit --classify
+news.notice-detail --seq
+news.topic-hot-list --cursor --limit --important-only
+news.anomaly-analysis --begin-date --end-date --thscode
+news.stock-timeline-list --thscode --offset --size
+market.history-batch --thscodes --start-ms --end-ms --adjust --interval
+index.history-batch --thscodes --start-ms --end-ms --interval
+fund.history-batch --thscodes --interval --start-ms --end-ms
+financials.income-batch --thscodes --period --limit --start-ms --end-ms
+financials.balance-sheet-batch --thscodes --period --limit --start-ms --end-ms
+financials.cash-flow-batch --thscodes --period --limit --start-ms --end-ms
+worker.status DENY
+worker.stop DENY
+data.init DENY
+data.sync DENY
+data.status DENY
+data.validate DENY
+data.repair DENY
+data.migrate DENY
+data.clean DENY
+data.remove DENY
+db.describe DENY
+db.query DENY
+db.export DENY
+market.panel DENY
+market.adjustment-factors --thscode --start --end
+skills.status DENY
+skills.sync DENY
+skills.remove DENY
+auth.login DENY
+auth.status DENY
+auth.use DENY
+auth.logout DENY
+auth.migrate DENY

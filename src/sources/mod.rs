@@ -7,6 +7,7 @@ pub mod l0;
 pub mod linear;
 pub mod mcporter;
 pub mod model_search;
+pub mod hithink;
 pub mod monid;
 pub mod obsidian_qmd;
 pub mod opencli;
@@ -181,6 +182,7 @@ pub fn build_dynamic_channel_catalog(
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_:-.".contains(&b))
             || is_source_disabled_in(&profile.disabled_sources, &id)
             || (local && id != "obsidian_qmd")
+            || (id == "hithink" && allowed_sources.is_none())
             || allowed_sources.is_some_and(|ids| !ids.contains(&id))
             || (!allow_paid
                 && (id == "monid" || id.starts_with("monid:") || r.accounting.total_cost_usd > 0.0))
@@ -333,7 +335,9 @@ impl SourceRegistry {
     ) -> Self {
         // Place paid primary Exa Direct REST early so bounded scorer slices never drop it.
         // Note: composio:firecrawl and monid:tinyfish_fetch are STRICTLY excluded from search adapters (open() fallback only).
+        let runtime_path = Arc::new(RwLock::new(None));
         let mut adapters: Vec<Arc<dyn SourceAdapter>> = vec![
+            Arc::new(hithink::Adapter::new(secrets.clone(), runtime_path.clone())),
             exa_adapter,
             obsidian_adapter,
             Arc::new(web_apis::TavilyAdapter::new(secrets.clone())),
@@ -409,7 +413,7 @@ impl SourceRegistry {
             http,
             disabled_sources: resolved_disabled_sources(),
             runtime: Arc::new(RwLock::new(HashMap::new())),
-            runtime_path: Arc::new(RwLock::new(None)),
+            runtime_path,
         }
     }
 
@@ -438,8 +442,13 @@ impl SourceRegistry {
         self.runtime_path.read().ok().and_then(|p| p.clone())
     }
 
-    pub(crate) fn breaker_config(fault: &str) -> crate::provider::BreakerConfig {
-        if fault == "quota_exhausted" {
+    pub(crate) fn breaker_config(id: &str, fault: &str) -> crate::provider::BreakerConfig {
+        if id == "hithink" && matches!(fault, "daily_limited" | "rate_limited") {
+            crate::provider::BreakerConfig {
+                failure_threshold: 1,
+                cooldown: std::time::Duration::from_secs(if fault == "daily_limited" { 43200 } else { 60 }),
+            }
+        } else if fault == "quota_exhausted" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
                 cooldown: std::time::Duration::from_secs(300),
@@ -459,8 +468,8 @@ impl SourceRegistry {
         }
         let mut map: HashMap<String, ProviderRuntime> =
             serde_json::from_str(&raw).unwrap_or_default();
-        for runtime in map.values_mut() {
-            runtime.config = Self::breaker_config(&runtime.accounting.last_fault);
+        for (id, runtime) in &mut map {
+            runtime.config = Self::breaker_config(id, &runtime.accounting.last_fault);
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -494,47 +503,30 @@ impl SourceRegistry {
         id: &str,
         update: impl FnOnce(&mut ProviderRuntime) -> T,
     ) -> Option<T> {
-        let path = self.runtime_file()?;
-        let lock_path = path.with_extension("json.lock");
+        Self::update_file(&self.runtime_file()?, id, Some(&self.runtime), update)
+            .map_err(|_| eprintln!("wrr: provider runtime persistence warning")).ok()
+    }
+
+    fn update_file<T>(
+        path: &Path,
+        id: &str,
+        cache: Option<&RwLock<HashMap<String, ProviderRuntime>>>,
+        update: impl FnOnce(&mut ProviderRuntime) -> T,
+    ) -> Result<T> {
         #[cfg(any(unix, windows))]
-        let _lock = match RuntimeFileLock::acquire(&lock_path) {
-            Ok(lock) => lock,
-            Err(_) => {
-                eprintln!("wrr: provider runtime persistence warning: lock unavailable");
-                return None;
-            }
-        };
-        let mut map = Self::load_runtime_locked(&path);
+        let _lock = RuntimeFileLock::acquire(&path.with_extension("json.lock"))?;
+        let mut map = Self::load_runtime_locked(path);
         let output = update(map.entry(id.to_string()).or_default());
-        if let Ok(mut guard) = self.runtime.write() {
-            *guard = map.clone();
+        let tmp = path.with_extension("json.tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(&map)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)?;
+        if let Some(mut guard) = cache.and_then(|c| c.write().ok()) {
+            *guard = map;
         }
-        if let Ok(data) = serde_json::to_vec_pretty(&map) {
-            let tmp = path.with_extension("json.tmp");
-            if let Ok(mut f) = File::create(&tmp) {
-                if f.write_all(&data).is_ok() && f.sync_all().is_ok() {
-                    drop(f);
-                    if fs::rename(&tmp, &path).is_err() {
-                        #[cfg(windows)]
-                        let replaced = fs::remove_file(&path)
-                            .and_then(|_| fs::rename(&tmp, &path))
-                            .is_ok();
-                        #[cfg(not(windows))]
-                        let replaced = false;
-                        if !replaced {
-                            eprintln!("wrr: provider runtime persistence warning: rename failed");
-                        }
-                    }
-                } else {
-                    eprintln!("wrr: provider runtime persistence warning: write failed");
-                }
-            } else {
-                eprintln!("wrr: provider runtime persistence warning: temporary file failed");
-            }
-        } else {
-            eprintln!("wrr: provider runtime persistence warning: serialization failed");
-        }
-        Some(output)
+        Ok(output)
     }
 
     pub(crate) fn runtime_can_attempt(&self, id: &str) -> bool {
@@ -548,11 +540,13 @@ impl SourceRegistry {
         elapsed: std::time::Duration,
         result: &anyhow::Result<Vec<crate::types::EvidenceItem>>,
     ) {
+        // A concurrent response must never clear an already persisted finance limit.
         let _ = self.update_runtime(id, |runtime| match result {
+            _ if id == "hithink" && !runtime.can_attempt() => (),
             Ok(items) => runtime.record_success(elapsed, 0.0, items.is_empty()),
             Err(err) => {
                 let fault = classify_provider_fault(&err.to_string());
-                runtime.config = Self::breaker_config(fault);
+                runtime.config = Self::breaker_config(id, fault);
                 runtime.record_failure_classified(elapsed, fault);
             }
         });
@@ -742,6 +736,11 @@ impl SourceRegistry {
             .filter(|a| !self.is_disabled(a.id()))
             .map(|a| {
                 let default_health = match a.id() {
+                    "hithink" => if self.secrets.has_fast(&[hithink::KEY]) {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::OptionalUnconfigured
+                    },
                     "exa" => {
                         if self.secrets.has_fast(&["EXA_API_KEY"])
                             || Self::has_exa_mcporter_fallback()
@@ -1041,6 +1040,10 @@ impl SourceRegistry {
         let line_range = opts.line_range;
         let route_id = classify_open_route_id(loc, opts.l0_only)?;
         self.reject_disabled([&route_id])?;
+        if route_id == "hithink" {
+            return self.get("hithink").ok_or_else(|| disabled_source_error("hithink"))?
+                .open(loc, line_range).await;
+        }
         let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
         if !is_http_url
             && (std::path::Path::new(loc).is_absolute()
@@ -1657,6 +1660,9 @@ fn detect_social_profile_adapter_id(raw_url: &str) -> Option<&'static str> {
 /// This function deliberately performs no redirect resolution or DNS lookup.
 pub fn classify_open_route_id(locator: &str, l0_only: bool) -> Result<String> {
     let loc = locator.trim();
+    if hithink::detail(loc).is_some() {
+        return Ok("hithink".into());
+    }
     let http = loc.starts_with("http://") || loc.starts_with("https://");
     if !http && (Path::new(loc).is_absolute() || loc.starts_with("obsidian://") || loc.ends_with(".md")) {
         return Ok("obsidian_qmd".to_owned());

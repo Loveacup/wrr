@@ -70,8 +70,11 @@ impl std::error::Error for RemoteHubProbeError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum RemoteMode {
     Auto,
+    #[value(alias = "prefer")]
     PreferRemote,
+    #[value(alias = "off")]
     LocalOnly,
+    #[value(alias = "only")]
     RemoteOnly,
 }
 
@@ -389,6 +392,28 @@ impl RemoteHubClient {
         };
         *cache = Some(Err(err.clone()));
         Err(err)
+    }
+
+    pub async fn hithink(&self, args: &[String]) -> Result<serde_json::Value> {
+        crate::sources::hithink::bridge::enabled()?;
+        crate::sources::hithink::bridge::validate(args)?;
+        if crate::profile::resolved_disable_remote_fallback() {
+            anyhow::bail!("hithink remote refused by disable_remote_fallback");
+        }
+        let (hub, _) = self.probe_reachable_hub().await?;
+        let mut req = self.rpc_client.post(format!("{hub}/v1/hithink"))
+            .header("X-WRR-Hop", self.hop).json(&serde_json::json!({"args": args}));
+        if let Some(token) = self.secrets.get("WRR_SERVE_TOKEN").await {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await.map_err(transport_error)?;
+        if response.status().as_u16() == 404 {
+            anyhow::bail!("HTTP 404: remote hub does not support /v1/hithink");
+        }
+        if !response.status().is_success() {
+            anyhow::bail!("hithink remote HTTP {}", response.status());
+        }
+        Ok(response.json().await?)
     }
 
     /// Forward a full `POST /v1/query` request to the first reachable remote `wrr serve` hub.

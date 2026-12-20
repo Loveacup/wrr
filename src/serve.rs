@@ -260,6 +260,24 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
             }
         }
+        ("POST", "/v1/hithink") => {
+            use crate::sources::hithink::bridge;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload { args: Vec<String> }
+            if state.token.is_none() {
+                (401, "Unauthorized", json!({"error":"WRR_SERVE_TOKEN required"}))
+            } else if state.engine.sources().is_disabled("hithink") || bridge::enabled().is_err() {
+                (403, "Forbidden", json!({"error":"hithink disabled"}))
+            } else if let Ok(payload) = serde_json::from_slice::<Payload>(&req.body) {
+                match bridge::local(state.engine.secrets(), &payload.args).await {
+                    Ok(value) => (200, "OK", value),
+                    Err(e) => (400, "Bad Request", json!({"error":e.to_string()})),
+                }
+            } else {
+                (400, "Bad Request", json!({"error":"invalid hithink payload"}))
+            }
+        }
         ("POST", "/v1/open") => match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
             Ok(payload) => {
                 let parsed_depth = match payload.depth.as_deref() {

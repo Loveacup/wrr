@@ -34,6 +34,8 @@ struct Cli {
 enum Commands {
     /// Run an explicit, locally scoped Pi Durable research session
     Research(research::Args),
+    /// Read-only financial data through hithink-finance
+    Hithink(wrr::sources::hithink::bridge::Args),
     /// Run a multi-source verified research query with autonomous depth escalation
     Query {
         /// Research question or exact identifier (DOI, arXiv ID, OpenAlex W-ID, Linear key, crate/pypi/npm, GitHub URL, Obsidian note)
@@ -270,6 +272,7 @@ fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Research(args) => research::run(args).await?,
+        Commands::Hithink(args) => args.run().await?,
         Commands::Query {
             question,
             context,

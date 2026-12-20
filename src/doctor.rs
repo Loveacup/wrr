@@ -209,6 +209,16 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
     ];
     channels.extend(composio_h);
     channels.extend(monid_h);
+    let mut finance = disabled_channel("hithink", "primary_source");
+    if !is_source_disabled_in(d, "hithink") {
+        finance.status = if secrets.has_fast(&[crate::sources::hithink::KEY]) {
+            HealthStatus::Ok
+        } else {
+            HealthStatus::OptionalUnconfigured
+        };
+        finance.detail = "同花顺金融数据 API (offline configuration only, live_probed=false)".into();
+    }
+    channels.push(finance);
     channels.extend(mcporter_h);
     for ch in &mut channels {
         if ch.status != HealthStatus::Disabled && is_source_disabled_in(d, &ch.id) {

@@ -1101,12 +1101,17 @@ impl ResearchEngine {
             }
         }
 
+        let finance = opts.explicit_sources.as_ref().map_or_else(
+            || crate::sources::hithink::intent(&opts.question),
+            |ids| ids.iter().any(|id| id == "hithink"),
+        );
         let mut all_descriptors = if hub.prefers("composio:*") || opts.explicit_sources.as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| hub.prefers(id))) {
+            .is_some_and(|ids| ids.iter().all(|id| id == "hithink" || hub.prefers(id))) {
             self.sources.descriptors()
         } else {
             self.sources.descriptors_resolved().await
         };
+        all_descriptors.retain(|d| d.id != "hithink" || finance);
         for d in &mut all_descriptors {
             if hub.prefers(&d.id) && hub.is_configured() {
                 d.health = crate::types::HealthStatus::Ok;
@@ -1292,6 +1297,12 @@ impl ResearchEngine {
                 enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
             }
             // Apply admission after all source additions, including Exa's companion and explicit IDs.
+            if opts.explicit_sources.is_none() {
+                selected_source_ids.retain(|id| id != "hithink");
+                if finance && all_descriptors.iter().any(|d| d.id == "hithink" && is_source_healthy(d)) {
+                    selected_source_ids.insert(0, "hithink".into());
+                }
+            }
             selected_source_ids.retain(|id| {
                 !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
             });

@@ -406,9 +406,9 @@ pub fn load_provider_runtime_readonly(
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-    for runtime in map.values_mut() {
+    for (id, runtime) in &mut map {
         runtime.config =
-            crate::sources::SourceRegistry::breaker_config(&runtime.accounting.last_fault);
+            crate::sources::SourceRegistry::breaker_config(id, &runtime.accounting.last_fault);
     }
     map
 }

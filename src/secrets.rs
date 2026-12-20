@@ -22,6 +22,7 @@ const SENSITIVE_CONTROL_VARS: &[&str] = &[
     "SOPS_AGE_RECIPIENTS",
     "WRR_SERVE_TOKEN",
     "WRR_SAG_TOKEN",
+    "HITHINK_FINANCE_API_KEY",
 ];
 
 /// Strip sensitive 1Password and SOPS control variables from any spawned child command.
@@ -258,18 +259,25 @@ impl SecretStore {
         *self.inner.env_file_loaded.write().await = true;
     }
 
+    fn bundles(&self) -> impl Iterator<Item = PathBuf> {
+        self.effective_sops_bundle_path().into_iter().chain(
+            self.effective_profile().extra_sops_bundle_paths.into_iter()
+                .filter(|p| !p.trim().is_empty()).map(|p| expand_tilde(p.trim())),
+        )
+    }
+
     async fn ensure_sops(&self) -> Result<()> {
-        if *self.inner.sops_loaded.read().await {
-            return Ok(());
+        let mut loaded = self.inner.sops_loaded.write().await;
+        if !*loaded {
+            for bundle in self.bundles().filter(|p| p.is_file()) {
+                self.load_bundle(bundle).await?;
+            }
+            *loaded = true;
         }
-        let Some(bundle) = self.effective_sops_bundle_path() else {
-            *self.inner.sops_loaded.write().await = true;
-            return Ok(());
-        };
-        if !bundle.is_file() {
-            *self.inner.sops_loaded.write().await = true;
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    async fn load_bundle(&self, bundle: PathBuf) -> Result<()> {
         let sops_bin = resolve_binary_or_name("sops");
         let mut cmd = Command::new(&sops_bin);
         sanitize_child_env(&mut cmd);
@@ -298,18 +306,14 @@ impl SecretStore {
         let output = cmd.output().await.context("failed to execute sops")?;
         if output.status.success() {
             if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&output.stdout) {
-                let mut map = HashMap::new();
+                let mut map = self.inner.sops_map.write().await;
                 for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        if !s.is_empty() {
-                            map.insert(k, s.to_string());
-                        }
+                    if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                        map.entry(k).or_insert_with(|| s.to_owned());
                     }
                 }
-                *self.inner.sops_map.write().await = map;
             }
         }
-        *self.inner.sops_loaded.write().await = true;
         Ok(())
     }
 
@@ -812,22 +816,16 @@ impl SecretStore {
             .map(|g| *g)
             .unwrap_or(false);
         if !sops_keys_loaded {
-            if let Some(bundle) = self.effective_sops_bundle_path() {
-                if bundle.is_file() {
-                    let keys = Self::read_sops_top_level_keys(&bundle);
-                    let found = names.iter().any(|name| keys.contains(*name));
-                    if let (Ok(mut kset), Ok(mut loaded)) = (
-                        self.inner.sops_key_names.try_write(),
-                        self.inner.sops_key_names_loaded.try_write(),
-                    ) {
-                        *kset = keys;
-                        *loaded = true;
-                    }
-                    if found {
-                        return true;
-                    }
-                }
+            let keys: HashSet<_> = self.bundles().filter(|p| p.is_file())
+                .flat_map(|p| Self::read_sops_top_level_keys(&p)).collect();
+            let found = names.iter().any(|name| keys.contains(*name));
+            if let (Ok(mut kset), Ok(mut loaded)) = (
+                self.inner.sops_key_names.try_write(), self.inner.sops_key_names_loaded.try_write(),
+            ) {
+                *kset = keys;
+                *loaded = true;
             }
+            return found;
         } else if let Ok(kset) = self.inner.sops_key_names.try_read() {
             for name in names {
                 if kset.contains(*name) {
