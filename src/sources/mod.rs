@@ -942,32 +942,23 @@ impl SourceRegistry {
         opts: OpenOptions,
     ) -> Result<OpenResponse> {
         let loc = locator.trim();
-        let http = loc.starts_with("http://") || loc.starts_with("https://");
-        let id = if !http && (std::path::Path::new(loc).is_absolute() || loc.starts_with("obsidian://") || loc.ends_with(".md")) {
-            "obsidian_qmd".to_owned()
-        } else if linear::LinearAdapter::is_linear_locator(loc) {
-            "linear".to_owned()
-        } else if packages::PackagesAdapter::is_package_locator(loc) {
-            "packages".to_owned()
-        } else if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
-            format!("monid:{provider}:{endpoint}")
-        } else if http {
-            let parsed = url::Url::parse(loc)?;
-            let host = parsed.host_str().unwrap_or_default();
-            let social = detect_social_profile_adapter_id(loc);
-            if opts.l0_only { "l0_normalize" }
-            else if matches!(host, "github.com" | "raw.githubusercontent.com" | "www.github.com") { "github" }
-            else if academic::AcademicAdapter::is_academic_locator(loc) { "academic" }
-            else if host == "bilibili.com" || host.ends_with(".bilibili.com") { "bilibili_public" }
-            else if social == Some("monid:x") && self.hub.prefers("x_public") { "x_public" }
-            else { social.unwrap_or("http_fetch") }.to_owned()
-        } else {
-            "obsidian_qmd".to_owned()
+        // Route classification is intentionally before any l0 redirect or DNS work.
+        let id = classify_open_route_id(loc, opts.l0_only)?;
+        self.reject_disabled([&id])?;
+        let related_disabled = match id.as_str() {
+            "x_public" => ["monid:x", "x_public"].as_slice(),
+            "bilibili_public" => ["bilibili_public", "tikhub-bilibili"].as_slice(),
+            "monid:reddit" => ["monid:reddit", "composio:reddit", "tikhub-reddit"].as_slice(),
+            "monid:youtube" => ["monid:youtube", "composio:youtube", "tikhub-youtube"].as_slice(),
+            "monid:tiktok" => ["monid:tiktok", "tikhub-tiktok"].as_slice(),
+            "monid:instagram" => ["monid:instagram"].as_slice(),
+            _ => [].as_slice(),
         };
+        let related_disabled: Vec<String> = related_disabled.iter().map(|id| (*id).to_owned()).collect();
+        self.reject_disabled(related_disabled.iter())?;
         if !self.hub.prefers(&id) {
             return self.open_local(loc, opts).await;
         }
-        self.reject_disabled([&id])?;
         match self.hub.open_with_options(loc, &opts).await {
             Ok(result) => Ok(result),
             Err(e) if self.hub.may_fallback(&e) => {
@@ -982,6 +973,8 @@ impl SourceRegistry {
 
     async fn open_local(&self, loc: &str, opts: OpenOptions) -> Result<OpenResponse> {
         let line_range = opts.line_range;
+        let route_id = classify_open_route_id(loc, opts.l0_only)?;
+        self.reject_disabled([&route_id])?;
         let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
         if !is_http_url
             && (std::path::Path::new(loc).is_absolute()
@@ -1354,6 +1347,9 @@ impl SourceRegistry {
         url: &str,
         opts: &OpenOptions,
     ) -> Result<OpenResponse> {
+        if self.is_disabled("http_fetch") {
+            return Err(disabled_source_error("http_fetch"));
+        }
         let line_range = opts.line_range;
         let mut http_fallback: Option<OpenResponse> = None;
 
@@ -1591,6 +1587,59 @@ fn detect_social_profile_adapter_id(raw_url: &str) -> Option<&'static str> {
     None
 }
 
+/// Classifies an `open` locator using only its literal scheme, host, and path.
+/// This function deliberately performs no redirect resolution or DNS lookup.
+pub fn classify_open_route_id(locator: &str, l0_only: bool) -> Result<String> {
+    let loc = locator.trim();
+    let http = loc.starts_with("http://") || loc.starts_with("https://");
+    if !http && (Path::new(loc).is_absolute() || loc.starts_with("obsidian://") || loc.ends_with(".md")) {
+        return Ok("obsidian_qmd".to_owned());
+    }
+    if linear::LinearAdapter::is_linear_locator(loc) {
+        return Ok("linear".to_owned());
+    }
+    if packages::PackagesAdapter::is_package_locator(loc) {
+        return Ok("packages".to_owned());
+    }
+    if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
+        return Ok(format!("monid:{provider}:{endpoint}"));
+    }
+    if !http {
+        return Ok("obsidian_qmd".to_owned());
+    }
+    let parsed = url::Url::parse(loc)?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let bare = host.strip_prefix("www.").unwrap_or(&host);
+    if l0_only {
+        return Ok("l0_normalize".to_owned());
+    }
+    if matches!(bare, "github.com" | "raw.githubusercontent.com") {
+        return Ok("github".to_owned());
+    }
+    if academic::AcademicAdapter::is_academic_locator(loc) {
+        return Ok("academic".to_owned());
+    }
+    if bare == "bilibili.com" || bare.ends_with(".bilibili.com") {
+        return Ok("bilibili_public".to_owned());
+    }
+    if matches!(bare, "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com") {
+        return Ok("x_public".to_owned());
+    }
+    if bare == "reddit.com" || bare.ends_with(".reddit.com") {
+        return Ok("monid:reddit".to_owned());
+    }
+    if matches!(bare, "youtube.com" | "m.youtube.com" | "music.youtube.com") {
+        return Ok("monid:youtube".to_owned());
+    }
+    if bare == "tiktok.com" || bare == "m.tiktok.com" {
+        return Ok("monid:tiktok".to_owned());
+    }
+    if bare == "instagram.com" || bare == "instagr.am" {
+        return Ok("monid:instagram".to_owned());
+    }
+    Ok("http_fetch".to_owned())
+}
+
 pub fn slice_lines(
     text: &str,
     line_range: Option<(usize, usize)>,
@@ -1659,6 +1708,15 @@ pub fn extract_outbound_leads(raw: &str, self_locator: Option<&str>) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn classify_open_route_is_static_and_source_specific() {
+        assert_eq!(classify_open_route_id("https://github.com/org/repo", false).unwrap(), "github");
+        assert_eq!(classify_open_route_id("https://doi.org/10.1000/test", false).unwrap(), "academic");
+        assert_eq!(classify_open_route_id("https://www.reddit.com/r/rust", false).unwrap(), "monid:reddit");
+        assert_eq!(classify_open_route_id("https://example.invalid/path", false).unwrap(), "http_fetch");
+        assert_eq!(classify_open_route_id("https://github.com/org/repo", true).unwrap(), "l0_normalize");
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

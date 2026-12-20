@@ -15,7 +15,8 @@ use crate::sources::packages::PackagesAdapter;
 use crate::sources::monid::{
     parse_explicit_monid_endpoint, MonidDynamicEndpointAdapter, MonidExecutionPolicy,
 };
-use crate::sources::{SourceAdapter, SourceRegistry};
+use crate::sources::{classify_open_route_id, SourceAdapter, SourceRegistry};
+use crate::profile::resolved_obsidian_isolation_enabled;
 use crate::telemetry::{classify_error, record_operation, record_operation_to};
 use crate::types::{
     canonicalize_locator, strip_sensitive_query, CitationEntry, DeliveryMode, EvidenceItem,
@@ -73,6 +74,80 @@ fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cach
 }
 
 fn should_run_delta_rerank(hop: usize, max_hops: usize) -> bool { hop < max_hops }
+
+#[derive(Debug, Clone, Copy)]
+enum AutoOpenQueue { Scout, Trail, Snippet }
+
+struct AutoOpenPolicy {
+    explicit_sources: Option<Vec<String>>,
+    local_only: bool,
+    internal_only: bool,
+    trail_budget: usize,
+}
+
+impl AutoOpenPolicy {
+    fn new(opts: &QueryOptions, selected_sources: &[String], local_only: bool) -> Self {
+        let internal_only = selected_sources.iter().all(|id| matches!(
+            id.as_str(), "obsidian_qmd" | "linear" | "sag" | "hindsight"
+        ));
+        Self {
+            explicit_sources: opts.explicit_sources.clone(),
+            local_only,
+            internal_only,
+            trail_budget: 2,
+        }
+    }
+
+    fn source_matches(explicit: &str, route: &str) -> bool {
+        let explicit = explicit.trim();
+        explicit == route
+            || (explicit == "academic" && route == "academic")
+            || (explicit == "x_public" && route == "x_public")
+            || (explicit.starts_with("monid:") && route.starts_with("monid:")
+                && explicit.split(':').next() == route.split(':').next())
+    }
+
+    fn allowed(&mut self, origin: &str, locator: &str, queue: AutoOpenQueue) -> bool {
+        let route = match classify_open_route_id(locator, false) {
+            Ok(route) => route,
+            Err(_) => return false,
+        };
+        if self.local_only && origin == "obsidian_qmd" && locator.starts_with("http") {
+            return false;
+        }
+        if let Some(explicit) = &self.explicit_sources {
+            let whitelisted = explicit.iter().any(|id| Self::source_matches(id, &route));
+            let scout_revalidation = matches!(queue, AutoOpenQueue::Scout)
+                && origin.starts_with("model_search:")
+                && explicit.iter().any(|id| id.starts_with("model_search:"));
+            if !whitelisted && !scout_revalidation {
+                return false;
+            }
+        } else if self.internal_only {
+            return false;
+        } else if matches!(queue, AutoOpenQueue::Snippet) && route == "http_fetch" {
+            // Automatic snippet upgrades are restricted to an explicitly authorized source.
+            return false;
+        }
+        if matches!(queue, AutoOpenQueue::Trail) {
+            if self.trail_budget == 0 { return false; }
+            self.trail_budget -= 1;
+        }
+        true
+    }
+}
+
+fn auto_open_queue(origin: &str, trail: bool, snippet: bool) -> AutoOpenQueue {
+    if origin == "scout_verified_primary" || origin.starts_with("model_search:") {
+        AutoOpenQueue::Scout
+    } else if trail {
+        AutoOpenQueue::Trail
+    } else if snippet {
+        AutoOpenQueue::Snippet
+    } else {
+        AutoOpenQueue::Trail
+    }
+}
 
 pub fn deterministic_rerank_score(question: &str, item: &EvidenceItem) -> f64 { lexical_relevance(question, item) }
 
@@ -1186,8 +1261,7 @@ impl ResearchEngine {
                 }
             }
             let search_outputs = futures::future::join_all(search_futs).await;
-            let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
-            let judge_t0 = Instant::now();
+            let fetch_ms;
             let mut hop_raw_items = Vec::new();
             for (src, res) in search_outputs {
                 match res {
@@ -1240,6 +1314,7 @@ impl ResearchEngine {
             let mut scout_lead_urls: Vec<String> = Vec::new();
             let mut primary_trail_leads: Vec<String> = Vec::new();
             let mut seen_lead_keys = HashSet::new();
+            let obsidian_isolation = resolved_obsidian_isolation_enabled() || hub.local_only();
             for it in &hop_raw_items {
                 if it.tier == EvidenceTier::ScoutLead {
                     for u in &it.extracted_leads {
@@ -1254,6 +1329,9 @@ impl ResearchEngine {
                         if is_structured_vertical_locator(u)
                             || (allow_https_outbound && u.starts_with("https://"))
                         {
+                            if obsidian_isolation && it.source == "obsidian_qmd" && u.starts_with("http") {
+                                continue;
+                            }
                             let ck = canonicalize_locator(u);
                             if !ledger.read_locators.contains(&ck) && seen_lead_keys.insert(ck) {
                                 primary_trail_leads.push(u.clone());
@@ -1301,13 +1379,29 @@ impl ResearchEngine {
                 }
             }
 
-            let open_futs = to_open_urls.into_iter().map(|(origin, url)| async move {
-                let res =
-                    tokio::time::timeout(source_timeout, self.sources.open_locator(&url, Some((1, 80))))
-                        .await;
+            let mut open_policy = AutoOpenPolicy::new(
+                &opts,
+                &selected_source_ids,
+                obsidian_isolation,
+            );
+            let permitted = to_open_urls.into_iter().filter(|(origin, url)| {
+                let queue = auto_open_queue(
+                    origin,
+                    origin == "trail_verified_primary",
+                    origin != "trail_verified_primary" && origin != "scout_verified_primary",
+                );
+                open_policy.allowed(origin, url, queue)
+            });
+            let open_futs = permitted.map(|(origin, url)| async move {
+                let res = tokio::time::timeout(
+                    source_timeout,
+                    self.sources.open_locator(&url, Some((1, 80))),
+                ).await;
                 (origin, url, res)
             });
             let opened_results = futures::future::join_all(open_futs).await;
+            fetch_ms = fetch_t0.elapsed().as_millis() as u64;
+            let judge_t0 = Instant::now();
             let mut primary_fetches = 0usize;
             for (origin, _url, res) in opened_results {
                 if let Ok(Ok(opened)) = res {
