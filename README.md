@@ -179,6 +179,10 @@ Read `reply_review.items` separately from findings. Experiences remain limited t
 
 ### Delivery Modes (`--mode`)
 
+Query traces use honest terminal labels. The possible labels are `checkpoint_pause`, `escalate_next_hop`, `fast_mode_single_hop`, `stop_sufficient`, `stop_empty`, `stop_max_hops`, and `stop_insufficient`. `stop_sufficient` requires a judge decision of `sufficient=true` and at least one independent primary family. Empty evidence is reported as `stop_empty`.
+
+Obsidian QMD uses deterministic relaxed queries when the initial BM25 search returns fewer than two hits. If QMD returns no usable hit, the local read-only fallback performs a path-only scan of up to 4,000 Markdown files, then reads at most 500 note bodies when more candidates are needed. Every local path is confined to the configured vault roots, and prompt-injection screening runs on every evidence item before delivery.
+
 - `auto`: Balanced multi-hop verification.
 - `fast`: Single-hop low-latency lookup (skips model-search scouts unless explicitly requested).
 - `batch`: Full multi-hop verification returning a single final JSON report.

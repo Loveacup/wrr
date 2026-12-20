@@ -1,5 +1,6 @@
 use serde_json::json;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,7 +45,7 @@ use wrr::sources::model_search::{
     build_scout_lead_item, extract_markdown_and_bare_links, parse_opencli_grok_status,
     DeepSeekScout, GrokConfig, GrokScout, GROK_RELAY_TIMEOUT_SECS,
 };
-use wrr::sources::obsidian_qmd::{extract_wikilinks, parse_yaml_frontmatter, ObsidianQmdAdapter};
+use wrr::sources::obsidian_qmd::{build_relaxed_qmd_queries, extract_wikilinks, parse_yaml_frontmatter, ObsidianQmdAdapter};
 use wrr::sources::opencli::{
     build_agent_reach_search_args, extract_cli_error_detail, is_login_or_bridge_error,
     parse_first_json_value,
@@ -368,7 +369,7 @@ fn test_three_host_checkpoints_trigger_correctly() {
     assert!(matches!(sf, Some(HostCheckpoint::ScopeFork { .. })));
 
     // 2. PremiseContradicted
-    let pc = evaluate_checkpoints("Why did X get removed?", None, 3, 4, &["ev_primary_1".into()], None);
+    let pc = evaluate_checkpoints("Why did X get removed?", None, 3, 4, &["ev_primary_1".into(), "ev_primary_2".into()], None);
     assert!(matches!(pc, Some(HostCheckpoint::PremiseContradicted { .. })));
 
     // 3. HeavyActionGate (triggers when max_hops > 6 without steering, cleared when steering provided)
@@ -389,6 +390,8 @@ fn test_three_host_checkpoints_trigger_correctly() {
 
 #[test]
 fn test_obsidian_frontmatter_zones_wikilinks_and_backlinks() {
+    assert_eq!(build_relaxed_qmd_queries("请解释 Rust v3 依赖管理的性能问题"), vec!["rust".to_string(), "v3".to_string()]);
+    assert_eq!(build_relaxed_qmd_queries("依赖管理性能问题"), vec!["依赖管理".to_string(), "赖管理性".to_string()]);
     let tmp = tempfile::tempdir().unwrap();
     let area_dir = tmp.path().join("20-Areas/tech");
     std::fs::create_dir_all(&area_dir).unwrap();
@@ -2288,15 +2291,21 @@ async fn test_v022_verify_premise_guard_sufficiency_fidelity_outbound_leads_nois
     let judge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let judge_addr = judge_listener.local_addr().unwrap();
     let judge_base = format!("http://{}", judge_addr);
+    let decision_calls = Arc::new(AtomicUsize::new(0));
+    let decision_calls_server = decision_calls.clone();
     let judge_srv = tokio::spawn(async move {
         for _ in 0..16 {
             let Ok((mut stream, _)) = judge_listener.accept().await else {
                 break;
             };
+            let decision_calls_connection = decision_calls_server.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16384];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("research depth controller") {
+                    decision_calls_connection.fetch_add(1, Ordering::SeqCst);
+                }
                 let content = if req.contains("research depth controller") {
                     r#"{"should_continue":false,"sufficient":false,"sufficiency":0.32,"answerable":0.4,"next_queries":[],"next_sources":[],"open_gaps":[],"checkpoint":null,"rationale":"mock judge says insufficient"}"#
                 } else if req.contains("evidence reranker") {
@@ -2429,6 +2438,7 @@ async fn test_v022_verify_premise_guard_sufficiency_fidelity_outbound_leads_nois
         .await
         .unwrap();
     assert_eq!(resp.judgment.independent_primary_families, 1);
+    assert!(decision_calls.load(Ordering::SeqCst) >= 1, "explicit local judge must execute one terminal decision");
     assert!(
         !resp.judgment.sufficient,
         "local judge sufficient=false MUST NOT be overridden to true by primary_families >= 1"

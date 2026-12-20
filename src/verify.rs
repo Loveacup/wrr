@@ -2,6 +2,7 @@ use crate::decision::{
     enforce_exa_primary_priority, is_source_healthy, ClaimsAndLeads, DecisionRouter, HopDecisionState, JudgeMode,
     NextHopDecision, SourceDescriptor,
 };
+use crate::decision::heuristic_judge::HeuristicJudge;
 use crate::doctor::load_cached_health_map;
 use crate::secrets::SecretStore;
 use crate::session::{
@@ -20,7 +21,7 @@ use crate::profile::resolved_obsidian_isolation_enabled;
 use crate::telemetry::{classify_error, record_operation, record_operation_to};
 use crate::types::{
     canonicalize_locator, strip_sensitive_query, CitationEntry, DeliveryMode, EvidenceItem,
-    EvidenceTier, FaultClass, HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth,
+    EvidenceTier, FaultClass, HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth, fnv1a_64,
 };
 use anyhow::Result;
 use regex::Regex;
@@ -38,15 +39,35 @@ const MAX_DELTA_RERANK_CANDIDATES: usize = 8;
 #[derive(Debug, Clone, Copy)]
 struct CachedRerank { score: f64, injection_flagged: bool }
 
-fn rerank_cache_key(item: &EvidenceItem) -> String {
-    if item.canonical_key.trim().is_empty() { canonicalize_locator(&item.locator) } else { item.canonical_key.clone() }
+fn rerank_cache_key(item: &EvidenceItem) -> (String, u8, u8, u64) {
+    let id = if item.id.trim().is_empty() { canonicalize_locator(&item.locator) } else { item.id.clone() };
+    let tier = match item.tier { EvidenceTier::Primary => 0, EvidenceTier::ScoutLead => 1 };
+    let depth = match item.read_depth { ReadDepth::SnippetOnly => 0, ReadDepth::PartialWindow => 1, ReadDepth::FullText => 2 };
+    (id, tier, depth, fnv1a_64(item.best_text().as_bytes()))
+}
+
+fn cjk_lexical_score(question: &str, text: &str) -> f64 {
+    let mut q = HashSet::new();
+    let mut t = HashSet::new();
+    let collect_ascii = |value: &str, set: &mut HashSet<String>| {
+        for token in value.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if token.len() >= 2 { set.insert(token.to_ascii_lowercase()); }
+        }
+    };
+    collect_ascii(question, &mut q);
+    collect_ascii(text, &mut t);
+    let q_chars: Vec<char> = question.chars().filter(|c| ('㐀'..='鿿').contains(c)).collect();
+    let t_chars: Vec<char> = text.chars().filter(|c| ('㐀'..='鿿').contains(c)).collect();
+    for window in q_chars.windows(2) { q.insert(window.iter().collect::<String>()); }
+    for window in t_chars.windows(2) { t.insert(window.iter().collect::<String>()); }
+    if q.is_empty() { return HeuristicJudge::lexical_overlap_score(question, text); }
+    let overlap = q.iter().filter(|token| t.contains(*token)).count() as f64 / q.len() as f64;
+    (0.15 + overlap * 0.85).min(0.99).max(HeuristicJudge::lexical_overlap_score(question, text))
 }
 
 fn lexical_relevance(question: &str, item: &EvidenceItem) -> f64 {
-    let text = format!("{} {}", item.title, item.best_text()).to_ascii_lowercase();
-    let terms: Vec<String> = question.split(|c: char| !c.is_alphanumeric()).filter(|term| term.len() >= 3).map(|term| term.to_ascii_lowercase()).collect();
-    let matched = terms.iter().filter(|term| text.contains(term.as_str())).count();
-    let lexical = if terms.is_empty() { 0.0 } else { matched as f64 / terms.len() as f64 };
+    let text = format!("{} {}", item.title, item.best_text());
+    let lexical = cjk_lexical_score(question, &text);
     let primary_bonus = if item.tier == EvidenceTier::Primary { 0.2 } else { 0.0 };
     (primary_bonus + lexical * 0.8).clamp(0.0, 1.0)
 }
@@ -68,7 +89,7 @@ pub fn cap_delta_rerank_candidates(question: &str, items: &[EvidenceItem]) -> Ve
     delta_rerank_order(question, items).into_iter().take(MAX_DELTA_RERANK_CANDIDATES).map(|idx| items[idx].clone()).collect()
 }
 
-fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cache: &HashMap<String, CachedRerank>) -> Vec<EvidenceItem> {
+fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cache: &HashMap<(String, u8, u8, u64), CachedRerank>) -> Vec<EvidenceItem> {
     let uncached: Vec<EvidenceItem> = items.iter().filter(|item| !cache.contains_key(&rerank_cache_key(item))).cloned().collect();
     cap_delta_rerank_candidates(question, &uncached)
 }
@@ -345,13 +366,12 @@ pub fn evaluate_checkpoints_for_hop(
     judge_checkpoint: Option<HostCheckpoint>,
 ) -> Option<HostCheckpoint> {
     let comparative = is_comparative_or_open_query(question);
-    let allow_premise_contradicted = if comparative {
-        hop >= 2 && corroborating_contradiction_families >= 2
-    } else if hop <= 1 && max_hops > 1 {
-        corroborating_contradiction_families >= 2
-    } else {
-        corroborating_contradiction_families >= 1 || !contradicted_evidence_ids.is_empty()
-    };
+    // A contradiction is a pause only when two independent families corroborate it and a later
+    // hop still exists. Evidence wording alone never satisfies this gate.
+    let allow_premise_contradicted = hop < max_hops
+        && corroborating_contradiction_families >= 2
+        && !contradicted_evidence_ids.is_empty()
+        && (!comparative || hop >= 2);
 
     if let Some(cp) = judge_checkpoint {
         match cp {
@@ -372,7 +392,7 @@ pub fn evaluate_checkpoints_for_hop(
                     .to_string(),
         });
     }
-    if steering.is_none() && (max_hops > 6 || planned_fetches > 15) {
+    if steering.is_none() && ((hop == 0 && max_hops > 6) || planned_fetches > 15) {
         return Some(HostCheckpoint::HeavyActionGate {
             action: format!(
                 "Deep multi-hop fan-out (max_hops={}, planned_fetches={})",
@@ -386,8 +406,8 @@ pub fn evaluate_checkpoints_for_hop(
     None
 }
 
-/// Evaluates the three HostCheckpoint gates (backward-compatible helper assuming hop >= 2 when
-/// called outside the hop loop, while still enforcing comparative multi-corroboration protection).
+/// Evaluates the three HostCheckpoint gates for a pre-dispatch plan. HeavyActionGate is therefore
+/// evaluated at hop 0, while contradiction safety still requires a later hop and two families.
 pub fn clear_redundant_checkpoint(
     checkpoint: Option<HostCheckpoint>,
     sufficient: bool,
@@ -431,7 +451,7 @@ pub fn evaluate_checkpoints(
     evaluate_checkpoints_for_hop(
         question,
         steering,
-        2,
+        0,
         max_hops,
         planned_fetches,
         contradicted_evidence_ids,
@@ -1018,7 +1038,7 @@ impl ResearchEngine {
         let mut active_checkpoint: Option<HostCheckpoint> = None;
         let mut pending_next_queries: Vec<String> = Vec::new();
         let mut pending_next_sources: Vec<String> = Vec::new();
-        let mut rerank_cache: HashMap<String, CachedRerank> = HashMap::new();
+        let mut rerank_cache: HashMap<(String, u8, u8, u64), CachedRerank> = HashMap::new();
 
         for hop in 1..=effective_max_hops {
             let hop_t0 = Instant::now();
@@ -1462,6 +1482,14 @@ impl ResearchEngine {
 
             ledger.upsert_evidence(hop_raw_items);
 
+            // Screen newly fetched evidence before any early-stop branch, including terminal and fast hops.
+            for item in &mut ledger.evidence_items {
+                let evidence_text = format!("{} {}", item.title, item.best_text());
+                if HeuristicJudge::is_prompt_injection(&evidence_text) {
+                    item.injection_flagged = true;
+                    if !dropped_injections.contains(&item.id) { dropped_injections.push(item.id.clone()); }
+                }
+            }
             // A hop with no new independent primary family cannot improve the answer. Stop before
             // rerank, claim verification, and next-hop synthesis while retaining all evidence.
             let pre_rerank_families = ledger.independent_primary_families();
@@ -1523,14 +1551,26 @@ impl ResearchEngine {
                 rerank_scores = rerank.scores;
             }
             for item in &mut ledger.evidence_items {
+                // Local screening always covers every evidence item, including uncapped and fast paths.
+                let evidence_text = format!("{} {}", item.title, item.best_text());
+                let local_injection = HeuristicJudge::is_prompt_injection(&evidence_text);
                 let key = rerank_cache_key(item);
                 let cached = rerank_cache.get(&key).copied();
-                let score = cached.map(|entry| entry.score).or_else(|| rerank_scores.get(&item.id).copied()).unwrap_or_else(|| deterministic_rerank_score(&opts.question, item));
-                let injection_flagged = cached.map(|entry| entry.injection_flagged).unwrap_or_else(|| rerank_injections.contains(&item.id));
-                rerank_cache.insert(key, CachedRerank { score, injection_flagged });
-                if injection_flagged { item.injection_flagged = true; item.relevance_score = 0.0; } else {
+                let judge_score = rerank_scores.get(&item.id).copied();
+                let score = cached.map(|entry| entry.score).or(judge_score).unwrap_or_else(|| deterministic_rerank_score(&opts.question, item));
+                let injection_flagged = local_injection || cached.map(|entry| entry.injection_flagged).unwrap_or(false) || rerank_injections.contains(&item.id);
+                // Cache only scores returned by the actual reranker. Lexical fallback is deliberately uncached.
+                if let Some(judge_score) = judge_score {
+                    rerank_cache.entry(key).or_insert(CachedRerank { score: judge_score, injection_flagged: rerank_injections.contains(&item.id) });
+                }
+                if injection_flagged {
+                    item.injection_flagged = true;
+                    item.relevance_score = 0.0;
+                } else {
+                    let lexical = cjk_lexical_score(&opts.question, item.best_text());
+                    let base_score = score.max(lexical);
                     let retracted = item.metadata.get("is_retracted").and_then(|v| v.as_bool()).unwrap_or(false);
-                    item.relevance_score = if retracted { score * 0.45 } else { score };
+                    item.relevance_score = if retracted { base_score * 0.45 } else { base_score };
                 }
             }
 
@@ -1601,7 +1641,7 @@ impl ResearchEngine {
                     if ver.supported && !item_mut.verified_claims.contains(top_claim) {
                         item_mut.verified_claims.push(top_claim.clone());
                     }
-                    if ver.contradicted {
+                    if ver.contradicted && last_judge_backend != "heuristic" && last_judge_backend != "none" {
                         contradicted_ids.push(item_mut.id.clone());
                         contradicted_families.insert(item_mut.source_family.clone());
                     }
@@ -1685,7 +1725,10 @@ impl ResearchEngine {
                 counter_evidence_checked: ledger.counter_evidence_checked,
                 tried_queries: ledger.tried_queries.clone(),
             };
-            let next_dec = if hop == effective_max_hops {
+            let next_dec = if hop == effective_max_hops
+                && opts.delivery_mode == DeliveryMode::Fast
+                && matches!(opts.judge_mode, JudgeMode::Auto | JudgeMode::Heuristic)
+            {
                 NextHopDecision {
                     backend: last_judge_backend.clone(),
                     should_continue: false,
@@ -1716,15 +1759,23 @@ impl ResearchEngine {
             last_rationale = next_dec.rationale.clone();
             ledger.open_gaps = next_dec.open_gaps.clone();
 
+            let planned_fetches = if next_dec.should_continue {
+                next_dec.next_sources.len().max(next_dec.next_queries.len())
+            } else {
+                0
+            };
             active_checkpoint = evaluate_checkpoints_for_hop(
                 &opts.question,
                 opts.steering.as_deref(),
                 hop,
                 effective_max_hops,
-                raw_candidates_count,
+                planned_fetches,
                 &contradicted_ids,
                 contradicted_families.len(),
-                next_dec.checkpoint.clone(),
+                match (next_dec.should_continue, next_dec.checkpoint.clone()) {
+                    (false, Some(HostCheckpoint::HeavyActionGate { .. })) => None,
+                    (_, checkpoint) => checkpoint,
+                },
             );
             judge_ms = judge_t0.elapsed().as_millis() as u64;
             active_checkpoint = clear_redundant_checkpoint(
@@ -1755,8 +1806,14 @@ impl ResearchEngine {
                 "escalate_next_hop"
             } else if opts.delivery_mode == DeliveryMode::Fast {
                 "fast_mode_single_hop"
-            } else {
+            } else if next_dec.sufficient && cur_families > 0 {
                 "stop_sufficient"
+            } else if cur_families == 0 {
+                "stop_empty"
+            } else if hop == effective_max_hops {
+                "stop_max_hops"
+            } else {
+                "stop_insufficient"
             };
 
             let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
@@ -2038,7 +2095,7 @@ mod tests {
             "Rust architecture evidence", EvidenceTier::Primary, ReadDepth::FullText,
         )).collect();
         let mut cache = HashMap::new();
-        cache.insert(items[0].canonical_key.clone(), CachedRerank { score: 0.9, injection_flagged: false });
+        cache.insert(super::rerank_cache_key(&items[0]), CachedRerank { score: 0.9, injection_flagged: false });
         let first = uncached_delta_rerank_candidates("Rust architecture", &items, &cache);
         assert_eq!(first.len(), 8);
         assert!(!first.iter().any(|item| item.canonical_key == items[0].canonical_key));

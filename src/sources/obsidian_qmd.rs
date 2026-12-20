@@ -238,117 +238,86 @@ impl ObsidianQmdAdapter {
         serde_json::from_str(trimmed).context("invalid qmd results")
     }
 
-    /// Bounded read-only local `.md` fallback used ONLY when `vault_root` exists on disk
-    /// and local `qmd` is unavailable or fails to query a collection.
+    /// Deterministic, bounded read-only local `.md` fallback. Stage A indexes paths only,
+    /// then Stage B reads at most 500 candidate notes when path matches are insufficient.
     fn scan_local_vault_readonly(&self, query: &str, max_results: usize) -> Vec<EvidenceItem> {
         let roots = self.canonical_roots();
-        if roots.is_empty() {
-            return Vec::new();
-        }
-        let mut tokens = HashSet::new();
-        for word in query.split(|c: char| !c.is_alphanumeric()) {
-            if word.is_empty() { continue; }
-            tokens.insert(word.to_ascii_lowercase());
-            let mut prev = None;
-            for ch in word.chars() {
-                if ('㐀'..='鿿').contains(&ch) {
-                    if let Some(first) = prev { tokens.insert(format!("{first}{ch}")); }
-                    prev = Some(ch);
-                } else {
-                    prev = None;
-                }
-            }
-        }
-        if tokens.is_empty() || max_results == 0 { return Vec::new(); }
+        if roots.is_empty() || max_results == 0 { return Vec::new(); }
+        let ascii: Vec<String> = query.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(str::to_ascii_lowercase).filter(|s| (2..=12).contains(&s.len())).collect();
+        let chinese: Vec<char> = query.chars().filter(|c| ('㐀'..='鿿').contains(c))
+            .filter(|c| !matches!(c, '的' | '了' | '和' | '与' | '中' | '于' | '是' | '在' | '有' | '及')).collect();
+        let mut terms = ascii.clone();
+        for width in 2..=4 { terms.extend(chinese.windows(width).map(|w| w.iter().collect::<String>())); }
+        terms.sort(); terms.dedup();
+        if terms.is_empty() { return Vec::new(); }
+        fn excluded_dir(name: &str) -> bool { matches!(name, ".git" | ".obsidian" | ".trash" | "node_modules") }
 
-        let mut scored: Vec<(usize, PathBuf, usize)> = Vec::new();
+        let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
         let mut stack = roots.clone();
         let mut scanned = 0usize;
         while let Some(dir) = stack.pop() {
-            if scanned >= 500 {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
             for entry in entries.flatten() {
                 let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                }
-                if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
-                    continue;
-                }
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) && p.is_file() {
-                    if scanned >= 500 { break; }
-                    scanned += 1;
-                    let Some((p, root)) = Self::confine(&p, &roots) else { continue; };
-                    if let Ok(mut low) = std::fs::read_to_string(&p) {
-                        low.make_ascii_lowercase();
-                        let fname_low = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_ascii_lowercase();
-                        let mut score = 0usize;
-                        let mut matched_line = None;
-                        for tok in &tokens {
-                            if fname_low.contains(tok) {
-                                score += 3;
-                            }
-                            if let Some(pos) = low.find(tok) {
-                                score += 2;
-                                matched_line = Some(matched_line.unwrap_or(pos).min(pos));
-                            }
-                        }
-                        if score > 0 {
-                            let line = low[..matched_line.unwrap_or(0)].bytes().filter(|b| *b == b'\n').count() + 1;
-                            scored.push((score, p, line));
-                        }
-                    }
-                }
+                let Ok(ft) = entry.file_type() else { continue; };
+                if ft.is_symlink() { continue; }
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue; };
+                if ft.is_dir() { if !excluded_dir(name) { stack.push(p); } continue; }
+                if scanned >= 4_000 { break; }
+                if !ft.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) { continue; }
+                scanned += 1;
+                let Some((confined, root)) = Self::confine(&p, &roots) else { continue; };
+                let rel = confined.strip_prefix(&root).unwrap_or(&confined).to_string_lossy().to_ascii_lowercase();
+                let score = terms.iter().filter_map(|term| rel.contains(term).then_some(if term.is_ascii() { 4 } else { 2 })).sum();
+                if score > 0 { candidates.push((score, confined, root)); }
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut items = Vec::new();
-        for (score, path, hit_line) in scored.into_iter().take(max_results) {
-            let start = hit_line.saturating_sub(12).max(1);
-            let end = hit_line + 38;
-            if let Ok(opened) = self.read_note_window(&path, Some((start, end)), false) {
-                let mut item = EvidenceItem::new(
-                    "obsidian_qmd",
-                    &opened.locator,
-                    &opened.title,
-                    opened.content.chars().take(360).collect::<String>(),
-                    EvidenceTier::Primary,
-                    opened.read_depth,
-                );
-                if let Some(fam) = self.source_family_for(&opened.locator, &roots) {
-                    item.source_family = fam;
+        if candidates.len() < max_results {
+            let mut body_stack = roots.clone();
+            let mut body_scanned = 0usize;
+            while let Some(dir) = body_stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let Ok(ft) = entry.file_type() else { continue; };
+                    if ft.is_symlink() { continue; }
+                    let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue; };
+                    if ft.is_dir() { if !excluded_dir(name) { body_stack.push(p); } continue; }
+                    if body_scanned >= 500 { break; }
+                    if !ft.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) { continue; }
+                    body_scanned += 1;
+                    let Some((confined, root)) = Self::confine(&p, &roots) else { continue; };
+                    if candidates.iter().any(|(_, existing, _)| existing == &confined) { continue; }
+                    let Ok(raw) = std::fs::read_to_string(&confined) else { continue; };
+                    let lower = raw.to_lowercase();
+                    let score = terms.iter().filter_map(|term| lower.contains(term).then_some(if term.is_ascii() { 5 } else { 3 })).sum();
+                    if score > 0 { candidates.push((score, confined, root)); }
                 }
-                item.relevance_score = (0.55 + (score as f64 * 0.05)).min(0.95);
-                item.excerpt = Some(opened.content);
-                item.vault_zone = opened.vault_zone;
-                item.vault_status = opened.vault_status;
-                item.wikilinks = opened.wikilinks;
-                item.backlinks = opened.backlinks;
-                item.extracted_leads = opened.extracted_leads;
-                item.published_at = opened.published_at;
-                item.updated_at = opened.updated_at;
-                item.metadata = serde_json::json!({
-                    "line_range": opened.line_range,
-                    "total_lines": opened.total_lines,
-                    "matched_line": hit_line,
-                    "vault_rel_path": opened.metadata.get("vault_rel_path"),
-                    "mode": "local_md_scan",
-                    "via_remote_hub": false,
-                    "search_backend": "vault_direct_scan"
-                });
-                items.push(item);
             }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
-        items
+
+        candidates.into_iter().take(max_results).filter_map(|(score, path, root)| {
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let lower = raw.to_lowercase();
+            let hit = terms.iter().filter_map(|term| lower.find(term)).min().unwrap_or(0);
+            let line = raw[..hit].chars().filter(|c| *c == '\n').count() + 1;
+            let opened = self.read_note_window(&path, Some((line.saturating_sub(12).max(1), line + 38)), false).ok()?;
+            let mut item = EvidenceItem::new("obsidian_qmd", &opened.locator, &opened.title,
+                opened.content.chars().take(360).collect::<String>(), EvidenceTier::Primary, opened.read_depth);
+            item.source_family = self.source_family_for(&opened.locator, &roots).or_else(|| self.source_family_for(&opened.locator, std::slice::from_ref(&root))).unwrap_or(item.source_family);
+            item.relevance_score = (0.55 + score as f64 * 0.05).min(0.95);
+            item.excerpt = Some(opened.content); item.vault_zone = opened.vault_zone; item.vault_status = opened.vault_status;
+            item.wikilinks = opened.wikilinks; item.backlinks = opened.backlinks; item.extracted_leads = opened.extracted_leads;
+            item.published_at = opened.published_at; item.updated_at = opened.updated_at;
+            item.metadata = serde_json::json!({"line_range": opened.line_range, "total_lines": opened.total_lines,
+                "matched_line": line, "vault_rel_path": opened.metadata.get("vault_rel_path"), "mode": "local_md_scan",
+                "via_remote_hub": false, "search_backend": "vault_direct_scan"});
+            Some(item)
+        }).collect()
     }
 
     fn primary_collection(&self) -> String {
@@ -610,6 +579,29 @@ pub fn extract_wikilinks(raw: &str) -> Vec<String> {
     out
 }
 
+pub fn build_relaxed_qmd_queries(query: &str) -> Vec<String> {
+    const STOP: &[char] = &['的', '了', '和', '与', '中', '于', '是', '在', '有', '及', '请'];
+    let mut out = Vec::new();
+    for token in query.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let token = token.to_ascii_lowercase();
+        if (2..=12).contains(&token.len()) && !out.contains(&token) {
+            out.push(token);
+            if out.len() == 2 { return out; }
+        }
+    }
+    let chars: Vec<char> = query.chars().filter(|ch| ('㐀'..='鿿').contains(ch) && !STOP.contains(ch)).collect();
+    for width in (2..=4).rev() {
+        for window in chars.windows(width) {
+            let phrase: String = window.iter().collect();
+            if !out.contains(&phrase) {
+                out.push(phrase);
+                if out.len() == 2 { return out; }
+            }
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl SourceAdapter for ObsidianQmdAdapter {
     fn id(&self) -> &str {
@@ -646,67 +638,54 @@ impl SourceAdapter for ObsidianQmdAdapter {
         let collections = self.choose_collections(query);
         let mut qmd_succeeded = false;
         let bm25 = futures::future::join_all(
-            collections
-                .iter()
-                .map(|col| self.run_qmd_query("search", query, col, max_results)),
-        )
-        .await;
+            collections.iter().map(|col| self.run_qmd_query("search", query, col, max_results)),
+        ).await;
         let mut per_collection: Vec<Vec<Value>> = Vec::with_capacity(bm25.len());
         for res in bm25 {
-            if let Ok(hits) = res {
-                qmd_succeeded = true;
-                per_collection.push(hits);
-            }
+            if let Ok(hits) = res { qmd_succeeded = true; per_collection.push(hits); }
         }
-
-        // Semantic fallback (`vsearch`) if BM25 returned fewer than 2 hits
-        if per_collection.iter().map(Vec::len).sum::<usize>() < 2 {
-            let vsearch_cols = if self.query_all_collections {
-                collections.clone()
-            } else {
-                vec![self.primary_collection()]
-            };
-            let vres = futures::future::join_all(
-                vsearch_cols
-                    .iter()
-                    .map(|col| self.run_qmd_query("vsearch", query, col, max_results)),
-            )
-            .await;
-            for res in vres {
+        let mut qmd_hits = per_collection.iter().map(Vec::len).sum::<usize>();
+        if qmd_hits < 2 {
+            let relaxed = build_relaxed_qmd_queries(query);
+            let relaxed_runs = futures::future::join_all(relaxed.iter().flat_map(|relaxed_query| {
+                collections.iter().map(move |col| self.run_qmd_query("search", relaxed_query, col, max_results))
+            })).await;
+            for res in relaxed_runs {
                 if let Ok(hits) = res {
                     qmd_succeeded = true;
+                    qmd_hits += hits.len();
                     per_collection.push(hits);
                 }
+            }
+        }
+        // Avoid the slow semantic query once deterministic relaxed searches found enough hits.
+        if qmd_hits < 2 {
+            let vsearch_cols = if self.query_all_collections { collections.clone() } else { vec![self.primary_collection()] };
+            let vres = futures::future::join_all(vsearch_cols.iter().map(|col| self.run_qmd_query("vsearch", query, col, max_results))).await;
+            for res in vres {
+                if let Ok(hits) = res { qmd_succeeded = true; per_collection.push(hits); }
             }
         }
 
         // Query-all: round-robin interleave so every collection with hits survives the `max_results` cut.
         let raw_hits: Vec<Value> = if self.query_all_collections {
-            let mut iters: Vec<std::vec::IntoIter<Value>> =
-                per_collection.into_iter().map(Vec::into_iter).collect();
+            let mut iters: Vec<std::vec::IntoIter<Value>> = per_collection.into_iter().map(Vec::into_iter).collect();
             let mut out = Vec::new();
             loop {
                 let mut progressed = false;
                 for it in iters.iter_mut() {
-                    if let Some(v) = it.next() {
-                        out.push(v);
-                        progressed = true;
-                    }
+                    if let Some(v) = it.next() { out.push(v); progressed = true; }
                 }
-                if !progressed {
-                    break;
-                }
+                if !progressed { break; }
             }
             out
-        } else {
-            per_collection.into_iter().flatten().collect()
-        };
+        } else { per_collection.into_iter().flatten().collect() };
 
-        if !qmd_succeeded {
-            if !self.has_local_vault() {
-                return Err(anyhow!("qmd unavailable and no local vault exists"));
-            }
+        if (!qmd_succeeded || raw_hits.is_empty()) && self.has_local_vault() {
             return Ok(self.scan_local_vault_readonly(query, max_results));
+        }
+        if !qmd_succeeded {
+            return Err(anyhow!("qmd unavailable and no local vault exists"));
         }
 
         let family_roots = self.scan_roots();
