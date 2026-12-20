@@ -1396,7 +1396,6 @@ impl ResearchEngine {
                 }
             }
             let search_outputs = futures::future::join_all(search_futs).await;
-            let fetch_ms;
             let mut hop_raw_items = Vec::new();
             for (src, res) in search_outputs {
                 match res {
@@ -1552,7 +1551,7 @@ impl ResearchEngine {
                 (origin, url, res)
             });
             let opened_results = futures::future::join_all(open_futs).await;
-            fetch_ms = fetch_t0.elapsed().as_millis() as u64;
+            let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
             let judge_t0 = Instant::now();
             let mut primary_fetches = 0usize;
             for (origin, _url, res) in opened_results {

@@ -254,7 +254,7 @@ impl ProviderRuntime {
         let Some(opened) = self.opened_at_ms else {
             return true;
         };
-        now_ms < opened.saturating_add(self.config.cooldown.as_millis() as u128)
+        now_ms < opened.saturating_add(self.config.cooldown.as_millis())
     }
 
     pub fn slow_penalty_tier(&self, now_ms: u128) -> u8 {
