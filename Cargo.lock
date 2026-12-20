@@ -1778,6 +1778,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "roxmltree",
  "serde",
  "serde_json",

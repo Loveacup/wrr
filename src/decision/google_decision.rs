@@ -311,6 +311,7 @@ impl DecisionJudge for GoogleDecision1Judge {
             dropped_injection_ids: dropped,
             scores: scores_map,
             answerable: top_score,
+            actual_model: "unknown".to_string(),
         })
     }
 
@@ -434,6 +435,7 @@ impl DecisionJudge for GoogleDecision1Judge {
                 "gemini-decision-1 sufficient={:.3}, needs_counter={:.3}, primary_families={}",
                 suf, needs_counter, state.independent_primary_families
             ),
+            actual_model: "unknown".to_string(),
         })
     }
 }

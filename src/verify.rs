@@ -1,14 +1,16 @@
 use crate::decision::{
-    enforce_exa_primary_priority, is_source_healthy, DecisionRouter, HopDecisionState, JudgeMode,
-    SourceDescriptor,
+    enforce_exa_primary_priority, is_source_healthy, ClaimsAndLeads, DecisionRouter, HopDecisionState, JudgeMode,
+    NextHopDecision, SourceDescriptor,
 };
 use crate::doctor::load_cached_health_map;
 use crate::secrets::SecretStore;
 use crate::session::{
     count_independent_primary_families, SessionLedger, MIN_CORROBORATING_SCORE,
 };
+use crate::provider::{DecisionPrimitive, DecisionPrimitiveInput, LayeredDecisionPrimitive, dynamic_channel_labels};
 use crate::sources::academic::AcademicAdapter;
 use crate::sources::linear::LinearAdapter;
+use crate::sources::model_search;
 use crate::sources::packages::PackagesAdapter;
 use crate::sources::monid::{
     parse_explicit_monid_endpoint, MonidDynamicEndpointAdapter, MonidExecutionPolicy,
@@ -27,6 +29,104 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Upper bound for automatic hop>=2 provider fan-out. Explicit `--sources` remains authoritative.
+pub const MAX_AUTOMATIC_HOP_PROVIDER_FANOUT: usize = 8;
+const MAX_DELTA_RERANK_CANDIDATES: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedRerank { score: f64, injection_flagged: bool }
+
+fn rerank_cache_key(item: &EvidenceItem) -> String {
+    if item.canonical_key.trim().is_empty() { canonicalize_locator(&item.locator) } else { item.canonical_key.clone() }
+}
+
+fn lexical_relevance(question: &str, item: &EvidenceItem) -> f64 {
+    let text = format!("{} {}", item.title, item.best_text()).to_ascii_lowercase();
+    let terms: Vec<String> = question.split(|c: char| !c.is_alphanumeric()).filter(|term| term.len() >= 3).map(|term| term.to_ascii_lowercase()).collect();
+    let matched = terms.iter().filter(|term| text.contains(term.as_str())).count();
+    let lexical = if terms.is_empty() { 0.0 } else { matched as f64 / terms.len() as f64 };
+    let primary_bonus = if item.tier == EvidenceTier::Primary { 0.2 } else { 0.0 };
+    (primary_bonus + lexical * 0.8).clamp(0.0, 1.0)
+}
+
+fn delta_rerank_order(question: &str, items: &[EvidenceItem]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let a_primary = items[a].tier == EvidenceTier::Primary;
+        let b_primary = items[b].tier == EvidenceTier::Primary;
+        b_primary.cmp(&a_primary)
+            .then_with(|| lexical_relevance(question, &items[b]).partial_cmp(&lexical_relevance(question, &items[a])).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| rerank_cache_key(&items[a]).cmp(&rerank_cache_key(&items[b])))
+            .then_with(|| items[a].id.cmp(&items[b].id))
+    });
+    indices
+}
+
+pub fn cap_delta_rerank_candidates(question: &str, items: &[EvidenceItem]) -> Vec<EvidenceItem> {
+    delta_rerank_order(question, items).into_iter().take(MAX_DELTA_RERANK_CANDIDATES).map(|idx| items[idx].clone()).collect()
+}
+
+fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cache: &HashMap<String, CachedRerank>) -> Vec<EvidenceItem> {
+    let uncached: Vec<EvidenceItem> = items.iter().filter(|item| !cache.contains_key(&rerank_cache_key(item))).cloned().collect();
+    cap_delta_rerank_candidates(question, &uncached)
+}
+
+fn should_run_delta_rerank(hop: usize, max_hops: usize) -> bool { hop < max_hops }
+
+pub fn deterministic_rerank_score(question: &str, item: &EvidenceItem) -> f64 { lexical_relevance(question, item) }
+
+pub fn cap_automatic_hop_provider_fanout(
+    mut sources: Vec<String>,
+    explicit_sources: bool,
+) -> Vec<String> {
+    if !explicit_sources {
+        sources.truncate(MAX_AUTOMATIC_HOP_PROVIDER_FANOUT);
+    }
+    sources
+}
+
+pub fn hop2_fallback_allowed(question: &str, provider: &str) -> bool {
+    let q = question.to_ascii_lowercase();
+    let words: Vec<&str> = q.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has = |term: &str| {
+        if term.chars().all(|c| !c.is_ascii_alphanumeric()) {
+            q.contains(term)
+        } else {
+            words.iter().any(|word| *word == term)
+        }
+    };
+    match provider {
+        "academic" => ["paper", "academic", "citation", "benchmark", "research", "论文", "学术", "引用", "基准"].iter().any(|x| has(x)),
+        "packages" => ["package", "dependency", "library", "crate", "npm", "pypi", "依赖", "库", "编程"].iter().any(|x| has(x)),
+        "github" => ["code", "repository", "repo", "issue", "open-source", "developer", "github", "代码", "仓库", "开源", "开发"].iter().any(|x| has(x)),
+        _ => true,
+    }
+}
+
+/// Apply the one automatic hop>=2 source policy immediately before dispatch.
+/// Explicit `--sources` bypasses this function and remains byte-for-byte intact.
+pub fn gate_automatic_hop_sources(question: &str, sources: &mut Vec<String>) {
+    sources.retain(|source| hop2_fallback_allowed(question, source));
+}
+
+pub fn model_from_metadata(metadata: &serde_json::Map<String, Value>) -> String {
+    model_search::model_from_metadata(metadata)
+}
+
+/// Merge successful backend-reported model IDs in sorted order. Unknown never overrides evidence.
+pub fn merge_actual_model(current: &str, reported: &str) -> String {
+    let mut models: Vec<String> = current
+        .split('|')
+        .chain(reported.split('|'))
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"))
+        .map(ToOwned::to_owned)
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    if models.is_empty() { "unknown".to_string() } else { models.join("|") }
+}
 
 #[derive(Debug, Clone)]
 pub struct QueryOptions {
@@ -213,6 +313,38 @@ pub fn evaluate_checkpoints_for_hop(
 
 /// Evaluates the three HostCheckpoint gates (backward-compatible helper assuming hop >= 2 when
 /// called outside the hop loop, while still enforcing comparative multi-corroboration protection).
+pub fn clear_redundant_checkpoint(
+    checkpoint: Option<HostCheckpoint>,
+    sufficient: bool,
+    unresolved_gaps: usize,
+    contradicted_families: usize,
+) -> Option<HostCheckpoint> {
+    if !sufficient || unresolved_gaps != 0 {
+        return checkpoint;
+    }
+    match checkpoint {
+        Some(HostCheckpoint::HeavyActionGate {
+            action,
+            estimated_scope,
+            rationale,
+        }) => Some(HostCheckpoint::HeavyActionGate {
+            action,
+            estimated_scope,
+            rationale,
+        }),
+        Some(HostCheckpoint::PremiseContradicted {
+            premise,
+            counter_evidence_ids,
+            explanation,
+        }) if contradicted_families >= 2 => Some(HostCheckpoint::PremiseContradicted {
+            premise,
+            counter_evidence_ids,
+            explanation,
+        }),
+        _ => None,
+    }
+}
+
 pub fn evaluate_checkpoints(
     question: &str,
     steering: Option<&str>,
@@ -378,13 +510,7 @@ impl ResearchEngine {
         let secrets = SecretStore::new();
         let health_map = load_cached_health_map();
         let sources = SourceRegistry::new(secrets.clone(), health_map);
-        let router = DecisionRouter::new(judge_mode, secrets.clone());
-        Self {
-            secrets,
-            sources,
-            router,
-            cache_dir: None,
-        }
+        Self::with_components(judge_mode, secrets, sources)
     }
 
     /// Construct a `ResearchEngine` with remote hub fallback disabled (used by `wrr serve`).
@@ -392,13 +518,7 @@ impl ResearchEngine {
         let secrets = SecretStore::new();
         let health_map = load_cached_health_map();
         let sources = SourceRegistry::new_local_only(secrets.clone(), health_map);
-        let router = DecisionRouter::new(judge_mode, secrets.clone());
-        Self {
-            secrets,
-            sources,
-            router,
-            cache_dir: None,
-        }
+        Self::with_components(judge_mode, secrets, sources)
     }
 
     /// Construct a `ResearchEngine` with explicit `SecretStore` and `SourceRegistry`.
@@ -408,11 +528,13 @@ impl ResearchEngine {
         sources: SourceRegistry,
     ) -> Self {
         let router = DecisionRouter::new(judge_mode, secrets.clone());
+        let cache_dir = crate::profile::resolved_cache_dir();
+        sources.set_cache_dir(cache_dir.clone());
         Self {
             secrets,
             sources,
             router,
-            cache_dir: None,
+            cache_dir: Some(cache_dir),
         }
     }
 
@@ -501,8 +623,15 @@ impl ResearchEngine {
         let id = adapter.id();
         let hub = &self.sources.hub;
         let local = async {
-            tokio::time::timeout(timeout, adapter.search(query, 4)).await
-                .map_err(|_| anyhow::anyhow!("source '{id}' timed out"))?
+            if !self.sources.runtime_can_attempt(id) {
+                return Err(anyhow::anyhow!("source '{id}' breaker cooldown active"));
+            }
+            let started = Instant::now();
+            let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
+                .await
+                .map_err(|_| anyhow::anyhow!("source '{id}' timed out"))?;
+            self.sources.runtime_record(id, started.elapsed(), &result);
+            result
         };
         if !hub.prefers(id) {
             return Ok((local.await?, Value::Null));
@@ -802,6 +931,7 @@ impl ResearchEngine {
             }
         }
         let mut last_judge_backend = self.router.mode.as_str().to_string();
+        let mut last_actual_model = "unknown".to_string();
         let mut last_planner_backend = "heuristic".to_string();
         let mut last_screening = "local-only".to_string();
         let mut last_answerable: Option<f64> = None;
@@ -813,9 +943,12 @@ impl ResearchEngine {
         let mut active_checkpoint: Option<HostCheckpoint> = None;
         let mut pending_next_queries: Vec<String> = Vec::new();
         let mut pending_next_sources: Vec<String> = Vec::new();
+        let mut rerank_cache: HashMap<String, CachedRerank> = HashMap::new();
 
         for hop in 1..=effective_max_hops {
             let hop_t0 = Instant::now();
+            let plan_t0 = Instant::now();
+            let mut judge_ms: u64;
             let prev_families = ledger.independent_primary_families();
             let prev_unresolved_gaps = ledger.unresolved_gap_count();
 
@@ -837,9 +970,14 @@ impl ResearchEngine {
                         .await;
                     sel.selected_sources
                 }
+            } else if let Some(ref explicit) = opts.explicit_sources {
+                explicit.clone()
             } else {
                 let mut srcs = pending_next_sources.clone();
-                srcs.retain(|s| !self.sources.is_disabled(s));
+                srcs.retain(|s| {
+                    !self.sources.is_disabled(s)
+                        && (hop < 2 || hop2_fallback_allowed(&opts.question, s))
+                });
                 crate::decision::filter_unrequested_monid_fanout(
                     &opts.question,
                     opts.context.as_deref(),
@@ -865,9 +1003,13 @@ impl ResearchEngine {
                     }
                 }
                 enforce_exa_primary_priority(&mut srcs, &all_descriptors);
-                srcs.truncate(4);
-                srcs
+                cap_automatic_hop_provider_fanout(srcs, opts.explicit_sources.is_some())
             };
+
+            // Unified automatic hop>=2 gate. Explicit `--sources` is intentionally untouched.
+            if hop >= 2 && opts.explicit_sources.is_none() {
+                gate_automatic_hop_sources(&opts.question, &mut selected_source_ids);
+            }
 
             // Delivery mode source adjustments on hop 1 when caller did not pass explicit --sources
             if hop == 1 && opts.explicit_sources.is_none() {
@@ -914,6 +1056,34 @@ impl ResearchEngine {
                 }
             }
 
+            if hop == 1 && opts.explicit_sources.is_none() {
+                let primitive = LayeredDecisionPrimitive;
+                let candidates = selected_source_ids
+                    .iter()
+                    .flat_map(|id| dynamic_channel_labels(id, id))
+                    .collect();
+                if let Ok(output) = primitive.select(DecisionPrimitiveInput {
+                    question: opts.question.clone(),
+                    candidates,
+                }).await {
+                    let mut layered_ids = Vec::new();
+                    for label in output.selected {
+                        if !layered_ids.iter().any(|id| id == &label.provider) {
+                            layered_ids.push(label.provider);
+                        }
+                    }
+                    if !layered_ids.is_empty() {
+                        selected_source_ids = layered_ids;
+                    }
+                }
+            }
+
+            if opts.explicit_sources.is_none() {
+                selected_source_ids.retain(|id| {
+                    self.sources.runtime_snapshot(id).state != crate::provider::BreakerState::Open
+                });
+            }
+
             let mut selected_descs: Vec<SourceDescriptor> = all_descriptors
                 .iter()
                 .filter(|d| selected_source_ids.contains(&d.id))
@@ -955,9 +1125,11 @@ impl ResearchEngine {
                 }
                 ledger.counter_evidence_checked = true;
                 let mut map = BTreeMap::new();
-                for s in &selected_descs {
+                // Keep counter-evidence queries provider-specific. Reusing one identical query
+                // across a fixed provider round creates redundant fan-out and defeats dialects.
+                for (idx, s) in selected_descs.iter().enumerate() {
                     let q = counter_qs
-                        .first()
+                        .get(idx % counter_qs.len().max(1))
                         .cloned()
                         .unwrap_or_else(|| format!("{} limitations tradeoffs", opts.question));
                     map.insert(s.id.clone(), vec![q]);
@@ -981,6 +1153,8 @@ impl ResearchEngine {
             }
 
             // 3. Concurrent source search fan-out with timeout + sanitized telemetry recording
+            let plan_ms = plan_t0.elapsed().as_millis() as u64;
+            let fetch_t0 = Instant::now();
             let mut search_futs = Vec::new();
             for (src_id, qs) in &dialect_queries {
                 if let Some(adapter) = self
@@ -1012,11 +1186,31 @@ impl ResearchEngine {
                 }
             }
             let search_outputs = futures::future::join_all(search_futs).await;
+            let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
+            let judge_t0 = Instant::now();
             let mut hop_raw_items = Vec::new();
             for (src, res) in search_outputs {
                 match res {
                     Ok((mut items, meta)) => {
-                        if !meta.is_null() { source_metadata.insert(src, meta); }
+                        let mut meta = if meta.is_null() { json!({}) } else { meta };
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("channel_labels".to_string(), self.sources.runtime_labels(&src));
+                            let runtime = self.sources.runtime_snapshot(&src);
+                            obj.insert("breaker_state".to_string(), json!(runtime.state));
+                            obj.insert("attempts".to_string(), json!(runtime.accounting.attempts));
+                            obj.insert("empty_results".to_string(), json!(runtime.accounting.empty_results));
+                        }
+                        if src.starts_with("model_search:") {
+                            let reported = model_from_metadata(meta.as_object().unwrap_or(&serde_json::Map::new()));
+                            last_actual_model = merge_actual_model(&last_actual_model, &reported);
+                            for item in &items {
+                                if let Some(metadata) = item.metadata.as_object() {
+                                    let reported = model_from_metadata(metadata);
+                                    last_actual_model = merge_actual_model(&last_actual_model, &reported);
+                                }
+                            }
+                        }
+                        source_metadata.insert(src, meta);
                         hop_raw_items.append(&mut items);
                     }
                     Err(e) if hub.prefers(&src) => return Err(anyhow::anyhow!("{src}: {e}")),
@@ -1174,38 +1368,86 @@ impl ResearchEngine {
 
             ledger.upsert_evidence(hop_raw_items);
 
-            // 5. Rerank & Injection Screening via DecisionRouter
-            let rerank = self
-                .router
-                .rerank_and_screen(&opts.question, &ledger.evidence_items, 12)
-                .await;
-            last_judge_backend = rerank.backend.clone();
-            last_screening = rerank.screening.clone();
-            last_answerable = rerank.answerable;
-            for inj_id in &rerank.dropped_injection_ids {
-                if !dropped_injections.contains(inj_id) {
-                    dropped_injections.push(inj_id.clone());
+            // A hop with no new independent primary family cannot improve the answer. Stop before
+            // rerank, claim verification, and next-hop synthesis while retaining all evidence.
+            let pre_rerank_families = ledger.independent_primary_families();
+            let pre_rerank_new_families = pre_rerank_families.saturating_sub(prev_families);
+            if hop >= 2 && pre_rerank_new_families == 0 {
+                let reason = format!(
+                    "marginal_gain_zero_circuit_breaker (hop={}, delta_primary_families=0, delta_gaps_resolved=0)",
+                    hop
+                );
+                early_stop_reason = Some(reason.clone());
+                last_rationale = reason.clone();
+                last_sufficient = pre_rerank_families >= 1;
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
+                let trace = HopTrace {
+                    hop,
+                    judge_backend: last_judge_backend.clone(),
+                    planner_backend: last_planner_backend.clone(),
+                    selected_sources: selected_source_ids,
+                    dialect_queries,
+                    raw_candidates: raw_candidates_count,
+                    scout_leads_extracted,
+                    primary_fetches,
+                    new_primary_families: 0,
+                    total_primary_families: pre_rerank_families,
+                    open_gaps_remaining: ledger.unresolved_gap_count(),
+                    decision: "early_stop_breaker".to_string(),
+                    reason,
+                    latency_ms: hop_t0.elapsed().as_millis() as u64,
+                    plan_ms,
+                    fetch_ms,
+                    judge_ms: judge_t0.elapsed().as_millis() as u64,
+                    cost_usd: runtime_cost,
+                    attempts: runtime_attempts,
+                    breaker_state: runtime_state,
+                    actual_model: last_actual_model.clone(),
+                    result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
+                };
+                if let Some(ref mut emit) = emitter {
+                    emit(json!({ "event": "hop_complete", "hop": hop, "trace": trace }));
                 }
+                ledger.hop_trace.push(trace);
+                break;
+            }
+
+            // 5. Delta rerank and injection screening. Cached evidence is retained while only new candidates enter the batch.
+            let rerank_candidates = uncached_delta_rerank_candidates(&opts.question, &ledger.evidence_items, &rerank_cache);
+            let mut rerank_scores: HashMap<String, f64> = HashMap::new();
+            let mut rerank_injections: HashSet<String> = HashSet::new();
+            if should_run_delta_rerank(hop, effective_max_hops) && !rerank_candidates.is_empty() {
+                let rerank = self.router.rerank_and_screen(&opts.question, &rerank_candidates, 12).await;
+                last_judge_backend = rerank.backend.clone();
+                last_actual_model = merge_actual_model(&last_actual_model, &rerank.actual_model);
+                last_screening = rerank.screening.clone();
+                last_answerable = rerank.answerable;
+                for inj_id in &rerank.dropped_injection_ids {
+                    rerank_injections.insert(inj_id.clone());
+                    if !dropped_injections.contains(inj_id) { dropped_injections.push(inj_id.clone()); }
+                }
+                rerank_scores = rerank.scores;
             }
             for item in &mut ledger.evidence_items {
-                if rerank.dropped_injection_ids.contains(&item.id) {
-                    item.injection_flagged = true;
-                    item.relevance_score = 0.0;
-                } else if let Some(&sc) = rerank.scores.get(&item.id) {
-                    let retracted = item
-                        .metadata
-                        .get("is_retracted")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    item.relevance_score = if retracted { sc * 0.45 } else { sc };
+                let key = rerank_cache_key(item);
+                let cached = rerank_cache.get(&key).copied();
+                let score = cached.map(|entry| entry.score).or_else(|| rerank_scores.get(&item.id).copied()).unwrap_or_else(|| deterministic_rerank_score(&opts.question, item));
+                let injection_flagged = cached.map(|entry| entry.injection_flagged).unwrap_or_else(|| rerank_injections.contains(&item.id));
+                rerank_cache.insert(key, CachedRerank { score, injection_flagged });
+                if injection_flagged { item.injection_flagged = true; item.relevance_score = 0.0; } else {
+                    let retracted = item.metadata.get("is_retracted").and_then(|v| v.as_bool()).unwrap_or(false);
+                    item.relevance_score = if retracted { score * 0.45 } else { score };
                 }
             }
 
             // 6. Extract claims & open gaps, and verify top claim against top primary excerpt
-            let extracted = self
-                .router
-                .extract_claims_and_leads(&opts.question, &ledger.evidence_items)
-                .await;
+            let extracted = if hop == effective_max_hops {
+                ClaimsAndLeads { backend: "skipped_terminal_hop".to_string(), claims: Vec::new(), leads: Vec::new(), gaps: Vec::new() }
+            } else {
+                self.router
+                    .extract_claims_and_leads(&opts.question, &ledger.evidence_items)
+                    .await
+            };
             if hop == 1 {
                 ledger.open_gaps = extracted.gaps;
             } else {
@@ -1245,27 +1487,29 @@ impl ResearchEngine {
                         .partial_cmp(&ledger.evidence_items[a].relevance_score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+                let mut checks = Vec::new();
                 let mut checked_fams: HashSet<String> = HashSet::new();
                 for idx in candidate_indices {
                     if checked_fams.len() >= 3 {
                         break;
                     }
                     let fam = ledger.evidence_items[idx].source_family.clone();
-                    if !checked_fams.insert(fam.clone()) {
-                        continue;
+                    if checked_fams.insert(fam) {
+                        checks.push((idx, ledger.evidence_items[idx].best_text().to_string()));
                     }
-                    let excerpt_owned = ledger.evidence_items[idx].best_text().to_string();
-                    let ver = self
-                        .router
-                        .verify_claim_against_excerpt(top_claim, &excerpt_owned)
-                        .await;
+                }
+                // join_all preserves input order, so evidence mutation remains deterministic.
+                let verifications = futures::future::join_all(checks.iter().map(|(_, excerpt)| {
+                    self.router.verify_claim_against_excerpt(top_claim, excerpt)
+                })).await;
+                for ((idx, _), ver) in checks.into_iter().zip(verifications) {
                     let item_mut = &mut ledger.evidence_items[idx];
                     if ver.supported && !item_mut.verified_claims.contains(top_claim) {
                         item_mut.verified_claims.push(top_claim.clone());
                     }
                     if ver.contradicted {
                         contradicted_ids.push(item_mut.id.clone());
-                        contradicted_families.insert(fam);
+                        contradicted_families.insert(item_mut.source_family.clone());
                     }
                 }
             }
@@ -1275,6 +1519,7 @@ impl ResearchEngine {
             let new_families = cur_families.saturating_sub(prev_families);
 
             // 7. Marginal-gain early-stop circuit breaker
+            judge_ms = judge_t0.elapsed().as_millis() as u64;
             if let Some(breaker_reason) = should_trigger_marginal_gain_breaker(
                 hop,
                 prev_families,
@@ -1287,6 +1532,7 @@ impl ResearchEngine {
                     last_sufficient = cur_families >= 1;
                 }
                 last_rationale = breaker_reason.clone();
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -1302,6 +1548,14 @@ impl ResearchEngine {
                     decision: "early_stop_breaker".to_string(),
                     reason: breaker_reason,
                     latency_ms: hop_t0.elapsed().as_millis() as u64,
+                    plan_ms,
+                    fetch_ms,
+                    judge_ms,
+                    cost_usd: runtime_cost,
+                    attempts: runtime_attempts,
+                    breaker_state: runtime_state,
+                    actual_model: last_actual_model.clone(),
+                    result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
                 };
                 if let Some(ref mut emit) = emitter {
                     emit(json!({ "event": "hop_complete", "hop": hop, "trace": trace }));
@@ -1337,8 +1591,29 @@ impl ResearchEngine {
                 counter_evidence_checked: ledger.counter_evidence_checked,
                 tried_queries: ledger.tried_queries.clone(),
             };
-            let next_dec = self.router.decide_next_hop(&hop_state).await;
+            let next_dec = if hop == effective_max_hops {
+                NextHopDecision {
+                    backend: last_judge_backend.clone(),
+                    should_continue: false,
+                    sufficient: if last_judge_backend == "heuristic" || last_judge_backend == "none" {
+                        cur_families > 0 && ledger.unresolved_gap_count() == 0
+                    } else {
+                        last_sufficient
+                    },
+                    sufficiency: None,
+                    answerable: last_answerable,
+                    next_queries: Vec::new(),
+                    next_sources: Vec::new(),
+                    open_gaps: ledger.open_gaps.clone(),
+                    checkpoint: None,
+                    rationale: "terminal max_hops reached without follow-up synthesis".to_string(),
+                    actual_model: last_actual_model.clone(),
+                }
+            } else {
+                self.router.decide_next_hop(&hop_state).await
+            };
             last_judge_backend = next_dec.backend.clone();
+            last_actual_model = merge_actual_model(&last_actual_model, &next_dec.actual_model);
             last_sufficient = next_dec.sufficient;
             last_sufficiency = next_dec.sufficiency;
             if next_dec.answerable.is_some() {
@@ -1356,6 +1631,13 @@ impl ResearchEngine {
                 &contradicted_ids,
                 contradicted_families.len(),
                 next_dec.checkpoint.clone(),
+            );
+            judge_ms = judge_t0.elapsed().as_millis() as u64;
+            active_checkpoint = clear_redundant_checkpoint(
+                active_checkpoint.take(),
+                next_dec.sufficient,
+                ledger.unresolved_gap_count(),
+                contradicted_families.len(),
             );
 
             let is_complex_q = is_complex_research_question(&opts.question);
@@ -1383,6 +1665,7 @@ impl ResearchEngine {
                 "stop_sufficient"
             };
 
+            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
             let trace = HopTrace {
                 hop,
                 judge_backend: last_judge_backend.clone(),
@@ -1398,6 +1681,14 @@ impl ResearchEngine {
                 decision: decision_label.to_string(),
                 reason: next_dec.rationale.clone(),
                 latency_ms: hop_t0.elapsed().as_millis() as u64,
+                plan_ms,
+                fetch_ms,
+                judge_ms,
+                cost_usd: runtime_cost,
+                attempts: runtime_attempts,
+                breaker_state: runtime_state,
+                actual_model: last_actual_model.clone(),
+                result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
             };
             if let Some(ref mut emit) = emitter {
                 if let Some(ref cp) = active_checkpoint {
@@ -1564,4 +1855,103 @@ fn build_grounded_summary(
         lines.push(format!("HostCheckpoint triggered: {:?}", cp));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cap_automatic_hop_provider_fanout, cap_delta_rerank_candidates, clear_redundant_checkpoint,
+        deterministic_rerank_score, gate_automatic_hop_sources, hop2_fallback_allowed,
+        merge_actual_model, model_from_metadata, should_run_delta_rerank,
+        uncached_delta_rerank_candidates, CachedRerank, MAX_AUTOMATIC_HOP_PROVIDER_FANOUT,
+    };
+    use crate::types::{EvidenceItem, EvidenceTier, HostCheckpoint, ReadDepth};
+    use std::collections::HashMap;
+
+    #[test]
+    fn sufficient_empty_evidence_clears_meaningless_checkpoint() {
+        let cp = HostCheckpoint::ScopeFork {
+            question: "irrelevant".into(),
+            options: vec!["judge".into()],
+            rationale: "judge".into(),
+        };
+        assert!(clear_redundant_checkpoint(Some(cp), true, 0, 0).is_none());
+    }
+
+    #[test]
+    fn genuine_heavy_gate_and_premise_conflict_remain() {
+        let heavy = HostCheckpoint::HeavyActionGate {
+            action: "deep".into(),
+            estimated_scope: "x".into(),
+            rationale: "approval".into(),
+        };
+        assert!(clear_redundant_checkpoint(Some(heavy), true, 0, 0).is_some());
+        let premise = HostCheckpoint::PremiseContradicted {
+            premise: "p".into(),
+            counter_evidence_ids: vec!["a".into(), "b".into()],
+            explanation: "x".into(),
+        };
+        assert!(clear_redundant_checkpoint(Some(premise), true, 0, 2).is_some());
+    }
+
+    #[test]
+    fn automatic_hop_cap_is_bounded_but_explicit_sources_are_preserved() {
+        let sources = (0..(MAX_AUTOMATIC_HOP_PROVIDER_FANOUT + 2))
+            .map(|i| format!("provider:{i}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cap_automatic_hop_provider_fanout(sources.clone(), false).len(),
+            MAX_AUTOMATIC_HOP_PROVIDER_FANOUT
+        );
+        assert_eq!(cap_automatic_hop_provider_fanout(sources.clone(), true), sources);
+    }
+
+    #[test]
+    fn hop2_fallback_requires_word_boundaries_for_verticals() {
+        assert!(hop2_fallback_allowed("compare research papers", "academic"));
+        assert!(!hop2_fallback_allowed("researcher tooling", "academic"));
+        assert!(hop2_fallback_allowed("crate dependency", "packages"));
+        assert!(!hop2_fallback_allowed("librarylike behavior", "packages"));
+        assert!(hop2_fallback_allowed("github issue", "github"));
+        assert!(!hop2_fallback_allowed("githubish behavior", "github"));
+    }
+
+    #[test]
+    fn automatic_hop_gate_excludes_unrelated_verticals_and_keeps_applicable_sources() {
+        let mut sources = vec!["exa".into(), "academic".into(), "packages".into(), "github".into()];
+        gate_automatic_hop_sources("student class schedule 3A", &mut sources);
+        assert_eq!(sources, vec!["exa"]);
+        let mut technical = vec!["academic".into(), "packages".into(), "github".into()];
+        gate_automatic_hop_sources("compare research papers and package code", &mut technical);
+        assert_eq!(technical, vec!["academic", "packages", "github"]);
+    }
+
+    #[test]
+    fn actual_model_merge_is_order_independent_and_ignores_unknown() {
+        assert_eq!(merge_actual_model("unknown", "qwen"), "qwen");
+        assert_eq!(merge_actual_model("qwen", "local"), "local|qwen");
+        assert_eq!(merge_actual_model("local|qwen", "qwen"), "local|qwen");
+        assert_eq!(merge_actual_model("qwen", "unknown"), "qwen");
+        let metadata = serde_json::json!({"model": "gemini-3.5-flash-lite"});
+        assert_eq!(model_from_metadata(metadata.as_object().unwrap()), "gemini-3.5-flash-lite");
+        assert_eq!(merge_actual_model("unknown", &model_from_metadata(metadata.as_object().unwrap())), "gemini-3.5-flash-lite");
+    }
+
+    #[test]
+    fn delta_rerank_is_cached_capped_and_terminal_skips_calls() {
+        let items: Vec<EvidenceItem> = (0..10).map(|i| EvidenceItem::new(
+            "exa", format!("https://example.test/{i}"), format!("Rust result {i}"),
+            "Rust architecture evidence", EvidenceTier::Primary, ReadDepth::FullText,
+        )).collect();
+        let mut cache = HashMap::new();
+        cache.insert(items[0].canonical_key.clone(), CachedRerank { score: 0.9, injection_flagged: false });
+        let first = uncached_delta_rerank_candidates("Rust architecture", &items, &cache);
+        assert_eq!(first.len(), 8);
+        assert!(!first.iter().any(|item| item.canonical_key == items[0].canonical_key));
+        let ordered = cap_delta_rerank_candidates("Rust architecture", &items);
+        assert_eq!(ordered.iter().map(|item| item.id.clone()).collect::<Vec<_>>(), cap_delta_rerank_candidates("Rust architecture", &items).iter().map(|item| item.id.clone()).collect::<Vec<_>>());
+        assert!(deterministic_rerank_score("Rust architecture", &items[0]) > 0.0);
+        assert!(!should_run_delta_rerank(2, 2));
+        assert!(should_run_delta_rerank(1, 2));
+    }
 }

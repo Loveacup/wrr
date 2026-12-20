@@ -149,7 +149,13 @@ impl LocalOpenAiJudge {
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("missing choices[0].message.content from local judge"))?;
-        parse_lenient_json(content)
+        let mut parsed = parse_lenient_json(content)?;
+        if let Some(obj) = parsed.as_object_mut() {
+            if let Some(model) = outer.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) {
+                obj.insert("_actual_model".to_string(), Value::String(model.to_string()));
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -310,6 +316,7 @@ impl DecisionJudge for LocalOpenAiJudge {
             dropped_injection_ids: dropped,
             scores,
             answerable,
+            actual_model: val.get("_actual_model").and_then(Value::as_str).unwrap_or("unknown").to_string(),
         })
     }
 
@@ -422,6 +429,7 @@ impl DecisionJudge for LocalOpenAiJudge {
                 .and_then(|v| v.as_str())
                 .unwrap_or("local depth decision")
                 .to_string(),
+            actual_model: val.get("_actual_model").and_then(Value::as_str).unwrap_or("unknown").to_string(),
         })
     }
 }

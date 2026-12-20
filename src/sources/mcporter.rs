@@ -559,6 +559,21 @@ impl TikHubAdapter {
         self.tool_ref
     }
 
+    /// Stable diagnosis data for repeated HTTP 400 failures. This is safe to emit because it
+    /// contains only the selected endpoint and input schema, never credentials or user tokens.
+    pub fn diagnosis(&self) -> Value {
+        json!({
+            "provider": self.id,
+            "endpoint": self.tool_ref,
+            "input_schema": self.build_args("<query>"),
+            "failure_class": "broken_input_http_400",
+        })
+    }
+
+    pub fn diagnose_error(&self, err: &anyhow::Error) -> anyhow::Error {
+        anyhow!("{}; diagnosis={}", err, self.diagnosis())
+    }
+
     pub fn build_args(&self, query: &str) -> Value {
         match self.id {
             "tikhub-xiaohongshu" => json!({ "keyword": query, "page": 1 }),
@@ -760,7 +775,9 @@ impl SourceAdapter for TikHubAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        let resp = run_mcporter_call(self.tool_ref, self.build_args(query)).await?;
+        let resp = run_mcporter_call(self.tool_ref, self.build_args(query))
+            .await
+            .map_err(|err| self.diagnose_error(&err))?;
         Ok(self.parse_search_payload(&resp, max_results))
     }
 
@@ -1138,6 +1155,13 @@ mod tests {
         let y_args = yt.build_args("Rust tokio tutorial");
         assert_eq!(y_args["keyword"], "Rust tokio tutorial");
         assert!(y_args.get("order_by").is_none());
+        let diagnosis = TikHubAdapter::twitter().diagnosis();
+        assert_eq!(diagnosis["failure_class"], "broken_input_http_400");
+        assert!(diagnosis["endpoint"].as_str().unwrap().contains("twitter_web_fetch_search_timeline"));
+        assert_eq!(diagnosis["input_schema"]["keyword"], "<query>");
+        let wrapped = TikHubAdapter::twitter().diagnose_error(&anyhow!("HTTP 400 broken input"));
+        assert!(wrapped.to_string().contains("diagnosis="));
+        assert!(wrapped.to_string().contains("twitter_web_fetch_search_timeline"));
     }
 
     #[test]

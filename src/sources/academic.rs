@@ -9,8 +9,17 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
+use tokio::sync::Semaphore;
+
+static OPENALEX_POLITE_POOL: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+const OPENALEX_MAX_429_RETRIES: usize = 1;
+const OPENALEX_RETRY_BACKOFF_MS: u64 = 25;
+
+pub fn openalex_retry_policy() -> (usize, u64) {
+    (OPENALEX_MAX_429_RETRIES, OPENALEX_RETRY_BACKOFF_MS)
+}
 
 #[derive(Debug, Clone)]
 pub struct CitationEdge {
@@ -288,7 +297,16 @@ impl AcademicAdapter {
         };
 
         let t0 = Instant::now();
-        let resp = self.client.get(&url).send().await?;
+        let mut resp = None;
+        for attempt in 0..=OPENALEX_MAX_429_RETRIES {
+            let candidate = self.client.get(&url).send().await?;
+            if candidate.status().as_u16() != 429 || attempt == OPENALEX_MAX_429_RETRIES {
+                resp = Some(candidate);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(OPENALEX_RETRY_BACKOFF_MS << attempt)).await;
+        }
+        let resp = resp.expect("OpenAlex bounded retry always records a response");
         let status = resp.status().as_u16();
         if status == 429 {
             record_operation(
@@ -296,10 +314,10 @@ impl AcademicAdapter {
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
-                "http_429_rate_limited",
-                "OpenAlex exact work lookup HTTP 429",
+                "http_429_rate_limited_after_retry",
+                "OpenAlex exact work lookup HTTP 429 after bounded retry",
             );
-            return Err(anyhow!("OpenAlex HTTP 429 rate limited"));
+            return Err(anyhow!("OpenAlex HTTP 429 rate limited after retry"));
         }
         if !resp.status().is_success() {
             return Ok(None);
@@ -313,6 +331,8 @@ impl AcademicAdapter {
     }
 
     async fn search_openalex(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        // OpenAlex polite pool: one in-flight request per process avoids burst 429s.
+        let _permit = OPENALEX_POLITE_POOL.clone().acquire_owned().await.map_err(|_| anyhow!("OpenAlex polite pool closed"))?;
         if let Ok(Some(w)) = self.fetch_openalex_exact_work(query).await {
             let wid = w
                 .get("id")
@@ -332,15 +352,24 @@ impl AcademicAdapter {
             max_results.clamp(1, 5)
         );
         let t0 = Instant::now();
-        let resp = self.client.get(&url).send().await?;
+        let mut resp = None;
+        for attempt in 0..=OPENALEX_MAX_429_RETRIES {
+            let candidate = self.client.get(&url).send().await?;
+            if candidate.status().as_u16() != 429 || attempt == OPENALEX_MAX_429_RETRIES {
+                resp = Some(candidate);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(OPENALEX_RETRY_BACKOFF_MS << attempt)).await;
+        }
+        let resp = resp.expect("OpenAlex bounded retry always records a response");
         if resp.status().as_u16() == 429 {
             record_operation(
                 "academic",
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
-                "http_429_rate_limited",
-                "OpenAlex search HTTP 429",
+                "http_429_rate_limited_after_retry",
+                "OpenAlex search HTTP 429 after bounded retry, returning safe empty degradation",
             );
             return Ok(Vec::new());
         }

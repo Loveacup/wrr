@@ -53,6 +53,130 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
 | `wrr setup` | Print zero-plaintext setup and recovery guidance grouped by fault class (`--channel`, `--json`). |
 | `wrr feedback` | Aggregate desensitized telemetry from `operations.jsonl` into local Markdown issue drafts (never auto-submitted; `--limit`, `--out`, `--json`). |
 
+### Explicit local research
+
+`wrr research` runs one foreground Pi Durable task per research ID. Rust `query` and `open` work independently of Node and Pi. WRR neither installs nor discovers a runtime.
+
+The optional private [Pi project](pi-runtime/package.json) pins `@earendil-works/{pi-durable,chord,pi-schema,pi-ai}` at 1.10.0. Its [npm lock](pi-runtime/package-lock.json) includes two required production dependencies of Pi Durable, `@earendil-works/pi-images@0.1.1` and `@silvia-odwyer/photon@0.3.3`. Keep both intact. WRR research accepts text only.
+
+From the repository root, restore a fresh project outside the checkout with Node 22.19+ including SQLite and npm. Use a trusted PATH and an isolated location with no ancestor `node_modules`. The following POSIX shell commands use only the public npm registry and a new cache.
+
+```sh
+runtime=$(mktemp -d) || exit 1
+cp pi-runtime/package.json pi-runtime/package-lock.json "$runtime/" || exit 1
+(
+  cd "$runtime" || exit 1
+  env -i PATH="$PATH" HOME="$runtime" npm ci --registry=https://registry.npmjs.org/ \
+    --globalconfig="$runtime/global.npmrc" --userconfig="$runtime/user.npmrc" \
+    --cache="$runtime/cache" --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+) || exit 1
+```
+
+Before handoff, verify archive integrity against the lock and confirm all four packages resolve inside this project's `node_modules` at the pinned versions. Stop and report any missing prerequisite, external resolution, integrity failure or need for install scripts. Resolution alone does not verify research functionality.
+
+For each authorized WRR process, the caller must explicitly pass `WRR_PI_RUNTIME="$runtime"` (the absolute project root containing `package.json`), ensure `dcard` is on PATH and supply a separate private `WRR_CACHE_DIR` for the owner and the current grant. Keep the same cache for that session. `WRR_CACHE_DIR/research` holds Pi checkpoints and the local execution ledger. Do not rely on a previous worker's environment, cache or grant.
+
+Supply an operator-owned UTF-8 JSON grant with `--grant`. Each entry names one canonical absolute text file of at most 4 MiB in an authorized collection. Use public documentation or separately captured local observations. Only list material cleared for the caller and any enabled model. `available_at` records when this snapshot became available. An optional RFC 3339 `as_of` excludes newer snapshots. A false `disclose`, revoked or expired grant, or disabled source stops access. A grant revision requires a new research ID.
+
+```json
+{
+  "owner": "local-researcher",
+  "expires": "2027-01-01T00:00:00Z",
+  "budget": 20,
+  "allow_models": false,
+  "decision_policy": "optional",
+  "planner": "h200/qwen",
+  "sources": {
+    "manual": {"collection":"published","path":"/data/manual.md","description":"Release manual","available_at":"2026-12-01T00:00:00Z","disclose":true},
+    "observation": {"collection":"lab","path":"/data/imports.txt","description":"Isolated import log","available_at":"2026-12-02T00:00:00Z","disclose":true}
+  }
+}
+```
+
+```sh
+wrr research --grant grant.json start 'Which documented features work in this environment?' --prepare
+wrr research --grant grant.json status "$id"
+wrr research --grant grant.json search "$id" manual "$term"
+wrr research --grant grant.json read "$id" observation 1 12
+wrr research --grant grant.json cite "$id" "$reference"
+wrr research --grant grant.json audit "$id"
+wrr research cancel "$id"
+```
+
+Use the returned `id` and `reference` values. `--prepare` selects cards locally with telemetry off and parks the real task. `search` and `read` attach caller observations without invoking a model. Local card selection, including `fail_open_local`, never establishes a fact. Inspect `audit` only in the authorized workspace.
+
+For **one library**, the owner can replace `sources` with a single `library` object. Keep the same owner, expiry, budget, optional cutoff and model controls. Do not combine this with `reply_review` or individual sources. The owner prepares the following inputs outside research and protects the grant, originals, private cache, index and mapping from changes by the researcher or documents.
+
+- Set `library.collection` to a single QMD collection name (lowercase ASCII letters, digits or underscores). Use separate canonical absolute directories for `library.root` (original snapshots) and `library.index` (private QMD home). Set `WRR_RESEARCH_QMD_JS` to the absolute path of a trusted local QMD JavaScript CLI. Node runs it with the private home as `HOME` and `QMD_CONFIG_DIR`, and `index.sqlite` there as `INDEX_PATH`.
+- Build that dedicated collection from one randomly named `.md` file per original line. Store only space-separated lowercase hexadecimal SHA-256 digests of the line's lowercased whitespace tokens. Use unique filenames directly under the token directory. Keep originals out of QMD. Hashes are vulnerable to guessing. The whole index must be cleared for discovery.
+- In `library.index/map.json` map each token filename to a JSON object with `path` (relative original), `line` (one-based), `snapshot` (whole-file SHA-256) and `available_at` (RFC 3339). Set `library.map_sha256` to the lowercase hexadecimal SHA-256 of the exact map bytes. Use `library.read` and `library.disclose` arrays of exact relative parent directories, e.g. `["public","field"]`. Both permissions must cover the entire file. Subdirectories require separate entries. A locked profile must also allow the root and collection.
+
+Use the same `start` command. For local inspection run `wrr research --grant grant.json search "$id" a aurora` for collection `a`. One search costs one action and looks up one lowercased token, with at most 24 hits. Use the returned `source` handle and `line` in `read`. A session can hold up to 64 authorized files. Discovery opens no original text, follows no links and never scans the library on failure. A missing index or excluded hit leaves `Some evidence unavailable`. Reads verify the whole snapshot. Revoking even one disclosure invalidates the whole session on the next grant check. Restoring the grant cannot revive that session. Only an explicit new `start` creates a new budget and new handles. Previously exported text and local receipts are not erased.
+
+For autonomous research, set `allow_models` to `true` only with authorization to disclose the goal and sources to the gateway. Configure the trusted Magpie API base in `magpie_url` (HTTPS, or HTTP only on loopback) and an operator-authorized 1Password reference at `op_secret_refs.MAGPIE_API_KEY` with one explicit field segment, for example `op://<1P_VAULT>/<1P_ITEM>/password` (the daily configuration conventionally binds the approved item's `password` field), then run one command. Research resolves only that configured field through the existing non-interactive 1Password Service Account path: exactly one matching item field must exist with a non-empty value; missing fields, extra path segments, zero or multiple matches and empty values fail without falling back to `credential`, default field lists or the first CONCEALED field. It does not read `MAGPIE_API_KEY` from the caller environment or fall back to plaintext configuration. Missing, invalid or unavailable configuration stops the session before any action is charged.
+
+```sh
+wrr research --grant grant.json start 'Which documented features work in this environment?'
+```
+
+The foreground task chooses its own actions until it delivers findings and gaps, stops or requests help. No manual `search` or `read` is needed. The only model endpoint is the trusted `magpie_url` gateway; proxies and redirects are disabled. Planning uses `h200/qwen` by default, and an explicit grant `planner` still takes priority. The optional grant field `decision_policy` accepts `optional` (default; omitted grants keep prior behavior) or `required`. Under `required`, a finding cannot be delivered as supported until a completed `group/decision` judgment matches its exact claim and one of its support citations. Even with `optional`, a finish finding with `counterexamples` must be judged before delivery while `allow_models` is true; offline manual grants without model use keep their prior cited-delivery behavior. Simple direct lookups with neither condition make no decision call. The strengthened planner prompt requires `judge` for explicit policy requirements, conflicting evidence, and version/scope/counterexample claims that cannot be settled from the read text; no question-keyword matching is used. Judgments use `group/decision` via SystemOne with the cited original and optional `context_refs`. Completed results return to planner-visible context under `judgments` (and history) as well as `status.judgments`. A judgment is adopted only when `relevant >= 0.5`, `supports >= 0.5`, `contradicts < 0.5` and `insufficient < 0.5`; `contradicted`, `insufficient`, `irrelevant` or `unsupported` results cannot be delivered as supported findings, so keep the cited originals and gaps or continue within budget. Missing or rejected judgments cause `finish` rejection with feedback; malformed responses, 401/403 and provider errors stop, and temporary outages or timeouts park as `waiting_for_host`. Local card selection, including `fail_open_local`, never substitutes for a judgment, and no model is swapped or retried automatically. The planner receives the results and any rejected citation checks; a malformed planning reply is rejected with a sanitized diagnostic, consumes its existing budget unit, and can be corrected on the next planning turn within the same budget. Use `cite ID REFERENCE` with the same grant to expand a finding. Each search, read or model attempt consumes one unit. If the budget runs out before a verified delivery, the result records the gap. No paid source adapters or automatic transport retries run. Missing credentials, refusals, permission errors and malformed responses stop the task. Use `resume ID` for an interrupted session or to continue from `--prepare` with an existing model grant.
+
+Local search terms can contain up to 256 UTF-8 bytes. A longer term costs one search attempt and returns a gap with the byte count. The source stays unsearched for that attempt. Within the remaining budget, the planner can choose another term or finish with the gap.
+
+A temporary role outage returns `waiting_for_host`. Use `accept ID TICKET` to receive just that role's request, then supply its native JSON response to `answer ID TICKET` on stdin. Use the same grant for both commands. Planner responses include `model` and a stopped chat choice with a JSON action. Decision responses include the served `model` and a numeric `noul` for each requested key in `answers`. Without an answer the task stays parked. `reconciliation_required` means an interrupted attempt has unknown outcome. WRR will not replay it. Cancellation fences late receipts even if Pi is unavailable. No process wakes the task in the background.
+
+Read `status ID` with the original grant after an interruption. A successful process exit only confirms that the command completed. Use the JSON `outcome` to assess the research. `delivered` means cited findings without gaps. For `partial`, report `delivery.gaps` alongside findings or use the excerpts below when there is no conclusion. For `unresolved`, `unresolved_goal` identifies the open question even when there is no `delivery`. Report any `delivery.gaps` too. Check `stopped`, `waiting_for_host`, `reconciliation_required` and `ready` separately before taking action. A gap-only `delivery` is never success. When any judgment completed, `status.judgments` shows each request (`ticket`, `claim`, `question`, `cite`, `context_refs`), `result` scores, `verdict`, `accepted`, deterministic `rule` and `adopted_findings`; this section stays within 12,288 bytes and sets `judgments_omitted` when some records are omitted. `audit` retains the full action ledger.
+
+When a delivery exceeds 12,288 bytes, `delivery.omitted` signals that some inline quotes were replaced by `quote_bytes`. Run `cite ID REFERENCE` for the corresponding support or counterexample and take the UTF-8 byte range `[start, end)` of its decoded `text`. Claims, conditions and gaps stay intact. If this still exceeds the limit, the planner must reduce the proposal. For an oversized reply review, check `reply_review.original_delivery` alongside `changes` and `items` before relying on the original findings.
+
+**Migration for research callers.** Both grant modes now omit `cite.path`. Callers that opened that absolute host path must instead use the delivered `reference` with `research --grant GRANT cite ID REFERENCE` and read `text`, `window.start`, `window.end` and `window.snapshot`. This rechecks access without charging an action. `window.source` remains the approved alias or session handle. Keep aliases safe for disclosure. Original text is returned verbatim and can itself contain paths. Ordinary `query` and `open` are unchanged.
+
+With an explicit grant cutoff, the result, `status` and `cite` include top-level `as_of` and the original session `clock`. Source snapshots must be available by the earlier of the two. `cite.available_at` describes snapshot availability only. Check the original text for event and publication dates. A recent reprint can describe an old event. If the relevant date is unknown, leave it unknown.
+
+**Optional source attribution.** Only the grant owner can declare a common original or independent observation. Put the following object under `sources.ALIAS.attribution` for a file, or in `library.attributions` keyed by the exact relative snapshot path from the approved map, such as `public/report.md`. Both library permissions still apply. Use a single attribution only when it covers the whole snapshot. Leave ambiguous or mixed material unattributed.
+
+```json
+{
+  "source": "owner-private-observation-key",
+  "independent": true,
+  "published_at": "2022-01-03T00:00:00Z",
+  "updated_at": "2024-04-30T00:00:00Z",
+  "version": "2.1",
+  "disclose": ["group", "independent", "published_at", "updated_at", "version"]
+}
+```
+
+Reuse the same nonblank `source` across copies, revisions and corrections. Assign distinct keys to genuinely separate observations. `group` permits a session-local opaque ID only. The raw key stays private. Include `independent` in `disclose` and set it to `true` only for owner-confirmed independent evidence. A false output flag means independence is unconfirmed. Omitted permissions default to none. `cite` returns each listed date or business version only when supplied. Dates use RFC 3339 and must fall on or before snapshot availability. An absent field means unknown. Keep version labels safe for disclosure. No attribution fields are added to model requests. Changing the grant requires a new session.
+
+For delivered findings, match `status.source_groups[reference]` to `cite.group`. A partial preview can also show `group`. A null or missing group carries no vote, including for old grants with `origin`. `status.source_counts` lists zero-based `findings` indices sharing an exact claim and conditions. `known` counts distinct approved groups across support and counterexamples together. `independent` counts the subset with at least one explicit attestation in those citations. `unknown` flags any ungrouped citation. These numbers measure sources across both sides of a question. Read the individual quotes and counterexamples before drawing a conclusion. Counts never clear gaps or determine the outcome.
+
+Without findings, `partial.evidence` contains exact previews of authorized reads with collection and availability dates. Search hits alone do not qualify. `partial.assessments` preserves completed judgments with their original questions and scores. Neither establishes a conclusion. `partial.unresolved_goal` keeps the open question. Use `cite ID REFERENCE` to expand a preview or counterexample and `audit ID` to find additional references when `omitted` is true. Status and citation reads recheck access without spending actions or resuming the task.
+
+#### Reviewing existing replies
+
+`status` includes `reply_warning` when submitted reply data is malformed, invalid or over the size limit. Valid items in a parseable array are reviewed independently. Missing files and empty arrays need no warning. After delivery, `read` allows 15 seconds for the original and authorization checks. A timeout exits with `research read timed out` and leaves the saved delivery and budget unchanged.
+
+Optionally add `"reply_review":{"collection":"lab","version":"release-A","path":"/data/cleared.json"}` to the original grant. Use a separate canonical operator-owned file, never a respondent-writable file or a catalog source. The operator clears each reply, copies exact excerpts, assigns stable observation names and checks semantic scope before marking a contradiction. Change the question version for a new investigation. Keep the approved history in this file (JSON array, 8192 bytes maximum). An example for the goal above follows.
+
+```json
+[{
+  "owner":"local-researcher", "goal":"Which documented features work in this environment?",
+  "version":"release-A", "disclose":true, "available_at":"2026-12-03T00:00:00Z",
+  "items":[
+    {"excerpt":"Imports fail offline", "at":"2026-12-02T00:00:00Z", "conditions":"offline lab",
+     "kind":{"fact":{"source":"observation","start":1,"end":1,"quote":"offline import failed",
+       "counter_to":{"claim":"Imports work","conditions":"offline lab"}}}},
+    {"excerpt":"I saw one failure", "at":"2026-12-02T00:00:00Z", "conditions":"one lab run", "kind":{"experience":{"observation":"lab-run-A"}}},
+    {"excerpt":"Seems risky", "at":"2026-12-02T00:00:00Z", "conditions":"offline lab", "kind":"opinion"},
+    {"excerpt":"I can retest", "at":"2026-12-02T00:00:00Z", "conditions":"next week", "kind":"commitment"}
+  ]
+}]
+```
+
+`status` rechecks this file without waiting, contacting anyone or resuming models. Remove an entry or set `disclose` to false to withdraw it. Missing, mismatched, future, out-of-cutoff and inaccessible replies are skipped. Untargeted fact leads can flag a catalog source. The planner can use `read` directly on `unread_originals.windows` within its existing budget. Each unverified location contains only the authorized source ID and line range. Repeated locations appear once and provide no evidence. If `read` returns a gap, the exact source and range drop out of these suggestions. The planner can still see the failed attempt in `history`, retry it or follow a corrected location. Once the exact quote matches a read window, the planner gets its reference in `known_originals`, grouped by origin and flagged for possible counterexamples. It can reuse the citation, check exceptions or revisit the original. Neither model receives reply text. Set the same optional `origin` on catalog copies sharing one original. Identical snapshots otherwise share an origin.
+
+Read `reply_review.items` separately from findings. Experiences remain limited to their time and conditions. Opinions and promises carry no evidence weight. For a fact, omit `counter_to` for a lead or match the original claim and conditions exactly. Use `read ID SOURCE START END` for an unread original, even after delivery, within the original budget. Then check `status` and `cite`. WRR checks the quote against the authorized window. A new verified counterexample marks only its target `disputed` and adds a gap. `reply_review.changes`, `base` and `revision` identify the basis and delivery versions. Withdrawal recalculates the view from the saved delivery. Original sources keep their own access rules.
+
 ### Delivery Modes (`--mode`)
 
 - `auto`: Balanced multi-hop verification.
@@ -81,12 +205,13 @@ WRR keeps all user- and machine-specific paths outside the repository. Configura
   "local_judge_api_key_envs": ["WRR_LOCAL_API_KEY"],
   "planner_url": "http://127.0.0.1:8088/v1",
   "planner_model": "Qwen3.5-27B",
-  "magpie_url": null,
+  "magpie_url": "https://<TRUSTED_GATEWAY>/v1",
   "sops_bundle_path": "~/.config/wrr/secrets.sops.json",
   "env_file_path": "~/.config/wrr/.env",
   "op_env_path": "~/.config/wrr/op-service-account.env",
   "op_secret_refs": {
-    "GEMINI_API_KEY": "<1P_VAULT>/<1P_ITEM>/credential"
+    "GEMINI_API_KEY": "<1P_VAULT>/<1P_ITEM>/credential",
+    "MAGPIE_API_KEY": "<1P_VAULT>/<1P_ITEM>/password"
   },
   "opencli_remote_ssh": null,
   "hindsight_url": "http://127.0.0.1:18888",
@@ -150,7 +275,7 @@ All isolation fields default to off, so existing profiles behave exactly as befo
 1. Process environment variables (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `BRAVE_SEARCH_API_KEY`, `BOCHA_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OAIPRO_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GROK_RELAY_API_KEY`, `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `WRR_LOCAL_API_KEY`, `WRR_SERVE_TOKEN`)
 2. Optional local `.env` file (`WRR_ENV_FILE` or `env_file_path` in `profile.json`)
 3. Optional SOPS + age encrypted JSON bundle (`WRR_SOPS_BUNDLE` or `sops_bundle_path`, decrypted in memory via `sops --decrypt`)
-4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries)
+4. Optional non-interactive 1Password Service Account (`OP_SERVICE_ACCOUNT_TOKEN` from env or `op_env_path`, with `OP_BIOMETRIC_UNLOCK_ENABLED=false` and `op_secret_refs` entries). `wrr research` requires `op_secret_refs.MAGPIE_API_KEY` with one explicit field segment; it resolves only that configured field when exactly one matching item field has a non-empty value (no field fallback) and never falls back to steps 1–3 for that credential.
 
 When `GITHUB_TOKEN` or `GH_TOKEN` is resolved via `SecretStore`, `github` executes queries and `wrr open https://github.com/<owner>/<repo>[/...]` directly over authenticated GitHub REST without requiring the `gh` CLI.
 

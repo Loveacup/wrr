@@ -111,6 +111,7 @@ impl JevJudge {
             dropped_injection_ids,
             scores,
             answerable,
+            actual_model: parsed.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty()).unwrap_or("jev").to_string(),
         })
     }
 
@@ -177,6 +178,7 @@ impl JevJudge {
                 "jev search decision={} sufficient={} sufficiency={:?} answerable={:?} evidence_thin={} primary_families={}",
                 decision, sufficient, sufficiency, answerable, evidence_thin, state.independent_primary_families
             ),
+            actual_model: parsed.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty()).unwrap_or("jev").to_string(),
         })
     }
 }

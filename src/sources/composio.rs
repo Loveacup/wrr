@@ -2845,7 +2845,25 @@ mod tests {
                 let ex = ex_cnt.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16384];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let mut n = stream.read(&mut buf).await.unwrap_or(0);
+                    let header_end = loop {
+                        if let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
+                        if n == buf.len() { buf.resize(buf.len() * 2, 0); }
+                        let read_n = stream.read(&mut buf[n..]).await.unwrap_or(0);
+                        if read_n == 0 { break n; }
+                        n += read_n;
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length = header_text.lines().find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
+                        })
+                    }).unwrap_or(0);
+                    while n < header_end + content_length && n < buf.len() {
+                        let read_n = stream.read(&mut buf[n..]).await.unwrap_or(0);
+                        if read_n == 0 { break; }
+                        n += read_n;
+                    }
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first = req.lines().next().unwrap_or("");
                     let target = first.split_whitespace().nth(1).unwrap_or("/");

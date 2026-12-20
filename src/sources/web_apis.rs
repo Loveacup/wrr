@@ -135,7 +135,16 @@ impl SourceAdapter for TavilyAdapter {
             .await
             .context("Tavily search HTTP request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Tavily HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let lower = body.to_ascii_lowercase();
+            if status == 432
+                || lower.contains("quota_exhausted")
+                || lower.contains("quota exhausted")
+            {
+                return Err(anyhow!("Tavily quota exhausted"));
+            }
+            return Err(anyhow!("Tavily HTTP {}", status));
         }
         let body: Value = resp.json().await.context("invalid JSON from Tavily")?;
         Ok(Self::parse_response(&body, max_results))

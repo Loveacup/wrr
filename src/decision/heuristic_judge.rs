@@ -549,6 +549,7 @@ impl DecisionJudge for HeuristicJudge {
             dropped_injection_ids: dropped,
             scores: scores_map,
             answerable: Some(top_score),
+            actual_model: "unknown".to_string(),
         })
     }
 
@@ -643,6 +644,7 @@ impl DecisionJudge for HeuristicJudge {
             next_sources,
             open_gaps: state.open_gaps.clone(),
             checkpoint,
+            actual_model: "unknown".to_string(),
             rationale: if sufficient {
                 format!(
                     "Heuristic stop: {} independent primary source families satisfy question",

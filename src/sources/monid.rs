@@ -1034,6 +1034,18 @@ impl MonidClient {
         let retry_after = parse_retry_after_header(resp.headers().get(reqwest::header::RETRY_AFTER));
         let raw_text = resp.text().await.unwrap_or_default();
 
+        // Monid's search endpoints encode a valid empty result as 404 + "Nothing was found".
+        // Convert that response to an empty result before generic HTTP fault handling.
+        if status_code == 404
+            && meta.endpoint.to_ascii_lowercase().contains("search")
+            && is_monid_empty_not_found(Some(status_code), &raw_text)
+        {
+            return Ok(json!({
+                "results": [],
+                "empty_classification": "nothing_was_found_404"
+            }));
+        }
+
         if status_code == 429 {
             let secs = self.record_429_cooldown(&meta.provider, retry_after);
             return Err(MonidQuotaError {
@@ -2170,6 +2182,12 @@ fn parse_tinyfish_fetch_response_for_endpoint(
         updated_at: None,
         observed_at: now_rfc3339(),
     })
+}
+
+/// Monid uses an HTTP 404 with the literal `Nothing was found` for a valid empty search.
+/// It is a successful empty classification, so callers must not treat it as an upstream fault.
+pub fn is_monid_empty_not_found(status: Option<u16>, detail: &str) -> bool {
+    status == Some(404) && detail.to_ascii_lowercase().contains("nothing was found")
 }
 
 fn collect_tinyfish_errors(output: &Value, first: Option<&Value>) -> String {
@@ -5476,5 +5494,13 @@ mod tests {
         assert!(ig_open.content.contains("Nice photo"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_404_nothing_was_found_is_empty_classification() {
+        assert!(is_monid_empty_not_found(Some(404), "Nothing was found"));
+        assert!(is_monid_empty_not_found(Some(404), "nothing was found for this query"));
+        assert!(!is_monid_empty_not_found(Some(500), "Nothing was found"));
+        assert!(!is_monid_empty_not_found(Some(404), "provider unavailable"));
     }
 }

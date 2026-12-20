@@ -684,7 +684,25 @@ pub struct HopTrace {
     pub decision: String,
     pub reason: String,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub plan_ms: u64,
+    #[serde(default)]
+    pub fetch_ms: u64,
+    #[serde(default)]
+    pub judge_ms: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub attempts: u64,
+    #[serde(default)]
+    pub breaker_state: String,
+    #[serde(default = "default_unknown_model")]
+    pub actual_model: String,
+    #[serde(default)]
+    pub result_class: String,
 }
+
+fn default_unknown_model() -> String { "unknown".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResponse {
@@ -874,6 +892,14 @@ mod tests {
                 decision: "continue".into(),
                 reason: "ok".into(),
                 latency_ms: 10,
+                plan_ms: 0,
+                fetch_ms: 10,
+                judge_ms: 0,
+                cost_usd: 0.0,
+                attempts: 1,
+                breaker_state: "closed".into(),
+                actual_model: "unknown".into(),
+                result_class: "observed".into(),
             },
             HopTrace {
                 hop: 2,
@@ -890,6 +916,14 @@ mod tests {
                 decision: "stop".into(),
                 reason: "sufficient".into(),
                 latency_ms: 12,
+                plan_ms: 0,
+                fetch_ms: 12,
+                judge_ms: 0,
+                cost_usd: 0.0,
+                attempts: 1,
+                breaker_state: "closed".into(),
+                actual_model: "unknown".into(),
+                result_class: "observed".into(),
             },
         ];
 

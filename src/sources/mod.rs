@@ -27,6 +27,7 @@ use crate::profile::{
     resolved_disabled_sources,
     resolved_mcporter_catalog_path,
 };
+use crate::provider::{classify_provider_fault, dynamic_channel_labels, ProviderRuntime};
 use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
@@ -37,8 +38,41 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use regex::Regex;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions as RuntimeOpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+
+#[cfg(unix)]
+struct RuntimeFileLock(File);
+
+#[cfg(unix)]
+impl RuntimeFileLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = RuntimeOpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let rc = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(anyhow!(
+                "failed to lock provider runtime {}",
+                path.display()
+            ));
+        }
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RuntimeFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.0), libc::LOCK_UN);
+        }
+    }
+}
 
 #[async_trait]
 pub trait SourceAdapter: Send + Sync {
@@ -75,6 +109,9 @@ pub struct SourceRegistry {
     http: reqwest::Client,
     /// Normalized `disabled_sources`: hard-blocked from routing, explicit sources, and `open`.
     disabled_sources: Vec<String>,
+    /// Provider-scoped admission, breaker, and runtime accounting for every search channel.
+    runtime: Arc<RwLock<HashMap<String, ProviderRuntime>>>,
+    runtime_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
 /// Error message for a source blocked by `disabled_sources`.
@@ -289,6 +326,8 @@ impl SourceRegistry {
             allow_loopback_http,
             http,
             disabled_sources: resolved_disabled_sources(),
+            runtime: Arc::new(RwLock::new(HashMap::new())),
+            runtime_path: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -303,6 +342,149 @@ impl SourceRegistry {
 
     pub fn disabled_sources(&self) -> &[String] {
         &self.disabled_sources
+    }
+
+    pub fn runtime_snapshot(&self, id: &str) -> ProviderRuntime {
+        self.runtime.read().ok().and_then(|m| m.get(id).cloned()).unwrap_or_default()
+    }
+
+    fn runtime_file(&self) -> Option<PathBuf> {
+        self.runtime_path.read().ok().and_then(|p| p.clone())
+    }
+
+    fn normalize_runtime_config(runtime: &mut ProviderRuntime) -> bool {
+        let quota = runtime.accounting.last_fault == "quota_exhausted";
+        let (threshold, cooldown) = if quota {
+            (1, std::time::Duration::from_secs(300))
+        } else {
+            (3, std::time::Duration::from_secs(30))
+        };
+        let changed = runtime.config.failure_threshold != threshold || runtime.config.cooldown != cooldown;
+        if changed {
+            runtime.config.failure_threshold = threshold;
+            runtime.config.cooldown = cooldown;
+        }
+        changed
+    }
+
+    fn load_runtime_locked(path: &Path) -> HashMap<String, ProviderRuntime> {
+        let mut raw = String::new();
+        let Ok(mut f) = File::open(path) else {
+            return HashMap::new();
+        };
+        if f.read_to_string(&mut raw).is_err() {
+            return HashMap::new();
+        }
+        let mut map: HashMap<String, ProviderRuntime> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        for runtime in map.values_mut() {
+            Self::normalize_runtime_config(runtime);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis());
+        for runtime in map.values_mut() {
+            if runtime.state == crate::provider::BreakerState::Open {
+                runtime.opened_at = match (runtime.opened_at_ms, now) {
+                    (Some(opened), Some(now)) if opened <= now => {
+                        let elapsed = now.saturating_sub(opened);
+                        let cooldown_ms = runtime.config.cooldown.as_millis() as u128;
+                        Some(if elapsed >= cooldown_ms {
+                            std::time::Instant::now()
+                                .checked_sub(runtime.config.cooldown)
+                                .unwrap_or_else(std::time::Instant::now)
+                        } else {
+                            std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_millis(elapsed as u64))
+                                .unwrap_or_else(std::time::Instant::now)
+                        })
+                    }
+                    _ => Some(std::time::Instant::now()),
+                };
+            }
+        }
+        map
+    }
+
+    fn update_runtime<T>(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut ProviderRuntime) -> T,
+    ) -> Option<T> {
+        let path = self.runtime_file()?;
+        let lock_path = path.with_extension("json.lock");
+        #[cfg(unix)]
+        let _lock = match RuntimeFileLock::acquire(&lock_path) {
+            Ok(lock) => lock,
+            Err(_) => {
+                eprintln!("wrr: provider runtime persistence warning: lock unavailable");
+                return None;
+            }
+        };
+        let mut map = Self::load_runtime_locked(&path);
+        let output = update(map.entry(id.to_string()).or_default());
+        if let Ok(mut guard) = self.runtime.write() {
+            *guard = map.clone();
+        }
+        if let Ok(data) = serde_json::to_vec_pretty(&map) {
+            let tmp = path.with_extension("json.tmp");
+            if let Ok(mut f) = File::create(&tmp) {
+                if f.write_all(&data).is_ok() && f.sync_all().is_ok() {
+                    if fs::rename(tmp, path).is_err() {
+                        eprintln!("wrr: provider runtime persistence warning: rename failed");
+                    }
+                } else {
+                    eprintln!("wrr: provider runtime persistence warning: write failed");
+                }
+            } else {
+                eprintln!("wrr: provider runtime persistence warning: temporary file failed");
+            }
+        } else {
+            eprintln!("wrr: provider runtime persistence warning: serialization failed");
+        }
+        Some(output)
+    }
+
+    pub(crate) fn runtime_can_attempt(&self, id: &str) -> bool {
+        self.update_runtime(id, |runtime| runtime.can_attempt())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn runtime_record(
+        &self,
+        id: &str,
+        elapsed: std::time::Duration,
+        result: &anyhow::Result<Vec<crate::types::EvidenceItem>>,
+    ) {
+        let _ = self.update_runtime(id, |runtime| match result {
+            Ok(items) => runtime.record_success(elapsed, 0.0, items.is_empty()),
+            Err(err) => {
+                let fault = classify_provider_fault(&err.to_string());
+                if fault == "quota_exhausted" {
+                    runtime.config.failure_threshold = 1;
+                    runtime.config.cooldown = std::time::Duration::from_secs(300);
+                }
+                runtime.record_failure_classified(elapsed, fault);
+            }
+        });
+    }
+
+    pub fn runtime_labels(&self, id: &str) -> serde_json::Value {
+        serde_json::to_value(dynamic_channel_labels(id, id)).unwrap_or_default()
+    }
+
+    pub fn runtime_metrics(&self, ids: &[String]) -> (u64, f64, String) {
+        let mut attempts = 0;
+        let mut cost = 0.0;
+        let mut state = "closed".to_string();
+        for id in ids {
+            let runtime = self.runtime_snapshot(id);
+            attempts += runtime.accounting.attempts;
+            cost += runtime.accounting.total_cost_usd;
+            state = format!("{:?}", runtime.state).to_ascii_lowercase();
+        }
+        (attempts, cost, state)
     }
 
     /// Fails closed when any explicitly requested source ID is disabled.
@@ -372,7 +554,28 @@ impl SourceRegistry {
 
     pub fn set_cache_dir(&self, dir: PathBuf) {
         self.composio.set_cache_dir(dir.clone());
-        self.monid.set_cache_dir(dir);
+        self.monid.set_cache_dir(dir.clone());
+        let _ = fs::create_dir_all(&dir);
+        let runtime_path = dir.join("provider_runtime.json");
+        if let Ok(mut path) = self.runtime_path.write() {
+            *path = Some(runtime_path.clone());
+        }
+        let lock_path = runtime_path.with_extension("json.lock");
+        #[cfg(unix)]
+        if let Ok(_lock) = RuntimeFileLock::acquire(&lock_path) {
+            let loaded = Self::load_runtime_locked(&runtime_path);
+            if let Ok(mut map) = self.runtime.write() {
+                *map = loaded.clone();
+            }
+            if let Ok(data) = serde_json::to_vec_pretty(&loaded) {
+                let tmp = runtime_path.with_extension("json.tmp");
+                if let Ok(mut f) = File::create(&tmp) {
+                    if f.write_all(&data).is_ok() && f.sync_all().is_ok() {
+                        let _ = fs::rename(tmp, runtime_path.clone());
+                    }
+                }
+            }
+        }
         let refreshed = self
             .composio
             .load_cached_snapshot_sync()
@@ -1494,6 +1697,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_runtime_config_migrates_without_losing_state_or_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider_runtime.json");
+        let mut ordinary = ProviderRuntime::default();
+        ordinary.config.failure_threshold = 100;
+        ordinary.config.cooldown = std::time::Duration::from_secs(900);
+        ordinary.state = crate::provider::BreakerState::Open;
+        ordinary.consecutive_failures = 2;
+        ordinary.opened_at_ms = Some(1234);
+        ordinary.accounting.attempts = 7;
+        ordinary.accounting.last_fault = "upstream_error".into();
+        let mut quota = ProviderRuntime::default();
+        quota.config.failure_threshold = 100;
+        quota.config.cooldown = std::time::Duration::from_secs(900);
+        quota.state = crate::provider::BreakerState::Open;
+        quota.consecutive_failures = 1;
+        quota.opened_at_ms = Some(5678);
+        quota.accounting.attempts = 3;
+        quota.accounting.last_fault = "quota_exhausted".into();
+        let map = std::collections::HashMap::from([
+            ("ordinary".to_string(), ordinary),
+            ("tavily".to_string(), quota),
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&map).unwrap()).unwrap();
+
+        let loaded = SourceRegistry::load_runtime_locked(&path);
+        let ordinary = &loaded["ordinary"];
+        assert_eq!(ordinary.config.failure_threshold, 3);
+        assert_eq!(ordinary.config.cooldown, std::time::Duration::from_secs(30));
+        assert_eq!(ordinary.consecutive_failures, 2);
+        assert_eq!(ordinary.opened_at_ms, Some(1234));
+        assert_eq!(ordinary.accounting.attempts, 7);
+        let quota = &loaded["tavily"];
+        assert_eq!(quota.config.failure_threshold, 1);
+        assert_eq!(quota.config.cooldown, std::time::Duration::from_secs(300));
+        assert_eq!(quota.consecutive_failures, 1);
+        assert_eq!(quota.opened_at_ms, Some(5678));
+        assert_eq!(quota.accounting.attempts, 3);
+    }
+
+    #[test]
     fn test_plain_text_detection_and_markdown_title() {
         assert!(is_plain_text_or_markdown_response(
             "text/markdown",
@@ -1717,5 +1961,71 @@ mod tests {
             "missing tikhub error in: {}",
             msg
         );
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use crate::secrets::SecretStore;
+    use std::collections::HashMap;
+    use tempfile::tempdir;
+
+    #[test]
+    fn provider_runtime_persists_quota_breaker_across_instances() {
+        let dir = tempdir().unwrap();
+        let first = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        first.set_cache_dir(dir.path().to_path_buf());
+        let err = Err(anyhow!("Tavily HTTP 432 quota_exhausted"));
+        first.runtime_record("tavily", std::time::Duration::from_millis(3), &err);
+        assert_eq!(
+            first.runtime_snapshot("tavily").state,
+            crate::provider::BreakerState::Open
+        );
+        let second = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        second.set_cache_dir(dir.path().to_path_buf());
+        assert_eq!(
+            second.runtime_snapshot("tavily").state,
+            crate::provider::BreakerState::Open
+        );
+        assert!(!second.runtime_can_attempt("tavily"));
+        assert!(dir.path().join("provider_runtime.json").is_file());
+    }
+
+    #[test]
+    fn runtime_load_rejects_corrupt_future_and_missing_opened_at() {
+        let mut valid = serde_json::to_value(crate::provider::ProviderRuntime { state: crate::provider::BreakerState::Open, ..Default::default() }).unwrap();
+        valid["opened_at_ms"] = serde_json::json!(999999999999999999u128);
+        let future = serde_json::json!({"tavily": valid});
+        let mut missing = future.clone();
+        missing["tavily"].as_object_mut().unwrap().remove("opened_at_ms");
+        let cases = [
+            ("{not-json".to_string(), crate::provider::BreakerState::Closed),
+            (serde_json::to_string(&future).unwrap(), crate::provider::BreakerState::Open),
+            (serde_json::to_string(&missing).unwrap(), crate::provider::BreakerState::Open),
+        ];
+        for (raw, expected_state) in cases {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("provider_runtime.json"), raw).unwrap();
+            let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+            registry.set_cache_dir(dir.path().to_path_buf());
+            assert_eq!(registry.runtime_snapshot("tavily").state, expected_state);
+        }
+    }
+
+    #[test]
+    fn runtime_load_recovers_half_open_after_elapsed_cooldown() {
+        let dir = tempdir().unwrap();
+        let opened = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().saturating_sub(60_000);
+        let mut runtime = crate::provider::ProviderRuntime { state: crate::provider::BreakerState::Open, opened_at_ms: Some(opened), ..Default::default() };
+        runtime.config.cooldown = std::time::Duration::from_secs(1);
+        let raw = serde_json::json!({"tavily": serde_json::to_value(runtime).unwrap()});
+        std::fs::write(dir.path().join("provider_runtime.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        registry.set_cache_dir(dir.path().to_path_buf());
+        assert_eq!(registry.runtime_snapshot("tavily").state, crate::provider::BreakerState::Open);
+        assert!(registry.runtime_can_attempt("tavily"));
+        assert_eq!(registry.runtime_snapshot("tavily").state, crate::provider::BreakerState::HalfOpen);
     }
 }

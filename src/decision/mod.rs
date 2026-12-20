@@ -175,6 +175,8 @@ pub struct RerankOutcome {
     pub dropped_injection_ids: Vec<String>,
     pub scores: HashMap<String, f64>,
     pub answerable: Option<f64>,
+    #[serde(default)]
+    pub actual_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +216,8 @@ pub struct NextHopDecision {
     pub open_gaps: Vec<EvidenceGap>,
     pub checkpoint: Option<HostCheckpoint>,
     pub rationale: String,
+    #[serde(default)]
+    pub actual_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +408,7 @@ impl DecisionRouter {
                 dropped_injection_ids: Vec::new(),
                 scores: HashMap::new(),
                 answerable: None,
+                actual_model: "unknown".to_string(),
             };
         }
         for judge in self.ordered_judges_for_stage("rerank_and_screen") {

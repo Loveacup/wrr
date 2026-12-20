@@ -16,12 +16,23 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tokio::process::Command;
 
+/// Extract the provider-reported model from model-search evidence metadata.
+pub fn model_from_metadata(metadata: &serde_json::Map<String, Value>) -> String {
+    let model = metadata
+        .get("actual_model")
+        .and_then(Value::as_str)
+        .or_else(|| metadata.get("model").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"));
+    model.unwrap_or("unknown").to_string()
+}
+
 pub const GEMINI_GROUNDING_MODEL: &str = "gemini-3.5-flash-lite";
 pub const GPT_WEB_SEARCH_MODEL: &str = "gpt-5.4-mini";
 pub const DEEPSEEK_SEARCH_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
 pub const XAI_GROK_MODEL: &str = "grok-3-mini";
-pub const GROK_RELAY_TIMEOUT_SECS: u64 = 12;
+pub const GROK_RELAY_TIMEOUT_SECS: u64 = 8;
 
 /// HARDCODED ECHO-CHAMBER DEFENSE:
 /// Every item returned by a model-search scout MUST pass through this constructor (or
