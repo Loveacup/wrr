@@ -46,6 +46,11 @@ use std::sync::{Arc, OnceLock, RwLock};
 #[cfg(unix)]
 struct RuntimeFileLock(File);
 
+#[cfg(windows)]
+struct RuntimeFileLock {
+    _file: File,
+}
+
 #[cfg(unix)]
 impl RuntimeFileLock {
     fn acquire(path: &Path) -> Result<Self> {
@@ -62,6 +67,19 @@ impl RuntimeFileLock {
             ));
         }
         Ok(Self(file))
+    }
+}
+
+#[cfg(windows)]
+impl RuntimeFileLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = RuntimeOpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -414,7 +432,7 @@ impl SourceRegistry {
     ) -> Option<T> {
         let path = self.runtime_file()?;
         let lock_path = path.with_extension("json.lock");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let _lock = match RuntimeFileLock::acquire(&lock_path) {
             Ok(lock) => lock,
             Err(_) => {
@@ -431,8 +449,17 @@ impl SourceRegistry {
             let tmp = path.with_extension("json.tmp");
             if let Ok(mut f) = File::create(&tmp) {
                 if f.write_all(&data).is_ok() && f.sync_all().is_ok() {
-                    if fs::rename(tmp, path).is_err() {
-                        eprintln!("wrr: provider runtime persistence warning: rename failed");
+                    drop(f);
+                    if fs::rename(&tmp, &path).is_err() {
+                        #[cfg(windows)]
+                        let replaced = fs::remove_file(&path)
+                            .and_then(|_| fs::rename(&tmp, &path))
+                            .is_ok();
+                        #[cfg(not(windows))]
+                        let replaced = false;
+                        if !replaced {
+                            eprintln!("wrr: provider runtime persistence warning: rename failed");
+                        }
                     }
                 } else {
                     eprintln!("wrr: provider runtime persistence warning: write failed");
@@ -561,7 +588,7 @@ impl SourceRegistry {
             *path = Some(runtime_path.clone());
         }
         let lock_path = runtime_path.with_extension("json.lock");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Ok(_lock) = RuntimeFileLock::acquire(&lock_path) {
             let loaded = Self::load_runtime_locked(&runtime_path);
             if let Ok(mut map) = self.runtime.write() {
@@ -571,7 +598,14 @@ impl SourceRegistry {
                 let tmp = runtime_path.with_extension("json.tmp");
                 if let Ok(mut f) = File::create(&tmp) {
                     if f.write_all(&data).is_ok() && f.sync_all().is_ok() {
-                        let _ = fs::rename(tmp, runtime_path.clone());
+                        drop(f);
+                        if fs::rename(&tmp, runtime_path.clone()).is_err() {
+                            #[cfg(windows)]
+                            {
+                                let _ = fs::remove_file(&runtime_path)
+                                    .and_then(|_| fs::rename(&tmp, runtime_path.clone()));
+                            }
+                        }
                     }
                 }
             }
