@@ -214,6 +214,10 @@ pub fn cache_root() -> PathBuf {
 pub struct SessionLedger {
     pub session_id: String,
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_sources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub tried_queries: Vec<String>,
     pub read_locators: Vec<String>,
     pub evidence_items: Vec<EvidenceItem>,
@@ -230,6 +234,8 @@ impl SessionLedger {
         Self {
             session_id: session_id.into(),
             question: question.into(),
+            explicit_sources: None,
+            status: None,
             tried_queries: Vec::new(),
             read_locators: Vec::new(),
             evidence_items: Vec::new(),
@@ -265,7 +271,9 @@ impl SessionLedger {
 
     pub fn session_lock_path(session_id: &str) -> PathBuf {
         let safe_id = Self::sanitize_session_id(session_id);
-        cache_root().join("sessions").join(format!("{}.lock", safe_id))
+        cache_root()
+            .join("sessions")
+            .join(format!("{}.lock", safe_id))
     }
 
     pub fn lock_path_for(path: &Path) -> PathBuf {

@@ -2,6 +2,7 @@ use crate::profile::{
     is_source_disabled_in, remote_preferences, resolved_obsidian_isolation_enabled,
     resolved_remote_serve_urls,
 };
+use crate::provider::{BreakerState, ProviderRuntime};
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_obsidian_source_family, extract_linear_issue_key, EvidenceItem, EvidenceTier,
@@ -49,6 +50,7 @@ pub struct RemoteQueryRequest {
 pub enum RemoteHubProbeError {
     NotConfigured,
     AuthFailed(String),
+    RateLimited(String),
     Unreachable(String),
 }
 
@@ -57,6 +59,7 @@ impl std::fmt::Display for RemoteHubProbeError {
         match self {
             Self::NotConfigured => write!(f, "no remote wrr serve hub URLs configured"),
             Self::AuthFailed(msg) => write!(f, "remote hub auth failed: {}", msg),
+            Self::RateLimited(msg) => write!(f, "remote hub rate limited: {}", msg),
             Self::Unreachable(msg) => write!(f, "remote hub unreachable: {}", msg),
         }
     }
@@ -94,8 +97,13 @@ async fn decode<T: serde::de::DeserializeOwned>(req: reqwest::RequestBuilder) ->
     if status.is_server_error() {
         return Err(RemoteHubProbeError::Unreachable(format!("HTTP {}", status.as_u16())).into());
     }
-    if !status.is_success() {
-        anyhow::bail!("remote hub HTTP {}", status.as_u16());
+    match status.as_u16() {
+        401 | 403 => {
+            return Err(RemoteHubProbeError::AuthFailed(format!("HTTP {}", status.as_u16())).into())
+        }
+        429 => return Err(RemoteHubProbeError::RateLimited("HTTP 429".to_string()).into()),
+        _ if !status.is_success() => anyhow::bail!("remote hub HTTP {}", status.as_u16()),
+        _ => {}
     }
     let body = response.bytes().await.map_err(transport_error)?;
     serde_json::from_slice(&body).map_err(|_| anyhow!("invalid hub response"))
@@ -112,6 +120,8 @@ pub struct RemoteHubClient {
     probe_client: reqwest::Client,
     rpc_client: reqwest::Client,
     cached_probe: Arc<RwLock<Option<std::result::Result<(String, u64), RemoteHubProbeError>>>>,
+    /// Remote breakers are keyed by `remote:<source_id>` and never share local source state.
+    remote_runtime: Arc<RwLock<HashMap<String, ProviderRuntime>>>,
 }
 
 impl RemoteHubClient {
@@ -178,7 +188,52 @@ impl RemoteHubClient {
             && matches!(
                 error.downcast_ref::<RemoteHubProbeError>(),
                 Some(RemoteHubProbeError::Unreachable(_))
+                    | Some(RemoteHubProbeError::RateLimited(_))
             )
+    }
+
+    async fn remote_can_attempt(&self, source_id: &str) -> bool {
+        let key = format!("remote:{}", source_id);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_millis())
+            .unwrap_or_default();
+        let mut runtimes = self.remote_runtime.write().await;
+        let runtime = runtimes.entry(key).or_default();
+        if runtime.is_breaker_blocking_now(now_ms) {
+            return false;
+        }
+        runtime.can_attempt()
+    }
+
+    async fn record_remote_result(&self, source_id: &str, elapsed: Duration, result: &Result<()>) {
+        let key = format!("remote:{}", source_id);
+        let mut runtimes = self.remote_runtime.write().await;
+        let runtime = runtimes.entry(key).or_default();
+        match result {
+            Ok(()) => runtime.record_success(elapsed, 0.0, false),
+            Err(error) => {
+                let (fault, threshold, cooldown) = match error.downcast_ref::<RemoteHubProbeError>()
+                {
+                    Some(RemoteHubProbeError::AuthFailed(_)) => ("auth_rejected", 1, 30),
+                    Some(RemoteHubProbeError::RateLimited(_)) => ("rate_limited", 2, 60),
+                    _ => ("upstream_error", 3, 30),
+                };
+                runtime.config.failure_threshold = threshold;
+                runtime.config.cooldown = Duration::from_secs(cooldown);
+                runtime.record_failure_classified(elapsed, fault);
+            }
+        }
+    }
+
+    pub async fn remote_breaker_state(&self, source_id: &str) -> BreakerState {
+        self.remote_runtime
+            .read()
+            .await
+            .get(&format!("remote:{}", source_id))
+            .map(|runtime| runtime.state)
+            .unwrap_or(BreakerState::Closed)
     }
 
     pub fn legacy_adapter(&self, id: &str) -> Self {
@@ -235,6 +290,7 @@ impl RemoteHubClient {
             probe_client,
             rpc_client,
             cached_probe: Arc::new(RwLock::new(None)),
+            remote_runtime: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -278,6 +334,7 @@ impl RemoteHubClient {
 
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let mut auth_errors = Vec::new();
+        let mut rate_errors = Vec::new();
         let mut net_errors = Vec::new();
 
         for base in &self.urls {
@@ -304,6 +361,9 @@ impl RemoteHubClient {
                 Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => {
                     auth_errors.push(format!("HTTP {}", resp.status().as_u16()));
                 }
+                Ok(resp) if resp.status().as_u16() == 429 => {
+                    rate_errors.push("HTTP 429".to_string());
+                }
                 Ok(resp) if resp.status().is_server_error() => {
                     net_errors.push(format!("HTTP {}", resp.status().as_u16()))
                 }
@@ -322,6 +382,8 @@ impl RemoteHubClient {
         }
         let err = if !auth_errors.is_empty() {
             RemoteHubProbeError::AuthFailed(auth_errors.join("; "))
+        } else if !rate_errors.is_empty() {
+            RemoteHubProbeError::RateLimited(rate_errors.join("; "))
         } else {
             RemoteHubProbeError::Unreachable(net_errors.join("; "))
         };
@@ -427,20 +489,41 @@ impl RemoteHubClient {
             allow_paid_monid: None,
             max_monid_usd: None,
         };
-        let resp = self.query(&payload).await?;
-        let advisory_checkpoint = resp.status == "checkpoint"
-            && matches!(
-                resp.checkpoint,
-                Some(HostCheckpoint::PremiseContradicted { .. } | HostCheckpoint::ScopeFork { .. })
-            );
-        if !resp.source_errors.is_empty() || (resp.status != "ok" && !advisory_checkpoint) {
-            anyhow::bail!("hub source {source_id} failed or requires authorization");
+        if !self.remote_can_attempt(source_id).await {
+            return Err(RemoteHubProbeError::Unreachable(format!(
+                "remote:{} breaker cooldown active",
+                source_id
+            ))
+            .into());
         }
-        Ok(map_remote_query_response_to_evidence(
-            source_id,
-            resp,
-            max_results,
-        ))
+        let started = Instant::now();
+        let result: Result<Vec<EvidenceItem>> = async {
+            let resp = self.query(&payload).await?;
+            let advisory_checkpoint = resp.status == "checkpoint"
+                && matches!(
+                    resp.checkpoint,
+                    Some(
+                        HostCheckpoint::PremiseContradicted { .. }
+                            | HostCheckpoint::ScopeFork { .. }
+                    )
+                );
+            if !resp.source_errors.is_empty() || (resp.status != "ok" && !advisory_checkpoint) {
+                anyhow::bail!("hub source {source_id} failed or requires authorization");
+            }
+            Ok(map_remote_query_response_to_evidence(
+                source_id,
+                resp,
+                max_results,
+            ))
+        }
+        .await;
+        let accounting_result = result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| anyhow!(error.to_string()));
+        self.record_remote_result(source_id, started.elapsed(), &accounting_result)
+            .await;
+        result
     }
 }
 

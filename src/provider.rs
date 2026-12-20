@@ -92,6 +92,11 @@ pub struct RuntimeAccounting {
     pub slow_count: u64,
     #[serde(default)]
     pub last_fault: String,
+    /// A bounded latency ring keeps routing decisions stable without unbounded runtime files.
+    #[serde(default)]
+    pub recent_latencies_ms: Vec<u64>,
+    #[serde(default)]
+    pub last_attempted_ms: Option<u128>,
 }
 
 impl Default for RuntimeAccounting {
@@ -106,7 +111,63 @@ impl Default for RuntimeAccounting {
             total_cost_usd: 0.0,
             slow_count: 0,
             last_fault: String::new(),
+            recent_latencies_ms: Vec::new(),
+            last_attempted_ms: None,
         }
+    }
+}
+
+impl RuntimeAccounting {
+    const LATENCY_RING_CAPACITY: usize = 16;
+    const SLOW_LATENCY_MS: u64 = 8_000;
+    const REPROBE_INTERVAL_MS: u128 = 600_000;
+
+    fn record_latency(&mut self, latency: Duration) {
+        let millis = latency.as_millis().min(u64::MAX as u128) as u64;
+        self.recent_latencies_ms.push(millis);
+        if self.recent_latencies_ms.len() > Self::LATENCY_RING_CAPACITY {
+            let excess = self.recent_latencies_ms.len() - Self::LATENCY_RING_CAPACITY;
+            self.recent_latencies_ms.drain(..excess);
+        }
+        self.last_attempted_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_millis());
+    }
+
+    pub fn p90_latency_ms(&self) -> u64 {
+        if self.recent_latencies_ms.is_empty() {
+            return 0;
+        }
+        let mut values = self.recent_latencies_ms.clone();
+        values.sort_unstable();
+        let rank = ((values.len() as f64) * 0.90).ceil() as usize;
+        values[rank.saturating_sub(1).min(values.len() - 1)]
+    }
+
+    pub fn recent_slow_ratio(&self) -> f64 {
+        if self.recent_latencies_ms.is_empty() {
+            return 0.0;
+        }
+        let slow = self
+            .recent_latencies_ms
+            .iter()
+            .filter(|latency| **latency >= Self::SLOW_LATENCY_MS)
+            .count();
+        slow as f64 / self.recent_latencies_ms.len() as f64
+    }
+
+    pub fn recent_timeout_ratio(&self) -> f64 {
+        if self.attempts == 0 {
+            return 0.0;
+        }
+        self.timeout_count as f64 / self.attempts as f64
+    }
+
+    pub fn slow_reprobe_due(&self, now_ms: u128) -> bool {
+        self.last_attempted_ms
+            .map(|last| now_ms >= last.saturating_add(Self::REPROBE_INTERVAL_MS))
+            .unwrap_or(false)
     }
 }
 
@@ -170,6 +231,7 @@ impl ProviderRuntime {
         self.accounting.attempts += 1;
         self.accounting.successes += 1;
         self.accounting.total_latency_ms += latency.as_millis() as u64;
+        self.accounting.record_latency(latency);
         if latency >= Duration::from_secs(8) {
             self.accounting.slow_count += 1;
         }
@@ -185,6 +247,30 @@ impl ProviderRuntime {
         self.opened_at_ms = None;
     }
 
+    pub fn is_breaker_blocking_now(&self, now_ms: u128) -> bool {
+        if self.state != BreakerState::Open {
+            return false;
+        }
+        let Some(opened) = self.opened_at_ms else {
+            return true;
+        };
+        now_ms < opened.saturating_add(self.config.cooldown.as_millis() as u128)
+    }
+
+    pub fn slow_penalty_tier(&self, now_ms: u128) -> u8 {
+        if self.accounting.attempts < 2 {
+            return 0;
+        }
+        let slow = self.accounting.p90_latency_ms() >= 8_000
+            || self.accounting.recent_slow_ratio() >= 0.5
+            || self.accounting.recent_timeout_ratio() >= 0.5;
+        if !slow || self.accounting.slow_reprobe_due(now_ms) {
+            0
+        } else {
+            1
+        }
+    }
+
     pub fn record_failure(&mut self, latency: Duration, timeout: bool) {
         self.record_failure_classified(latency, if timeout { "timeout" } else { "upstream_error" });
     }
@@ -193,6 +279,7 @@ impl ProviderRuntime {
         self.accounting.attempts += 1;
         self.accounting.failures += 1;
         self.accounting.total_latency_ms += latency.as_millis() as u64;
+        self.accounting.record_latency(latency);
         self.accounting.last_fault = fault.to_string();
         if fault == "timeout" {
             self.accounting.timeout_count += 1;
@@ -219,6 +306,12 @@ pub fn classify_provider_fault(message: &str) -> &'static str {
         || (lower.contains("432") && lower.contains("quota"))
     {
         "quota_exhausted"
+    } else if lower.contains("auth failed")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("unauthorized")
+    {
+        "auth_rejected"
     } else if lower.contains("429")
         || lower.contains("rate limited")
         || lower.contains("rate_limit")
