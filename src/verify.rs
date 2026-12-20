@@ -28,7 +28,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -241,17 +241,14 @@ fn order_automatic_sources(
     sources: &mut Vec<String>,
     descriptors: &[SourceDescriptor],
     registry: &SourceRegistry,
+    now_ms: u128,
 ) {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default();
+    // Blocked scouts must not displace available scouts under the two-scout cap.
+    sources.retain(|source| !registry.runtime_snapshot(source).is_breaker_blocking_now(now_ms));
     let mut original = HashMap::new();
     for (idx, source) in sources.iter().enumerate() {
         original.insert(source.clone(), idx);
     }
-    sources.retain(|source| !registry.runtime_snapshot(source).is_breaker_blocking_now(now_ms));
     sources.sort_by(|a, b| {
         let ar = registry.runtime_snapshot(a);
         let br = registry.runtime_snapshot(b);
@@ -404,6 +401,19 @@ pub fn is_comparative_or_open_query(question: &str) -> bool {
     false
 }
 
+// Short topic labels have no stated premise. A claim extracted from a search hit
+// can be refuted without contradicting the user's query.
+fn is_short_topic_lookup(question: &str) -> bool {
+    let topic = question.trim();
+    if topic.chars().count() > 32 || topic.split_whitespace().count() > 4 {
+        return false;
+    }
+    static CLAIM_CUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:why|how|is|are|was|were|has|have|had|do|does|did|can|will|never|not|supports?|removed|deprecated)\b|[?？。!！=<>]|为什么|为何|是否|已经|不再|支持|移除|废弃|是|有").unwrap()
+    });
+    !CLAIM_CUE.is_match(topic)
+}
+
 /// Resolves final `judgment.sufficient`:
 /// - For active LLM / decision judges (`local`, `local:*`, `jev`, `google-decision-1`), faithfully
 ///   preserves the judge's `last_sufficient` decision without blindly overriding `false` to `true`.
@@ -444,7 +454,11 @@ pub fn evaluate_checkpoints_for_hop(
     let allow_premise_contradicted = hop < max_hops
         && corroborating_contradiction_families >= 2
         && !contradicted_evidence_ids.is_empty()
-        && (!comparative || hop >= 2);
+        && if comparative {
+            hop >= 2
+        } else {
+            !is_short_topic_lookup(question)
+        };
 
     if let Some(cp) = judge_checkpoint {
         match cp {
@@ -797,7 +811,7 @@ impl ResearchEngine {
             let started = Instant::now();
             let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
                 .await
-                .map_err(|_| anyhow::anyhow!("source '{id}' timed out"))?;
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
             self.sources.runtime_record(id, started.elapsed(), &result);
             result
         };
@@ -1264,11 +1278,27 @@ impl ResearchEngine {
                     &mut selected_source_ids,
                 );
             }
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
             if opts.explicit_sources.is_none() {
-                order_automatic_sources(&mut selected_source_ids, &all_descriptors, &self.sources);
+                order_automatic_sources(
+                    &mut selected_source_ids,
+                    &all_descriptors,
+                    &self.sources,
+                    now_ms,
+                );
                 enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
-                selected_source_ids = cap_automatic_hop_provider_fanout(selected_source_ids, false);
             }
+            // Apply admission after all source additions, including Exa's companion and explicit IDs.
+            selected_source_ids.retain(|id| {
+                !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
+            });
+            selected_source_ids = cap_automatic_hop_provider_fanout(
+                selected_source_ids,
+                opts.explicit_sources.is_some(),
+            );
 
             let mut selected_descs: Vec<SourceDescriptor> = all_descriptors
                 .iter()
@@ -1331,6 +1361,10 @@ impl ResearchEngine {
 
             let mut novel_queries = BTreeMap::new();
             for (source, queries) in dialect_queries {
+                // A planner may return extra keys, including sources excluded by cooldown.
+                if !selected_source_ids.contains(&source) {
+                    continue;
+                }
                 let novel: Vec<String> = queries
                     .into_iter()
                     .filter(|query| tried_source_queries.insert((source.clone(), query.clone())))
@@ -1784,7 +1818,7 @@ impl ResearchEngine {
                     if ver.supported && !item_mut.verified_claims.contains(top_claim) {
                         item_mut.verified_claims.push(top_claim.clone());
                     }
-                    if ver.contradicted && last_judge_backend != "heuristic" && last_judge_backend != "none" {
+                    if ver.contradicted && !matches!(ver.backend.as_str(), "heuristic" | "none") {
                         contradicted_ids.push(item_mut.id.clone());
                         contradicted_families.insert(item_mut.source_family.clone());
                     }
@@ -1913,7 +1947,12 @@ impl ResearchEngine {
                 hop,
                 effective_max_hops,
                 planned_fetches,
-                &contradicted_ids,
+                // No follow-up remains to pause when the depth judge has answered the query.
+                if next_dec.sufficient && !next_dec.should_continue {
+                    &[]
+                } else {
+                    &contradicted_ids
+                },
                 contradicted_families.len(),
                 match (next_dec.should_continue, next_dec.checkpoint.clone()) {
                     (false, Some(HostCheckpoint::HeavyActionGate { .. })) => None,

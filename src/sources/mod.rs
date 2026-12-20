@@ -370,19 +370,15 @@ impl SourceRegistry {
         self.runtime_path.read().ok().and_then(|p| p.clone())
     }
 
-    fn normalize_runtime_config(runtime: &mut ProviderRuntime) -> bool {
-        let quota = runtime.accounting.last_fault == "quota_exhausted";
-        let (threshold, cooldown) = if quota {
-            (1, std::time::Duration::from_secs(300))
+    fn breaker_config(fault: &str) -> crate::provider::BreakerConfig {
+        if fault == "quota_exhausted" {
+            crate::provider::BreakerConfig {
+                failure_threshold: 1,
+                cooldown: std::time::Duration::from_secs(300),
+            }
         } else {
-            (3, std::time::Duration::from_secs(30))
-        };
-        let changed = runtime.config.failure_threshold != threshold || runtime.config.cooldown != cooldown;
-        if changed {
-            runtime.config.failure_threshold = threshold;
-            runtime.config.cooldown = cooldown;
+            crate::provider::BreakerConfig::default()
         }
-        changed
     }
 
     fn load_runtime_locked(path: &Path) -> HashMap<String, ProviderRuntime> {
@@ -396,7 +392,7 @@ impl SourceRegistry {
         let mut map: HashMap<String, ProviderRuntime> =
             serde_json::from_str(&raw).unwrap_or_default();
         for runtime in map.values_mut() {
-            Self::normalize_runtime_config(runtime);
+            runtime.config = Self::breaker_config(&runtime.accounting.last_fault);
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -488,10 +484,7 @@ impl SourceRegistry {
             Ok(items) => runtime.record_success(elapsed, 0.0, items.is_empty()),
             Err(err) => {
                 let fault = classify_provider_fault(&err.to_string());
-                if fault == "quota_exhausted" {
-                    runtime.config.failure_threshold = 1;
-                    runtime.config.cooldown = std::time::Duration::from_secs(300);
-                }
+                runtime.config = Self::breaker_config(fault);
                 runtime.record_failure_classified(elapsed, fault);
             }
         });
@@ -543,6 +536,17 @@ impl SourceRegistry {
         self
     }
 
+    pub fn with_adapter(mut self, adapter: Arc<dyn SourceAdapter>) -> Self {
+        let id = adapter.id().to_string();
+        if let Some(slot) = self.adapters.iter_mut().find(|a| a.id() == id) {
+            *slot = adapter.clone();
+        } else {
+            self.adapters.push(adapter.clone());
+        }
+        self.by_id.insert(id, adapter);
+        self
+    }
+
     pub fn with_monid(mut self, monid: Arc<monid::MonidClient>) -> Self {
         let replacement: Vec<Arc<dyn SourceAdapter>> = vec![
             Arc::new(monid::MonidXAdapter::new(monid.clone())),
@@ -554,13 +558,7 @@ impl SourceRegistry {
             Arc::new(monid::MonidTinyFishSearchAdapter::new(monid.clone())),
         ];
         for adapter in replacement {
-            let id = adapter.id().to_string();
-            if let Some(slot) = self.adapters.iter_mut().find(|a| a.id() == id) {
-                *slot = adapter.clone();
-            } else {
-                self.adapters.push(adapter.clone());
-            }
-            self.by_id.insert(id, adapter);
+            self = self.with_adapter(adapter);
         }
         self.monid = monid;
         self

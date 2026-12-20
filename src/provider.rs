@@ -288,7 +288,9 @@ impl ProviderRuntime {
             self.accounting.slow_count += 1;
         }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= self.config.failure_threshold {
+        if self.state == BreakerState::HalfOpen
+            || self.consecutive_failures >= self.config.failure_threshold
+        {
             self.state = BreakerState::Open;
             self.opened_at = Some(Instant::now());
             self.opened_at_ms = SystemTime::now()
