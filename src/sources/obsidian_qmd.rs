@@ -653,11 +653,17 @@ impl SourceAdapter for ObsidianQmdAdapter {
             for res in relaxed_runs {
                 if let Ok(hits) = res {
                     qmd_succeeded = true;
-                    qmd_hits += hits.len();
                     per_collection.push(hits);
                 }
             }
         }
+        // Count distinct files so repeated relaxed-query hits do not suppress the semantic fallback.
+        qmd_hits = per_collection
+            .iter()
+            .flat_map(|hits| hits.iter())
+            .filter_map(|hit| hit.get("file").and_then(|file| file.as_str()))
+            .collect::<HashSet<_>>()
+            .len();
         // Avoid the slow semantic query once deterministic relaxed searches found enough hits.
         if qmd_hits < 2 {
             let vsearch_cols = if self.query_all_collections { collections.clone() } else { vec![self.primary_collection()] };

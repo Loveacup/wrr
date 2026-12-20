@@ -2018,12 +2018,13 @@ impl ResearchEngine {
             &active_checkpoint,
         );
         let safe_summary = self.secrets.redact(&summary).await;
+        let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
+        ledger.status = Some(status.clone());
         let ledger_path = self
             .save_session_ledger(&mut ledger)?
             .to_string_lossy()
             .to_string();
 
-        let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
         let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
         let resp = QueryResponse {
             source_metadata,

@@ -155,7 +155,10 @@ async fn test_query_all_collections_multi_collection_hits_dedup_and_vsearch_cove
         .with_collections(vec!["tenant-a".into(), "shared".into()])
         .with_qmd_bin(Some(qmd.to_string_lossy().to_string()));
     let legacy_items = legacy.search("isolation", 6).await.unwrap();
-    assert_eq!(read_log(&log), vec!["search tenant-a", "vsearch tenant-a"]);
+    assert_eq!(
+        read_log(&log),
+        vec!["search tenant-a", "search tenant-a", "vsearch tenant-a"]
+    );
     assert_eq!(legacy_items.len(), 1);
 
     // Sparse BM25: the vsearch fallback covers every collection when query_all=true.
@@ -173,7 +176,16 @@ async fn test_query_all_collections_multi_collection_hits_dedup_and_vsearch_cove
     vlog.sort();
     assert_eq!(
         vlog,
-        vec!["search shared", "search tenant-a", "vsearch shared", "vsearch tenant-a"]
+        vec![
+            "search shared",
+            "search shared",
+            "search shared",
+            "search tenant-a",
+            "search tenant-a",
+            "search tenant-a",
+            "vsearch shared",
+            "vsearch tenant-a",
+        ]
     );
     assert_eq!(vitems.len(), 2);
 }
