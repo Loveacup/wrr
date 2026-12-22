@@ -1,5 +1,5 @@
 use crate::decision::{
-    enforce_exa_primary_priority, is_source_healthy, ClaimsAndLeads, DecisionRouter, HopDecisionState, JudgeMode,
+    enforce_exa_primary_priority, is_source_healthy, ClaimsAndLeads, DecisionJudge, DecisionRouter, HopDecisionState, JudgeMode,
     NextHopDecision, SourceDescriptor,
 };
 use crate::decision::heuristic_judge::HeuristicJudge;
@@ -119,15 +119,6 @@ impl AutoOpenPolicy {
         }
     }
 
-    fn source_matches(explicit: &str, route: &str) -> bool {
-        let explicit = explicit.trim();
-        explicit == route
-            || (explicit == "academic" && route == "academic")
-            || (explicit == "x_public" && route == "x_public")
-            || (explicit.starts_with("monid:") && route.starts_with("monid:")
-                && explicit.split(':').next() == route.split(':').next())
-    }
-
     fn allowed(&mut self, origin: &str, locator: &str, queue: AutoOpenQueue) -> bool {
         let route = match classify_open_route_id(locator, false) {
             Ok(route) => route,
@@ -137,11 +128,7 @@ impl AutoOpenPolicy {
             return false;
         }
         if let Some(explicit) = &self.explicit_sources {
-            let whitelisted = explicit.iter().any(|id| Self::source_matches(id, &route));
-            let scout_revalidation = matches!(queue, AutoOpenQueue::Scout)
-                && origin.starts_with("model_search:")
-                && explicit.iter().any(|id| id.starts_with("model_search:"));
-            if !whitelisted && !scout_revalidation {
+            if !explicit.iter().any(|id| id.trim() == route) {
                 return false;
             }
         } else if self.internal_only {
@@ -303,9 +290,31 @@ pub struct QueryOptions {
     pub judge_mode: JudgeMode,
     pub delivery_mode: DeliveryMode,
     pub explicit_sources: Option<Vec<String>>,
+    pub deep: bool,
+    pub exclude_sources: Vec<String>,
+    pub tags: Vec<String>,
     pub max_hops: usize,
     pub allow_paid_monid: bool,
     pub max_monid_usd: f64,
+}
+
+impl QueryOptions {
+    pub fn with_depth(mut self, deep: bool, hops: Option<usize>) -> Self {
+        self.deep = deep || hops.is_some_and(|v| v > 1) || self.judge_mode == JudgeMode::Jev;
+        self.max_hops = hops.unwrap_or(3);
+        if self.deep && self.delivery_mode == DeliveryMode::Fast {
+            self.delivery_mode = DeliveryMode::Auto;
+        }
+        self
+    }
+
+    fn qmd_lookup(&self) -> bool {
+        if self.explicit_sources.is_some() { return false; }
+        let q = self.question.trim().to_ascii_lowercase();
+        resolved_obsidian_isolation_enabled() || q.contains("[[") || q.starts_with("obsidian://")
+            || q.ends_with(".md") || q.starts_with("qmd ") || q.starts_with("obsidian ")
+            || crate::profile::resolved_obsidian_vault_path().is_some_and(|p| q.starts_with(&p.to_ascii_lowercase()))
+    }
 }
 
 impl Default for QueryOptions {
@@ -318,6 +327,9 @@ impl Default for QueryOptions {
             judge_mode: JudgeMode::Auto,
             delivery_mode: DeliveryMode::Auto,
             explicit_sources: None,
+            deep: false,
+            exclude_sources: Vec::new(),
+            tags: Vec::new(),
             max_hops: 3,
             allow_paid_monid: false,
             max_monid_usd: 0.05,
@@ -801,21 +813,21 @@ impl ResearchEngine {
         self.router.mode
     }
 
-    async fn search_source(&self, adapter: &Arc<dyn SourceAdapter>, query: &str, timeout: Duration) -> Result<(Vec<EvidenceItem>, Value)> {
+    async fn search_source(&self, adapter: &Arc<dyn SourceAdapter>, query: &str, timeout: Duration, group: Option<&str>) -> Result<(Vec<EvidenceItem>, Value)> {
         let id = adapter.id();
         let hub = &self.sources.hub;
         let local = async {
-            if !self.sources.runtime_can_attempt(id) {
+            if !self.sources.admit(id, group) {
                 return Err(anyhow::anyhow!("source '{id}' breaker cooldown active"));
             }
             let started = Instant::now();
             let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
-            self.sources.runtime_record(id, started.elapsed(), &result);
+            self.sources.runtime_record(id, group, started.elapsed(), &result);
             result
         };
-        if !hub.prefers(id) {
+        if group.is_some() || !hub.prefers(id) {
             return Ok((local.await?, Value::Null));
         }
         match hub.query_source_evidence(id, query, 4).await {
@@ -844,22 +856,57 @@ impl ResearchEngine {
         opts: QueryOptions,
         mut emitter: Option<&mut (dyn FnMut(Value) + Send)>,
     ) -> Result<QueryResponse> {
+        let mut opts = opts;
+        opts.exclude_sources = crate::profile::normalize_source_ids(opts.exclude_sources);
+        anyhow::ensure!(opts.tags.iter().all(|s| !s.trim().is_empty()), "empty tag");
+        opts.tags = crate::profile::normalize_source_ids(opts.tags);
+        if opts.qmd_lookup() {
+            opts.explicit_sources = Some(vec!["obsidian_qmd".into()]);
+        }
+        let bridge = if opts.explicit_sources.as_ref().is_some_and(|ids| ids.iter().all(|id| !id.starts_with("bridge:")))
+            || crate::profile::is_source_disabled_in(&opts.exclude_sources, "bridge") {
+            Default::default()
+        } else {
+            crate::sources::bridge::catalog(&crate::profile::load_profile())?
+        };
+        let quick = !opts.deep && opts.judge_mode != JudgeMode::Jev
+            && (opts.delivery_mode == DeliveryMode::Fast
+                || (opts.delivery_mode == DeliveryMode::Auto
+                    && (!opts.tags.is_empty() || opts.explicit_sources.as_ref().is_some_and(|ids| ids.len() == 1))));
+        let mut router = self.router.clone();
+        if quick { router.mode = JudgeMode::Heuristic; }
         // Hard-block explicitly requested `disabled_sources` before any routing or network call.
         if let Some(explicit) = &opts.explicit_sources {
             self.sources.reject_disabled(explicit)?;
+            for id in explicit.iter().filter(|id| id.starts_with("bridge:")) {
+                anyhow::ensure!(bridge.get(id).is_some_and(|a| a.entry.allowed()), "bridge source unauthorized or paid");
+            }
+        }
+        let eligible = |id: &str| {
+            if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) { return false; }
+            if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(id) {
+                if crate::profile::is_source_disabled_in(&opts.exclude_sources, &format!("monid:{provider}:{endpoint}")) { return false; }
+            }
+            if id.starts_with("bridge:") {
+                return bridge.get(id).is_some_and(|a| a.entry.allowed() && a.entry.matches(&opts.tags));
+            }
+            opts.tags.is_empty() || (id == "obsidian_qmd" && opts.tags.iter().all(|t| matches!(t.as_str(), "local" | "notes" | "search")))
+        };
+        if let Some(ids) = &mut opts.explicit_sources {
+            ids.retain(|id| eligible(id));
         }
         let session_id = opts
             .session_id
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
         let mut ledger = self.load_session_ledger(&session_id, &opts.question);
+        if ledger.evidence_items.iter().any(|it| !eligible(&it.source) || opts.explicit_sources.as_ref().is_some_and(|ids| !ids.contains(&it.source))) {
+            anyhow::bail!("session contains evidence outside current source scope");
+        }
         let mut source_metadata = BTreeMap::new();
         let mut source_errors = BTreeMap::new();
         let hub = &self.sources.hub;
-        let effective_max_hops = match opts.delivery_mode {
-            DeliveryMode::Fast => 1,
-            _ => opts.max_hops.clamp(1, 10),
-        };
+        let effective_max_hops = if quick { 1 } else { opts.max_hops.clamp(1, 10) };
         let source_timeout = match opts.delivery_mode {
             DeliveryMode::Fast => Duration::from_secs(8),
             _ => Duration::from_secs(28),
@@ -1105,19 +1152,23 @@ impl ResearchEngine {
             || crate::sources::hithink::intent(&opts.question),
             |ids| ids.iter().any(|id| id == "hithink"),
         );
-        let mut all_descriptors = if hub.prefers("composio:*") || opts.explicit_sources.as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| id == "hithink" || hub.prefers(id))) {
+        let mut all_descriptors = if quick || !opts.tags.is_empty() || !opts.exclude_sources.is_empty() || hub.prefers("composio:*") || opts.explicit_sources.as_ref()
+            .is_some_and(|ids| ids.iter().all(|id| !id.starts_with("composio:") || hub.prefers(id))) {
             self.sources.descriptors()
         } else {
             self.sources.descriptors_resolved().await
         };
-        all_descriptors.retain(|d| d.id != "hithink" || finance);
+        all_descriptors.extend(bridge.values().map(|a| SourceDescriptor {
+            id: a.entry.id.clone(), display_name: a.entry.id.clone(), dialect_hint: a.dialect_hint().into(),
+            is_scout: false, health: crate::types::HealthStatus::Ok,
+        }));
+        all_descriptors.retain(|d| eligible(&d.id) && (d.id != "hithink" || finance));
         for d in &mut all_descriptors {
             if hub.prefers(&d.id) && hub.is_configured() {
                 d.health = crate::types::HealthStatus::Ok;
             }
         }
-        let mut last_judge_backend = self.router.mode.as_str().to_string();
+        let mut last_judge_backend = router.mode.as_str().to_string();
         let mut last_actual_model = "unknown".to_string();
         let mut last_planner_backend = "heuristic".to_string();
         let mut last_screening = "local-only".to_string();
@@ -1156,13 +1207,13 @@ impl ResearchEngine {
                         .iter()
                         .filter(|id| {
                             self.sources.get(id).is_some()
+                                || bridge.contains_key(id.as_str())
                                 || explicit_monid_adapters.contains_key(id.as_str())
                         })
                         .cloned()
                         .collect()
                 } else {
-                    let sel = self
-                        .router
+                    let sel = router
                         .select_sources(&opts.question, opts.context.as_deref(), &all_descriptors)
                         .await;
                     sel.selected_sources
@@ -1303,9 +1354,22 @@ impl ResearchEngine {
                     selected_source_ids.insert(0, "hithink".into());
                 }
             }
-            selected_source_ids.retain(|id| {
-                !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
-            });
+            let ready = |id: &str| eligible(id)
+                && !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
+                && !bridge.get(id).is_some_and(|a| self.sources.runtime_snapshot(&a.entry.group_key()).is_breaker_blocking_now(now_ms));
+            selected_source_ids.retain(|id| ready(id));
+            if opts.explicit_sources.is_none() {
+                // Only the registry may nominate a bridge source. Reprobe expired limits first,
+                // then rotate least-recently attempted peers within the matching topic.
+                selected_source_ids.retain(|id| !id.starts_with("bridge:"));
+                let topic = opts.question.to_ascii_lowercase();
+                let candidate = bridge.values().filter(|a| ready(a.id()) && (!opts.tags.is_empty()
+                    || a.entry.matches_topic(&topic))).min_by_key(|a| {
+                        let r = self.sources.runtime_snapshot(a.id());
+                        (r.state == crate::provider::BreakerState::Closed, r.consecutive_failures, r.accounting.last_attempted_ms)
+                    });
+                if let Some(a) = candidate { selected_source_ids.insert(0, a.id().to_owned()); }
+            }
             selected_source_ids = cap_automatic_hop_provider_fanout(
                 selected_source_ids,
                 opts.explicit_sources.is_some(),
@@ -1332,8 +1396,7 @@ impl ResearchEngine {
 
             // 2. Plan dialect queries via decoupled QueryPlanner
             let dialect_queries: BTreeMap<String, Vec<String>> = if hop == 1 {
-                let (p_name, map) = self
-                    .router
+                let (p_name, map) = router
                     .plan_dialect_queries(&opts.question, opts.context.as_deref(), &selected_descs)
                     .await;
                 last_planner_backend = p_name;
@@ -1415,6 +1478,7 @@ impl ResearchEngine {
                 if let Some(adapter) = self
                     .sources
                     .get(src_id)
+                    .or_else(|| bridge.get(src_id).map(|a| a.clone() as Arc<dyn SourceAdapter>))
                     .or_else(|| explicit_monid_adapters.get(src_id).cloned())
                 {
                     let query_limit = if src_id == "obsidian_qmd" { 2 } else { 1 };
@@ -1425,12 +1489,13 @@ impl ResearchEngine {
                     let a_clone = adapter.clone();
                     let timeout_dur = source_timeout;
                     let op_cache_dir = self.cache_dir.clone();
+                    let group = bridge.get(src_id).map(|a| a.entry.group_key());
                     search_futs.push(async move {
                         let id = a_clone.id();
                         let mut last_error = None;
                         for (idx, query) in queries.iter().enumerate() {
                             let st0 = Instant::now();
-                            let res = self.search_source(&a_clone, query, timeout_dur).await;
+                            let res = self.search_source(&a_clone, query, timeout_dur, group.as_deref()).await;
                             let elapsed = st0.elapsed().as_millis() as u64;
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
@@ -1460,6 +1525,7 @@ impl ResearchEngine {
                         let mut meta = if meta.is_null() { json!({}) } else { meta };
                         if let Some(obj) = meta.as_object_mut() {
                             obj.insert("channel_labels".to_string(), self.sources.runtime_labels(&src));
+                            if let Some(a) = bridge.get(&src) { obj.insert("source".into(), json!(a.entry)); }
                             let runtime = self.sources.runtime_snapshot(&src);
                             obj.insert("breaker_state".to_string(), json!(runtime.state));
                             obj.insert("attempts".to_string(), json!(runtime.accounting.attempts));
@@ -1495,9 +1561,16 @@ impl ResearchEngine {
                         source_metadata.insert(src, meta);
                         hop_raw_items.append(&mut items);
                     }
-                    Err(e) if hub.prefers(&src) => return Err(anyhow::anyhow!("{src}: {e}")),
+                    Err(e) if hub.prefers(&src) && !bridge.contains_key(&src) => return Err(anyhow::anyhow!("{src}: {e}")),
                     Err(e) => {
                         let (_, reason) = classify_error(&e.to_string());
+                        if let Some(adapter) = bridge.get(&src) {
+                            let state = self.sources.runtime_snapshot(&src);
+                            source_metadata.insert(src.clone(), json!({
+                                "source": adapter.entry, "breaker_state": state.state,
+                                "last_fault": state.accounting.last_fault,
+                            }));
+                        }
                         source_errors.insert(src, reason);
                     }
                 }
@@ -1598,7 +1671,9 @@ impl ResearchEngine {
                     origin == "trail_verified_primary",
                     origin != "trail_verified_primary" && origin != "scout_verified_primary",
                 );
-                open_policy.allowed(origin, url, queue)
+                // The general locator waterfall can cross provider boundaries.
+                opts.tags.is_empty() && opts.exclude_sources.is_empty()
+                    && open_policy.allowed(origin, url, queue)
             });
             let open_futs = permitted.map(|(origin, url)| async move {
                 let res = tokio::time::timeout(
@@ -1727,7 +1802,7 @@ impl ResearchEngine {
             let mut rerank_scores: HashMap<String, f64> = HashMap::new();
             let mut rerank_injections: HashSet<String> = HashSet::new();
             if should_run_delta_rerank(hop, effective_max_hops) && !rerank_candidates.is_empty() {
-                let rerank = self.router.rerank_and_screen(&opts.question, &rerank_candidates, 12).await;
+                let rerank = router.rerank_and_screen(&opts.question, &rerank_candidates, 12).await;
                 last_judge_backend = rerank.backend.clone();
                 last_actual_model = merge_actual_model(&last_actual_model, &rerank.actual_model);
                 last_screening = rerank.screening.clone();
@@ -1822,7 +1897,7 @@ impl ResearchEngine {
                 }
                 // join_all preserves input order, so evidence mutation remains deterministic.
                 let verifications = futures::future::join_all(checks.iter().map(|(_, excerpt)| {
-                    self.router.verify_claim_against_excerpt(top_claim, excerpt)
+                    router.verify_claim_against_excerpt(top_claim, excerpt)
                 })).await;
                 for ((idx, _), ver) in checks.into_iter().zip(verifications) {
                     let item_mut = &mut ledger.evidence_items[idx];
@@ -1934,8 +2009,19 @@ impl ResearchEngine {
                     rationale: "terminal max_hops reached without follow-up synthesis".to_string(),
                     actual_model: last_actual_model.clone(),
                 }
+            } else if quick {
+                // Honor a requested terminal judge without falling through to Jev.
+                let judge: &dyn DecisionJudge = match opts.judge_mode {
+                    JudgeMode::Local => router.local.as_ref(),
+                    JudgeMode::GoogleDecision1 => router.google.as_ref(),
+                    _ => router.heuristic.as_ref(),
+                };
+                match judge.decide_next_hop(&hop_state).await {
+                    Ok(decision) => decision,
+                    Err(_) => router.decide_next_hop(&hop_state).await,
+                }
             } else {
-                self.router.decide_next_hop(&hop_state).await
+                router.decide_next_hop(&hop_state).await
             };
             last_judge_backend = next_dec.backend.clone();
             last_actual_model = merge_actual_model(&last_actual_model, &next_dec.actual_model);

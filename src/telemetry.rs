@@ -117,6 +117,12 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     if low.contains("429") || low.contains("rate limit") || low.contains("too many requests") {
         return (FaultClass::UpstreamDegraded, "http_429_rate_limited".to_string());
     }
+    if low.contains("quota_exhausted") {
+        return (FaultClass::UpstreamDegraded, "quota_exhausted".to_string());
+    }
+    if low.starts_with("bridge ") || low.starts_with("invalid bridge ") {
+        return (FaultClass::UpstreamDegraded, "fetch_bridge_error".to_string());
+    }
     if low.contains("expired_auth_or_session")
         || low.contains("401")
         || low.contains("403")

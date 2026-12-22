@@ -422,19 +422,15 @@ async fn doctor_redacts_and_shares_health_and_incremented_hop() {
             .unwrap(),
     );
     assert!(!doc.to_string().contains("hidden-path"));
-    assert_eq!(doc["remote_hub"]["reachable"], true);
+    assert_eq!(doc["remote_hub"]["reachable"], false);
     assert_eq!(doc["remote_hub"]["probe_timeout_ms"], 1500);
-    assert_eq!(doc["source_routes"]["opencli"]["hub_ready"], true);
+    assert_eq!(doc["source_routes"]["opencli"]["hub_ready"], false);
     assert_eq!(
         doc["source_routes"]["obsidian_qmd"]["local_backend"],
         "unavailable"
     );
-    assert!(doc["channels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["id"] == "opencli" && c["status"] == "ok"));
-    assert_eq!(hub.requests.lock().unwrap().len(), 1);
+    assert_eq!(doc["source_routes"]["opencli"]["remote_preferred"], true);
+    assert!(hub.requests.lock().unwrap().is_empty());
     let out = f.cmd(p).arg("doctor").output().await.unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("remote_preferred") && !text.contains("hidden-path"));

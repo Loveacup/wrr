@@ -331,6 +331,7 @@ async fn q14_matching_primary_negations_do_not_pause_a_sufficient_lookup() {
             .run_query(QueryOptions {
                 question: question.into(),
                 judge_mode: JudgeMode::Local,
+                deep: true,
                 explicit_sources: Some(vec!["tavily".into()]),
                 ..Default::default()
             })

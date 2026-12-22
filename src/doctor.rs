@@ -76,20 +76,24 @@ pub fn load_cached_health_map() -> HashMap<String, HealthStatus> {
     let mut map = HashMap::new();
     if let Some(report) = load_cached_doctor_report() {
         for ch in report.channels {
-            map.insert(ch.id, ch.status);
+            let status = report.source_routes.get(&ch.id)
+                .filter(|r| r["runtime_blocked"] == true)
+                .and_then(|r| serde_json::from_value(r["configuration"].clone()).ok())
+                .unwrap_or(ch.status);
+            map.insert(ch.id, status);
         }
     }
     map
 }
 
 pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
-    let secrets = SecretStore::new();
+    let secrets = if live { SecretStore::new() } else { SecretStore::offline() };
     let hub = RemoteHubClient::from_env_and_profile(secrets.clone());
     doctor_with_hub(live, secrets, hub).await
 }
 
 pub(crate) async fn run_local_doctor(live: bool) -> Result<DoctorReport> {
-    let secrets = SecretStore::new();
+    let secrets = if live { SecretStore::new() } else { SecretStore::offline() };
     doctor_with_hub(live, secrets.clone(), RemoteHubClient::disabled(secrets)).await
 }
 
@@ -220,6 +224,15 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
     }
     channels.push(finance);
     channels.extend(mcporter_h);
+    let bridge = crate::sources::bridge::catalog(&crate::profile::load_profile())?;
+    for a in bridge.values() {
+        let mut channel = disabled_channel(&a.entry.id, "fetch_bridge");
+        if a.entry.allowed() {
+            channel.status = HealthStatus::Ok;
+            channel.detail = "configured, bridge not probed".into();
+        } else { channel.detail = "paid bridge locked".into(); }
+        channels.push(channel);
+    }
     for ch in &mut channels {
         if ch.status != HealthStatus::Disabled && is_source_disabled_in(d, &ch.id) {
             *ch = disabled_channel(&ch.id, &ch.category);
@@ -229,7 +242,8 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
     let urls = hub.configured_urls();
     let auth_ready = hub.is_configured() && (urls.iter().all(|u| RemoteHubClient::is_loopback_url(u))
         || secrets.get("WRR_SERVE_TOKEN").await.is_some());
-    let probe = if hub.is_configured() { Some(hub.probe_reachable_hub().await) } else { None };
+    let probe = if live && hub.is_configured() { Some(hub.probe_reachable_hub().await) } else { None };
+    let runtime = crate::provider::load_provider_runtime_readonly(&cache_root());
     let reachable = matches!(probe, Some(Ok(_)));
     let (_, fallback) = crate::profile::remote_preferences();
     let mut source_routes = std::collections::BTreeMap::new();
@@ -242,10 +256,11 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         let backend = if !local { "unavailable" } else if ch.id != "obsidian_qmd" { "local" }
             else if ch.detail.contains("vault_direct_scan") { "vault_direct_scan" } else { "qmd" };
         source_routes.insert(ch.id.clone(), serde_json::json!({
+            "configuration": ch.status,
             "remote_preferred": preferred, "hub_route": routed, "hub_ready": routed && reachable,
             "local_backend": backend, "local_fallback_ready": local && fallback,
         }));
-        if routed && (reachable || !local || !fallback) {
+        if live && routed && (reachable || !local || !fallback) {
             if let Some(remote) = probe_remote_hub_channel(&ch.id, true, &hub).await {
                 ch.status = remote.status;
                 ch.latency_ms = remote.latency_ms;
@@ -253,6 +268,30 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
                 ch.endpoint = remote.endpoint;
                 ch.models = remote.models;
             }
+        }
+        let state = runtime.get(&ch.id).cloned().unwrap_or_default();
+        let blocked = state.state != crate::provider::BreakerState::Closed;
+        let route = source_routes.get_mut(&ch.id).unwrap();
+        if let Some(a) = bridge.get(&ch.id) {
+            let group = runtime.get(&a.entry.group_key()).cloned().unwrap_or_default();
+            route["source"] = serde_json::json!(a.entry);
+            route["quota_group_state"] = serde_json::json!(group.state);
+            route["quota_group_fault"] = serde_json::json!(group.accounting.last_fault);
+            if group.state != crate::provider::BreakerState::Closed && enabled {
+                ch.status = HealthStatus::Degraded;
+                ch.detail = "quota group awaiting recovery".into();
+            }
+        }
+        route["breaker_state"] = serde_json::json!(state.state);
+        route["last_fault"] = serde_json::json!(state.accounting.last_fault);
+        let group_blocked = route["quota_group_state"].as_str().is_some_and(|s| s != "closed");
+        route["quota_exhausted"] = serde_json::json!((blocked && matches!(state.accounting.last_fault.as_str(), "quota_exhausted" | "daily_limited"))
+            || (group_blocked && route["quota_group_fault"] == "quota_exhausted"));
+        route["runtime_blocked"] = serde_json::json!(blocked || group_blocked);
+        if blocked && enabled {
+            ch.status = HealthStatus::Degraded;
+            route["local_fallback_ready"] = false.into();
+            ch.detail = format!("breaker {:?}, last fault {}", state.state, state.accounting.last_fault);
         }
     }
     let cache_path = health_cache_path();

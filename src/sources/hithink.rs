@@ -140,7 +140,8 @@ fn limit(path: &Path, http: u16, code: i64, message: &str) -> Result<()> {
         } else {
             "rate_limited"
         };
-        SourceRegistry::update_file(path, "hithink", None, |r| {
+        SourceRegistry::update_file(path, None, |map| {
+            let r = map.entry("hithink".into()).or_default();
             if r.accounting.last_fault == "daily_limited" && !r.can_attempt() {
                 return;
             }

@@ -476,6 +476,7 @@ impl QueryPlanner for LocalOpenAiJudge {
                 }
             }
         }
+        anyhow::ensure!(sources.iter().any(|s| out.contains_key(&s.id)), "empty planner response");
         // Guarantee every requested source gets at least one query
         for s in sources {
             out.entry(s.id.clone())

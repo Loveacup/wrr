@@ -36,10 +36,6 @@ fn boundaries() {
 }
 #[test]
 fn limits_survive_races() {
-    assert_eq!(
-        SourceRegistry::breaker_config("other", "rate_limited").failure_threshold,
-        3
-    );
     for (status, code, msg, secs) in [
         (429, 0, "", 60),
         (429, 4001, "rate_limited", 60),

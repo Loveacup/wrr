@@ -230,6 +230,7 @@ impl ProviderRuntime {
     pub fn record_success(&mut self, latency: Duration, cost_usd: f64, empty: bool) {
         self.accounting.attempts += 1;
         self.accounting.successes += 1;
+        self.accounting.last_fault.clear();
         self.accounting.total_latency_ms += latency.as_millis() as u64;
         self.accounting.record_latency(latency);
         if latency >= Duration::from_secs(8) {
@@ -248,6 +249,9 @@ impl ProviderRuntime {
     }
 
     pub fn is_breaker_blocking_now(&self, now_ms: u128) -> bool {
+        if self.state == BreakerState::HalfOpen {
+            return self.opened_at_ms.is_some_and(|t| now_ms < t.saturating_add(30_000));
+        }
         if self.state != BreakerState::Open {
             return false;
         }

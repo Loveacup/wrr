@@ -51,6 +51,7 @@ pub struct SecretStore {
 struct SecretStoreInner {
     profile_override: Option<ProfileConfig>,
     ignore_process_env: bool,
+    offline: bool,
     cache: RwLock<HashMap<String, String>>,
     env_file_loaded: RwLock<bool>,
     env_file_map: RwLock<HashMap<String, String>>,
@@ -115,6 +116,11 @@ fn strict_managed_field_value(
 }
 
 impl SecretStore {
+    pub(crate) fn offline() -> Self {
+        Self { inner: Arc::new(SecretStoreInner {
+            offline: true, sops_loaded: RwLock::new(true), ..Default::default()
+        }) }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -494,6 +500,7 @@ impl SecretStore {
 
     /// Resolve a secret using `op_secret_refs` configured in `~/.config/wrr/profile.json`.
     pub async fn get_op_ref_for_names(&self, names: &[&str]) -> Result<String> {
+        anyhow::ensure!(!self.inner.offline, "offline configuration only");
         let profile = self.effective_profile();
         for name in names {
             if let Some(raw_ref) = profile.op_secret_refs.get(*name) {

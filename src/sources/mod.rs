@@ -1,5 +1,6 @@
 pub mod academic;
 pub mod bilibili_public;
+pub mod bridge;
 pub mod composio;
 pub mod exa;
 pub mod github;
@@ -176,6 +177,7 @@ pub fn build_dynamic_channel_catalog(
     let mut entries = Vec::new();
     for (id, r) in runtime {
         if id.is_empty()
+            || id.starts_with("bridge:")
             || id.len() > 128
             || !id
                 .bytes()
@@ -448,6 +450,11 @@ impl SourceRegistry {
                 failure_threshold: 1,
                 cooldown: std::time::Duration::from_secs(if fault == "daily_limited" { 43200 } else { 60 }),
             }
+        } else if fault == "rate_limited" {
+            crate::provider::BreakerConfig {
+                failure_threshold: 1,
+                cooldown: std::time::Duration::from_secs(30),
+            }
         } else if fault == "quota_exhausted" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
@@ -498,25 +505,15 @@ impl SourceRegistry {
         map
     }
 
-    fn update_runtime<T>(
-        &self,
-        id: &str,
-        update: impl FnOnce(&mut ProviderRuntime) -> T,
-    ) -> Option<T> {
-        Self::update_file(&self.runtime_file()?, id, Some(&self.runtime), update)
-            .map_err(|_| eprintln!("wrr: provider runtime persistence warning")).ok()
-    }
-
     fn update_file<T>(
         path: &Path,
-        id: &str,
         cache: Option<&RwLock<HashMap<String, ProviderRuntime>>>,
-        update: impl FnOnce(&mut ProviderRuntime) -> T,
+        update: impl FnOnce(&mut HashMap<String, ProviderRuntime>) -> T,
     ) -> Result<T> {
         #[cfg(any(unix, windows))]
         let _lock = RuntimeFileLock::acquire(&path.with_extension("json.lock"))?;
         let mut map = Self::load_runtime_locked(path);
-        let output = update(map.entry(id.to_string()).or_default());
+        let output = update(&mut map);
         let tmp = path.with_extension("json.tmp");
         let mut file = File::create(&tmp)?;
         file.write_all(&serde_json::to_vec_pretty(&map)?)?;
@@ -529,27 +526,54 @@ impl SourceRegistry {
         Ok(output)
     }
 
-    pub(crate) fn runtime_can_attempt(&self, id: &str) -> bool {
-        self.update_runtime(id, |runtime| runtime.can_attempt())
-            .unwrap_or(false)
+
+    // Reserve both the source and its quota group in one cross-process transaction.
+    // A crashed probe loses its lease after the maximum local adapter timeout.
+    pub(crate) fn admit(&self, id: &str, group: Option<&str>) -> bool {
+        let Some(path) = self.runtime_file() else { return false };
+        Self::update_file(&path, Some(&self.runtime), |map| {
+            use crate::provider::BreakerState;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            let keys = std::iter::once(id).chain(group);
+            if keys.clone().any(|key| map.get(key).is_some_and(|r| r.is_breaker_blocking_now(now))) {
+                return false;
+            }
+            for key in keys {
+                if let Some(r) = map.get_mut(key) {
+                    if r.state != BreakerState::Closed {
+                        r.state = BreakerState::HalfOpen;
+                        r.opened_at_ms = Some(now);
+                    }
+                }
+            }
+            true
+        }).unwrap_or(false)
     }
 
     pub(crate) fn runtime_record(
-        &self,
-        id: &str,
-        elapsed: std::time::Duration,
+        &self, id: &str, group: Option<&str>, elapsed: std::time::Duration,
         result: &anyhow::Result<Vec<crate::types::EvidenceItem>>,
     ) {
-        // A concurrent response must never clear an already persisted finance limit.
-        let _ = self.update_runtime(id, |runtime| match result {
-            _ if id == "hithink" && !runtime.can_attempt() => (),
-            Ok(items) => runtime.record_success(elapsed, 0.0, items.is_empty()),
-            Err(err) => {
-                let fault = classify_provider_fault(&err.to_string());
-                runtime.config = Self::breaker_config(id, fault);
-                runtime.record_failure_classified(elapsed, fault);
+        let Some(path) = self.runtime_file() else { return };
+        let fault = result.as_ref().err().map(|e| classify_provider_fault(&e.to_string()));
+        let limited = matches!(fault, Some("rate_limited" | "quota_exhausted"));
+        if Self::update_file(&path, Some(&self.runtime), |map| {
+            use crate::provider::BreakerState;
+            for key in std::iter::once(id).chain(group) {
+                if key != id && !limited && !map.contains_key(key) { continue; }
+                let runtime = map.entry(key.to_owned()).or_default();
+                // Late successes and unrelated upstream faults cannot cancel an active limit.
+                if runtime.state == BreakerState::Open && (fault != Some("quota_exhausted")
+                    || runtime.accounting.last_fault == "quota_exhausted") { continue; }
+                if key != id && !limited && runtime.state != BreakerState::HalfOpen { continue; }
+                if let Some(fault) = fault.filter(|_| key == id || limited) {
+                    runtime.config = Self::breaker_config(key, fault);
+                    runtime.record_failure_classified(elapsed, fault);
+                } else {
+                    runtime.record_success(elapsed, 0.0, result.as_ref().is_ok_and(Vec::is_empty));
+                }
             }
-        });
+        }).is_err() { eprintln!("wrr: provider runtime persistence warning"); }
     }
 
     pub fn runtime_labels(&self, id: &str) -> serde_json::Value {
@@ -2143,7 +2167,7 @@ mod runtime_tests {
         let first = SourceRegistry::new(SecretStore::new(), HashMap::new());
         first.set_cache_dir(dir.path().to_path_buf());
         let err = Err(anyhow!("Tavily HTTP 432 quota_exhausted"));
-        first.runtime_record("tavily", std::time::Duration::from_millis(3), &err);
+        first.runtime_record("tavily", None, std::time::Duration::from_millis(3), &err);
         assert_eq!(
             first.runtime_snapshot("tavily").state,
             crate::provider::BreakerState::Open
@@ -2154,8 +2178,30 @@ mod runtime_tests {
             second.runtime_snapshot("tavily").state,
             crate::provider::BreakerState::Open
         );
-        assert!(!second.runtime_can_attempt("tavily"));
+        assert!(!second.admit("tavily", None));
         assert!(dir.path().join("provider_runtime.json").is_file());
+    }
+
+    #[test]
+    fn shared_limit_ignores_late_success_and_allows_one_recovery_probe() {
+        let dir = tempdir().unwrap();
+        let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        registry.set_cache_dir(dir.path().to_owned());
+        let group = Some("@quota:shared");
+        let elapsed = std::time::Duration::ZERO;
+        registry.runtime_record("bridge:a", group, elapsed, &Err(anyhow!("HTTP 429")));
+        registry.runtime_record("bridge:a", group, elapsed, &Ok(vec![]));
+        assert!(!registry.admit("bridge:a", group));
+        assert!(!registry.admit("bridge:b", group));
+        assert!(registry.admit("bridge:c", Some("@quota:other")));
+        let file = dir.path().join("provider_runtime.json");
+        SourceRegistry::update_file(&file, None, |map| {
+            for runtime in map.values_mut() { runtime.opened_at_ms = Some(1); }
+        }).unwrap();
+        assert!(registry.admit("bridge:a", group));
+        assert!(!registry.admit("bridge:b", group));
+        registry.runtime_record("bridge:a", group, elapsed, &Ok(vec![]));
+        assert!(registry.admit("bridge:b", group));
     }
 
     #[test]
@@ -2191,7 +2237,8 @@ mod runtime_tests {
         let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
         registry.set_cache_dir(dir.path().to_path_buf());
         assert_eq!(registry.runtime_snapshot("tavily").state, crate::provider::BreakerState::Open);
-        assert!(registry.runtime_can_attempt("tavily"));
+        assert!(registry.admit("tavily", None));
+        assert!(!registry.admit("tavily", None));
         assert_eq!(registry.runtime_snapshot("tavily").state, crate::provider::BreakerState::HalfOpen);
     }
 }

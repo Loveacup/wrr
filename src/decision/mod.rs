@@ -9,6 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,10 +282,12 @@ pub trait QueryPlanner: Send + Sync {
 }
 
 /// Phase-affinity multi-backend decision & query planning router with automatic failover.
+#[derive(Clone)]
 pub struct DecisionRouter {
     pub mode: JudgeMode,
     pub local: Arc<local_judge::LocalOpenAiJudge>,
     pub planner: Arc<local_judge::LocalOpenAiJudge>,
+    planner_failed: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub jev: Arc<jev_judge::JevJudge>,
     pub google: Arc<google_decision::GoogleDecision1Judge>,
     pub heuristic: Arc<heuristic_judge::HeuristicJudge>,
@@ -301,6 +304,7 @@ impl DecisionRouter {
             mode,
             local,
             planner,
+            planner_failed: Default::default(),
             jev,
             google,
             heuristic,
@@ -447,22 +451,29 @@ impl DecisionRouter {
         self.heuristic.decide_next_hop(state).await.unwrap()
     }
 
+    async fn try_planner<T>(&self, call: impl Future<Output = Result<T>>) -> Option<T> {
+        use std::time::{Duration, Instant};
+        if self.mode == JudgeMode::Heuristic || self.planner_failed.lock().ok()?.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(3), call).await {
+            Ok(Ok(value)) => Some(value),
+            _ => {
+                *self.planner_failed.lock().ok()? = Some(Instant::now());
+                None
+            }
+        }
+    }
+
     pub async fn plan_dialect_queries(
         &self,
         question: &str,
         context: Option<&str>,
         sources: &[SourceDescriptor],
     ) -> (String, BTreeMap<String, Vec<String>>) {
-        if self.mode != JudgeMode::Heuristic {
-            if let Ok(map) = self
-                .planner
-                .plan_dialect_queries(question, context, sources)
-                .await
-            {
-                if !map.is_empty() {
-                    return (QueryPlanner::name(self.planner.as_ref()).to_string(), map);
-                }
-            }
+        if sources.is_empty() { return ("heuristic".into(), BTreeMap::new()); }
+        if let Some(map) = self.try_planner(self.planner.plan_dialect_queries(question, context, sources)).await {
+            return (QueryPlanner::name(self.planner.as_ref()).to_string(), map);
         }
         let map = self
             .heuristic
@@ -477,10 +488,8 @@ impl DecisionRouter {
         question: &str,
         items: &[EvidenceItem],
     ) -> ClaimsAndLeads {
-        if self.mode != JudgeMode::Heuristic {
-            if let Ok(cl) = self.planner.extract_claims_and_leads(question, items).await {
-                return cl;
-            }
+        if let Some(cl) = self.try_planner(self.planner.extract_claims_and_leads(question, items)).await {
+            return cl;
         }
         self.heuristic
             .extract_claims_and_leads(question, items)
@@ -494,16 +503,8 @@ impl DecisionRouter {
         open_gaps: &[EvidenceGap],
         tried_queries: &[String],
     ) -> Vec<String> {
-        if self.mode != JudgeMode::Heuristic {
-            if let Ok(qs) = self
-                .planner
-                .propose_counter_queries(question, open_gaps, tried_queries)
-                .await
-            {
-                if !qs.is_empty() {
-                    return qs;
-                }
-            }
+        if let Some(qs) = self.try_planner(self.planner.propose_counter_queries(question, open_gaps, tried_queries)).await {
+            if !qs.is_empty() { return qs; }
         }
         self.heuristic
             .propose_counter_queries(question, open_gaps, tried_queries)

@@ -677,8 +677,14 @@ impl ComposioClient {
         &self,
         toolkit: &str,
         tool_slug: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<Value> {
+        if tool_slug.eq_ignore_ascii_case("YOUSEARCH_YOU_SEARCH") {
+            let query = arguments["query"].as_str().context("missing YouSearch query")?;
+            let bounded: String = query.split_whitespace().take(50).collect::<Vec<_>>()
+                .join(" ").chars().take(400).collect();
+            arguments["query"] = json!(bounded.trim_end());
+        }
         let api_key = self
             .secrets
             .get_composio_api_key()

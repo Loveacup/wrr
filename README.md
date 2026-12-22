@@ -53,6 +53,20 @@ WRR orchestrates equal-footing internal knowledge sources (Obsidian + QMD, Linea
 | `wrr setup` | Print zero-plaintext setup and recovery guidance grouped by fault class (`--channel`, `--json`). |
 | `wrr feedback` | Aggregate desensitized telemetry from `operations.jsonl` into local Markdown issue drafts (never auto-submitted; `--limit`, `--out`, `--json`). |
 
+### Quick queries and optional fetch bridge
+
+`--mode fast`, automatic single-source lookups and vault lookups use one heuristic hop. `--deep`, explicit `--max-hops` above one or `--judge jev` requests full planning. A failed planner has a three-second deadline and a 30-second cooldown. `doctor --json` reports offline configuration and the saved breaker, last fault and quota status separately. Use `--live` to probe the hub. The server logs only timestamp, canonical route, loopback/remote origin, HTTP status and elapsed milliseconds for each response.
+
+An optional `fetch_bridge` profile object pins a loopback `port`, absolute `manifest` path and `grants` array. Each manifest entry must match a preapproved grant exactly. For example, a manifest can contain
+
+```json
+[{"id":"bridge:papers","cost":"free_capped","quota_group":"library","capabilities":["search"],"tags":["paper"]}]
+```
+
+Start the trusted service separately. WRR reloads the data array on each query. The service accepts `POST /v1/search` with `id`, `query`, `limit`, returns the same `id` and `items` containing `url` (HTTPS), `title` and `excerpt`. HTTP 429 backs off for 30 seconds and 432 for 300 seconds across the quota group. Other failures affect just that source. The next eligible request probes after cooldown. Only `free_capped` and `self_hosted` can run. `paid_explicit` stays locked even with Monid authorization. Isolation profiles disable this bridge.
+
+`--tags paper,search` requires both tags. `--exclude-sources bridge:papers` excludes that ID on every hop. `--sources` restricts dispatch to the listed IDs. Without explicit IDs, matching topics rotate across ready sources. Only bridge entries and `obsidian_qmd` (`local`, `notes`, `search`) currently advertise tags. The HTTP query fields are `deep`, `tags` and `exclude_sources` (arrays for the latter two).
+
 ### Explicit local research
 
 `wrr research` runs one foreground Pi Durable task per research ID. Rust `query` and `open` work independently of Node and Pi. WRR neither installs nor discovers a runtime.

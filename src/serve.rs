@@ -111,6 +111,12 @@ struct ServeQueryPayload {
     #[serde(default)]
     sources: Option<Vec<String>>,
     #[serde(default)]
+    deep: bool,
+    #[serde(default)]
+    exclude_sources: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     max_hops: Option<usize>,
     #[serde(default)]
     allow_paid_monid: Option<bool>,
@@ -169,6 +175,14 @@ pub async fn serve_listener(listener: TcpListener, state: Arc<ServeState>) -> Re
 }
 
 pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
+    let mut audit = Audit {
+        started: std::time::Instant::now(), route: "unknown",
+        source: match stream.peer_addr() {
+            Ok(addr) if addr.ip().is_loopback() => "loopback",
+            Ok(_) => "remote",
+            Err(_) => "unknown",
+        },
+    };
     let permit = match tokio::time::timeout(
         Duration::from_secs(5),
         state.semaphore.clone().acquire_owned(),
@@ -177,7 +191,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
     {
         Ok(Ok(p)) => p,
         _ => {
-            write_json_response(
+            audit.respond(
                 &mut stream,
                 503,
                 "Service Unavailable",
@@ -198,13 +212,13 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else {
                 (400, "Bad Request")
             };
-            write_json_response(&mut stream, code.0, code.1, &json!({"error": e.to_string()}))
+            audit.respond(&mut stream, code.0, code.1, &json!({"error": e.to_string()}))
                 .await?;
             drop(permit);
             return Ok(());
         }
         Err(_) => {
-            write_json_response(
+            audit.respond(
                 &mut stream,
                 408,
                 "Request Timeout",
@@ -216,8 +230,16 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         }
     };
 
+    audit.route = match req.target.split('?').next().unwrap_or_default() {
+        "/v1/health" => "/v1/health",
+        "/v1/doctor" => "/v1/doctor",
+        "/v1/query" => "/v1/query",
+        "/v1/open" => "/v1/open",
+        "/v1/hithink" => "/v1/hithink",
+        _ => "unknown",
+    };
     if !check_bearer_auth(&req.headers, state.token.as_deref()) {
-        write_json_response(
+        audit.respond(
             &mut stream,
             401,
             "Unauthorized",
@@ -232,7 +254,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         let invalid = raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit());
         if invalid || raw.parse::<u64>().unwrap_or(u64::MAX) >= 2 {
             let (code, message) = if invalid { (400, "Bad Request") } else { (508, "Loop Detected") };
-            write_json_response(&mut stream, code, message, &json!({"error":"invalid X-WRR-Hop"})).await?;
+            audit.respond(&mut stream, code, message, &json!({"error":"invalid X-WRR-Hop"})).await?;
             return Ok(());
         }
     }
@@ -284,7 +306,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     Some(d) => match OpenDepth::from_str_cli(d) {
                         Ok(v) => Some(v),
                         Err(e) => {
-                            write_json_response(
+                            audit.respond(
                                 &mut stream,
                                 400,
                                 "Bad Request",
@@ -358,10 +380,12 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     judge_mode: jmode,
                     delivery_mode: dmode,
                     explicit_sources: payload.sources,
-                    max_hops: payload.max_hops.unwrap_or(3),
+                    exclude_sources: payload.exclude_sources,
+                    tags: payload.tags,
                     allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
                     max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
-                };
+                    ..Default::default()
+                }.with_depth(payload.deep, payload.max_hops);
                 match eng_ref.run_query(opts).await {
                     Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
                     Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
@@ -376,7 +400,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         _ => (404, "Not Found", json!({"error": "endpoint not found"})),
     };
 
-    write_json_response(&mut stream, status, reason, &body_val).await?;
+    audit.respond(&mut stream, status, reason, &body_val).await?;
     drop(permit);
     Ok(())
 }
@@ -468,12 +492,22 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn write_json_response(
+struct Audit {
+    started: std::time::Instant,
+    route: &'static str,
+    source: &'static str,
+}
+
+impl Audit {
+async fn respond(
+    &self,
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     payload: &Value,
 ) -> Result<()> {
+    eprintln!("{}", json!({"timestamp": crate::types::now_rfc3339(), "route": self.route,
+        "source": self.source, "status": status, "elapsed_ms": self.started.elapsed().as_millis()}));
     let body = serde_json::to_vec(payload)?;
     let header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -485,4 +519,5 @@ async fn write_json_response(
     stream.write_all(&body).await?;
     stream.flush().await?;
     Ok(())
+}
 }

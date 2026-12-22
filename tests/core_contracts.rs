@@ -3089,6 +3089,7 @@ async fn test_v023_composio_dynamic_discovery_denylist_twitter_activation_and_se
                         serde_json::from_str(body_part).unwrap_or_default();
                     let ver = parsed["version"].as_str().unwrap_or("");
                     assert_eq!(parsed["user_id"], json!("user_mock_1"));
+                    assert_eq!(parsed["arguments"]["query"], format!("{}{}", "tokio ".repeat(49), "界".repeat(106)));
                     ys.fetch_add(1, Ordering::SeqCst);
                     if ver == "20260101_01" {
                         // Simulate stale version returning HTTP 200 with inner Forbidden -> triggers cache invalidation + 1x retry!
@@ -3321,7 +3322,8 @@ async fn test_v023_composio_dynamic_discovery_denylist_twitter_activation_and_se
 
     // 3. Built-in YouSearch triggers version-drift self-healing cache invalidation + 1x retry!
     let ys_adapter = ComposioYouSearchAdapter::new(composio.clone());
-    let ys_hits = ys_adapter.search("tokio", 5).await.unwrap();
+    let long_query = format!("{}{} ignored", "tokio ".repeat(49), "界".repeat(120));
+    let ys_hits = ys_adapter.search(&long_query, 5).await.unwrap();
     assert_eq!(ys_hits.len(), 2);
     assert_eq!(ys_hits[0].source, "composio:yousearch");
     assert_eq!(ys_hits[0].tier, EvidenceTier::Primary);

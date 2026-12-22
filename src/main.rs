@@ -58,9 +58,18 @@ enum Commands {
         /// Optional comma-separated list of explicit source IDs to query
         #[arg(long)]
         sources: Option<String>,
-        /// Maximum autonomous escalation hops
-        #[arg(long, default_value_t = 3)]
-        max_hops: usize,
+        /// Exclude source IDs or families on every hop
+        #[arg(long, value_delimiter = ',')]
+        exclude_sources: Vec<String>,
+        /// Require all listed topic and capability tags
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        /// Use full planning and judgment, including for single-source lookups
+        #[arg(long)]
+        deep: bool,
+        /// Maximum autonomous escalation hops (explicit values above one request deep research)
+        #[arg(long)]
+        max_hops: Option<usize>,
         /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
         #[arg(long, default_value_t = false)]
         allow_paid_monid: bool,
@@ -281,6 +290,9 @@ async fn run(cli: Cli) -> Result<()> {
             judge,
             mode,
             sources,
+            exclude_sources,
+            tags,
+            deep,
             max_hops,
             allow_paid_monid,
             max_monid_usd,
@@ -307,10 +319,12 @@ async fn run(cli: Cli) -> Result<()> {
                 judge_mode,
                 delivery_mode,
                 explicit_sources,
-                max_hops,
+                exclude_sources,
+                tags,
                 allow_paid_monid,
                 max_monid_usd,
-            };
+                ..Default::default()
+            }.with_depth(deep, max_hops);
 
             if delivery_mode == DeliveryMode::Staged {
                 let mut stdout = io::stdout();

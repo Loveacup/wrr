@@ -43,6 +43,7 @@ pub struct ComposioCustomSourceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProfileConfig {
+    pub fetch_bridge: Option<crate::sources::bridge::Config>,
     pub obsidian_vault_path: Option<String>,
     pub obsidian_collections: Vec<String>,
     pub local_judge_url: Option<String>,
@@ -121,6 +122,7 @@ pub struct ProfileConfig {
 impl Default for ProfileConfig {
     fn default() -> Self {
         Self {
+            fetch_bridge: None,
             obsidian_vault_path: None,
             obsidian_collections: Vec::new(),
             local_judge_url: None,
@@ -635,6 +637,18 @@ pub fn resolved_mcporter_catalog_path() -> PathBuf {
 }
 
 pub fn resolved_cache_dir() -> PathBuf {
+    // Integration tests link the ordinary library. Cargo places harnesses under deps or out.
+    static TEST_ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        let harness = cfg!(test) || std::env::current_exe().is_ok_and(|exe| {
+            matches!(exe.parent().and_then(Path::file_name).and_then(|s| s.to_str()), Some("deps" | "out"))
+                && exe.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once('-'))
+                    .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        harness.then(|| std::env::temp_dir().join(format!("wrr-test-{}", uuid::Uuid::new_v4())))
+    });
+    if let Some(root) = &*TEST_ROOT {
+        return root.clone();
+    }
     if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
         return expand_tilde(&v);
     }
