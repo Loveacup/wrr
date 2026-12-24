@@ -1,5 +1,13 @@
 use super::*;
 
+fn isolated_test_cli() -> Result<std::process::Command> {
+    let mut cmd = tokio::process::Command::new(
+        std::env::var_os("WRR_TEST_BIN").context("set WRR_TEST_BIN")?,
+    );
+    wrr::secrets::sanitize_child_env(&mut cmd);
+    Ok(cmd.into_std())
+}
+
 const DRY: &str = "aurora works when dry";
 const WET: &str = "aurora fails when wet";
 
@@ -258,9 +266,7 @@ async fn attributed_delivery(library: bool, cli: bool) -> Result<()> {
     assert_eq!(restored.status(&grant)?, status);
     let session = dir.join("research").join(&restored.id);
     let invoke = |command: &str, reference: Option<&str>| -> Result<std::process::Output> {
-        let output = std::process::Command::new(
-            std::env::var_os("WRR_TEST_BIN").context("set WRR_TEST_BIN")?,
-        )
+        let output = isolated_test_cli()?
         .env_remove("MAGPIE_API_KEY")
         .env("WRR_CACHE_DIR", &dir)
         .args(["research", "--grant"])
@@ -776,9 +782,7 @@ fn library_cli() -> Result<()> {
     let dir = temp.path().canonicalize()?;
     let grant = setup(&dir)?;
     let cli = |args: &[&str]| -> Result<Value> {
-        let output = std::process::Command::new(
-            std::env::var_os("WRR_TEST_BIN").context("set WRR_TEST_BIN")?,
-        )
+        let output = isolated_test_cli()?
         .env_remove("MAGPIE_API_KEY")
         .env("WRR_CACHE_DIR", dir.join("cache"))
         .args(["research", "--grant"])

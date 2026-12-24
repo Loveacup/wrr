@@ -25,13 +25,16 @@ const SENSITIVE_CONTROL_VARS: &[&str] = &[
     "HITHINK_FINANCE_API_KEY",
 ];
 
-/// Strip sensitive 1Password and SOPS control variables from any spawned child command.
+/// Keep dedicated credentials and routing controls out of tool environments.
 pub fn sanitize_child_env(cmd: &mut Command) {
     for var in SENSITIVE_CONTROL_VARS {
         cmd.env_remove(var);
     }
-    for (k, _) in std::env::vars() {
-        if k.starts_with("OP_SESSION_") {
+    for (k, _) in std::env::vars_os() {
+        let name = k.as_encoded_bytes();
+        if name.starts_with(b"OP_SESSION_")
+            || name.get(..b"WRR_DIRECT_".len()).is_some_and(|p| p.eq_ignore_ascii_case(b"WRR_DIRECT_"))
+        {
             cmd.env_remove(k);
         }
     }

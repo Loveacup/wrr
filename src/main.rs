@@ -253,8 +253,73 @@ fn print_open_response(resp: &OpenResponse, json: bool) -> Result<()> {
     Ok(())
 }
 
+// Narrow only the existing per-query path. Matching configuration cannot prove
+// that a bearer was issued for this purpose or has exclusive group access.
+fn check_direct_query(cli: &Cli) -> Option<()> {
+    use std::env::{var, var_os};
+    use wrr::profile;
+    if var_os("WRR_DIRECT_HUB_KEY").is_none() || matches!(cli.command, Commands::Serve { .. }) {
+        return Some(());
+    }
+    let Commands::Query { judge, remote, remote_mode, .. } = &cli.command else {
+        return None;
+    };
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("WRR_DIRECT_") && !matches!(name.as_ref(),
+            "WRR_DIRECT_PROTOCOL" | "WRR_DIRECT_QWEN_SOURCE_URL" | "WRR_DIRECT_HUB_KEY")
+        {
+            return None;
+        }
+    }
+    if cli.profile.is_some() || var_os("WRR_PROFILE_PATH").is_some()
+        || judge != "local" || remote.is_some() || *remote_mode != RemoteMode::LocalOnly
+        || var("WRR_DIRECT_PROTOCOL").ok()? != "v1"
+    {
+        return None;
+    }
+    let key = var("WRR_DIRECT_HUB_KEY").ok()?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let source = var("WRR_DIRECT_QWEN_SOURCE_URL").ok()?;
+    let host: std::net::Ipv4Addr = source.strip_prefix("http://")?
+        .strip_suffix(":8088/v1")?.parse().ok()?;
+    if !(host.is_loopback() || host.is_private())
+        || profile::resolved_local_judge_url() != source || profile::resolved_planner_url() != source
+        || profile::resolved_local_judge_model() != "qwen" || profile::resolved_planner_model() != "qwen"
+    {
+        return None;
+    }
+    for (name, expected) in [("WRR_LOCAL_MODEL", "qwen"), ("WRR_PLANNER_MODEL", "qwen"),
+        ("WRR_LOCAL_BASE_URL", source.as_str()), ("WRR_PLANNER_BASE_URL", source.as_str())]
+    {
+        if var_os(name).is_some_and(|v| v != expected) {
+            return None;
+        }
+    }
+    let p = match profile::profile_path() {
+        Some(path) if path.try_exists().ok()? => profile::validate_profile_file(&path).ok()?,
+        _ => profile::ProfileConfig::default(),
+    };
+    if ["h200/qwen", "group/lllm", "gateway:magpie_nas"].iter()
+        .any(|id| profile::is_source_disabled_in(&p.disabled_sources, id))
+        || p.remote_serve_url.is_some() || !p.remote_serve_urls.is_empty()
+        || !p.remote_preferred_sources.is_empty() || p.opencli_remote_ssh.is_some()
+        || profile::remote_preferences().1
+        || var_os("WRR_REMOTE_FALLBACK_TO_LOCAL").is_some_and(|v| !matches!(v.to_str(), Some("false" | "0" | "off" | "no")))
+        || ["WRR_REMOTE_URL", "WRR_REMOTE_SERVE_URLS", "WRR_REMOTE_PREFERRED_SOURCES",
+            "WRR_OPENCLI_REMOTE_SSH", "WRR_LOCAL_API_KEY", "WRR_PLANNER_API_KEY"]
+            .iter().any(|name| var_os(name).is_some())
+    {
+        return None;
+    }
+    Some(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    check_direct_query(&cli).ok_or_else(|| anyhow!("direct_access_denied"))?;
     // Set before the async runtime starts so no other thread observes the environment change.
     if let Some(p) = &cli.profile {
         reject_blank_explicit_profile(Some(p.as_os_str()))?;
