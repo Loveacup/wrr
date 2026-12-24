@@ -199,6 +199,9 @@ const BUDGET_ONE_LEFT: &str = "One search, read or judgment fits before a single
 
 fn planner_payload(grant: &Grant, instructions: &str, mut context: Value) -> Result<Value> {
     let mut payload = json!({"model":grant.planner,"messages":[{"role":"system","content":format!("{instructions}\n{PLANNER_REPLY_RULE}")},{"role":"user"}],"response_format":{"type":"json_object"},"stream":false});
+    if grant.daily_scope {
+        payload["chat_template_kwargs"] = json!({"enable_thinking":false});
+    }
     loop {
         payload["messages"][1]["content"] = Value::String(context.to_string());
         if serde_json::to_vec(&payload)?.len() <= 131072 {
@@ -462,7 +465,7 @@ pub(super) fn decode_planner(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .context("missing served model")?;
-    ensure!(host || model == grant.planner, "unexpected planning model");
+    ensure!((host && !grant.daily_scope) || model == grant.planner, "unexpected planning model");
     let choice = &data["choices"][0];
     ensure!(
         choice["finish_reason"] == "stop" && choice["message"]["refusal"].is_null(),

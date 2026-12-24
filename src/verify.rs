@@ -721,7 +721,7 @@ impl ResearchEngine {
         secrets: SecretStore,
         sources: SourceRegistry,
     ) -> Self {
-        let router = DecisionRouter::new(judge_mode, secrets.clone());
+        let router = DecisionRouter::for_engine(judge_mode, secrets.clone());
         let cache_dir = crate::profile::resolved_cache_dir();
         sources.set_cache_dir(cache_dir.clone());
         Self {
@@ -807,6 +807,10 @@ impl ResearchEngine {
 
     pub fn secrets(&self) -> &SecretStore {
         &self.secrets
+    }
+
+    pub(crate) fn direct_scope(&self) -> bool {
+        self.router.mode != JudgeMode::Heuristic && (self.router.local.is_scoped() || self.router.planner.is_scoped())
     }
 
     pub fn judge_mode(&self) -> JudgeMode {
@@ -1214,8 +1218,8 @@ impl ResearchEngine {
                         .collect()
                 } else {
                     let sel = router
-                        .select_sources(&opts.question, opts.context.as_deref(), &all_descriptors)
-                        .await;
+                        .checked_select_sources(&opts.question, opts.context.as_deref(), &all_descriptors)
+                        .await?;
                     sel.selected_sources
                 }
             } else if let Some(ref explicit) = opts.explicit_sources {
@@ -1397,8 +1401,8 @@ impl ResearchEngine {
             // 2. Plan dialect queries via decoupled QueryPlanner
             let dialect_queries: BTreeMap<String, Vec<String>> = if hop == 1 {
                 let (p_name, map) = router
-                    .plan_dialect_queries(&opts.question, opts.context.as_deref(), &selected_descs)
-                    .await;
+                    .checked_plan_dialect_queries(&opts.question, opts.context.as_deref(), &selected_descs)
+                    .await?;
                 last_planner_backend = p_name;
                 map
             } else {
@@ -1406,12 +1410,12 @@ impl ResearchEngine {
                 if counter_qs.is_empty() {
                     counter_qs = self
                         .router
-                        .propose_counter_queries(
+                        .checked_propose_counter_queries(
                             &opts.question,
                             &ledger.open_gaps,
                             &ledger.tried_queries,
                         )
-                        .await;
+                        .await?;
                 }
                 ledger.counter_evidence_checked = true;
                 let mut map = BTreeMap::new();
@@ -1802,7 +1806,7 @@ impl ResearchEngine {
             let mut rerank_scores: HashMap<String, f64> = HashMap::new();
             let mut rerank_injections: HashSet<String> = HashSet::new();
             if should_run_delta_rerank(hop, effective_max_hops) && !rerank_candidates.is_empty() {
-                let rerank = router.rerank_and_screen(&opts.question, &rerank_candidates, 12).await;
+                let rerank = router.checked_rerank_and_screen(&opts.question, &rerank_candidates, 12).await?;
                 last_judge_backend = rerank.backend.clone();
                 last_actual_model = merge_actual_model(&last_actual_model, &rerank.actual_model);
                 last_screening = rerank.screening.clone();
@@ -1842,8 +1846,8 @@ impl ResearchEngine {
                 ClaimsAndLeads { backend: "skipped_terminal_hop".to_string(), claims: Vec::new(), leads: Vec::new(), gaps: Vec::new() }
             } else {
                 self.router
-                    .extract_claims_and_leads(&opts.question, &ledger.evidence_items)
-                    .await
+                    .checked_extract_claims_and_leads(&opts.question, &ledger.evidence_items)
+                    .await?
             };
             if hop == 1 {
                 ledger.open_gaps = extracted.gaps;
@@ -1895,10 +1899,17 @@ impl ResearchEngine {
                         checks.push((idx, ledger.evidence_items[idx].best_text().to_string()));
                     }
                 }
-                // join_all preserves input order, so evidence mutation remains deterministic.
-                let verifications = futures::future::join_all(checks.iter().map(|(_, excerpt)| {
-                    router.verify_claim_against_excerpt(top_claim, excerpt)
-                })).await;
+                let verifications = if router.local.is_scoped() && router.mode != JudgeMode::Heuristic {
+                    let mut checked = Vec::with_capacity(checks.len());
+                    for (_, excerpt) in &checks {
+                        checked.push(router.checked_verify_claim_against_excerpt(top_claim, excerpt).await?);
+                    }
+                    checked
+                } else {
+                    futures::future::try_join_all(checks.iter().map(|(_, excerpt)| {
+                        router.checked_verify_claim_against_excerpt(top_claim, excerpt)
+                    })).await?
+                };
                 for ((idx, _), ver) in checks.into_iter().zip(verifications) {
                     let item_mut = &mut ledger.evidence_items[idx];
                     if ver.supported && !item_mut.verified_claims.contains(top_claim) {
@@ -2018,10 +2029,11 @@ impl ResearchEngine {
                 };
                 match judge.decide_next_hop(&hop_state).await {
                     Ok(decision) => decision,
-                    Err(_) => router.decide_next_hop(&hop_state).await,
+                    Err(e) if e.is::<crate::decision::DirectDenied>() => return Err(e),
+                    Err(_) => router.checked_decide_next_hop(&hop_state).await?,
                 }
             } else {
-                router.decide_next_hop(&hop_state).await
+                router.checked_decide_next_hop(&hop_state).await?
             };
             last_judge_backend = next_dec.backend.clone();
             last_actual_model = merge_actual_model(&last_actual_model, &next_dec.actual_model);

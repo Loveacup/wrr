@@ -233,7 +233,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
     audit.route = match req.target.split('?').next().unwrap_or_default() {
         "/v1/health" => "/v1/health",
         "/v1/doctor" => "/v1/doctor",
-        "/v1/query" => "/v1/query",
+        "/v1/query" | "/v1/query-direct-v1" => "/v1/query",
         "/v1/open" => "/v1/open",
         "/v1/hithink" => "/v1/hithink",
         _ => "unknown",
@@ -350,7 +350,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 json!({"error": format!("invalid JSON body: {}", e)}),
             ),
         },
-        ("POST", "/v1/query") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
+        ("POST", "/v1/query" | "/v1/query-direct-v1") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
             Ok(payload) => {
                 let jmode = payload
                     .judge
@@ -386,10 +386,17 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                     ..Default::default()
                 }.with_depth(payload.deep, payload.max_hops);
-                match eng_ref.run_query(opts).await {
+                let direct = path == "/v1/query-direct-v1";
+                if direct != eng_ref.direct_scope() || (direct && !crate::remote::direct_protocol()) {
+                    (403, "Forbidden", json!({"error":"direct_protocol_required"}))
+                } else { match eng_ref.run_query(opts).await {
+                    Err(e) if e.downcast_ref::<crate::decision::DirectDenied>().is_some_and(|e| e.0 == 429) && direct =>
+                        (429, "Too Many Requests", json!({"error":"direct_rate_limited"})),
+                    Err(e) if e.is::<crate::decision::DirectDenied>() =>
+                        (403, "Forbidden", json!({"error":"direct_access_denied"})),
                     Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
                     Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
-                }
+                } }
             }
             Err(e) => (
                 400,

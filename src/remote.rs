@@ -94,8 +94,15 @@ fn transport_error(e: reqwest::Error) -> anyhow::Error {
     }
 }
 
+pub(crate) fn direct_protocol() -> bool {
+    std::env::var("WRR_DIRECT_PROTOCOL").as_deref() == Ok("v1")
+}
+
 async fn decode<T: serde::de::DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<T> {
-    let response = req.send().await.map_err(transport_error)?;
+    decode_response(req.send().await.map_err(transport_error)?).await
+}
+
+async fn decode_response<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
     let status = response.status();
     if status.is_server_error() {
         return Err(RemoteHubProbeError::Unreachable(format!("HTTP {}", status.as_u16())).into());
@@ -420,7 +427,9 @@ impl RemoteHubClient {
     pub async fn query(&self, payload: &RemoteQueryRequest) -> Result<QueryResponse> {
         let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
-        let url = format!("{}/v1/query", hub);
+        let direct = direct_protocol() && payload.judge.as_deref() != Some("heuristic");
+        let path = if direct { "/v1/query-direct-v1" } else { "/v1/query" };
+        let url = format!("{hub}{path}");
         let mut req = self
             .rpc_client
             .post(&url)
@@ -429,7 +438,14 @@ impl RemoteHubClient {
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        decode(req).await
+        if !direct { return decode(req).await; }
+        let response = req.send().await.map_err(transport_error)?;
+        match response.status().as_u16() {
+            429 => anyhow::bail!("direct_rate_limited"),
+            404 => anyhow::bail!("direct_protocol_unavailable"),
+            401 | 403 => anyhow::bail!("direct_access_denied"),
+            _ => decode_response(response).await,
+        }
     }
 
     /// Forward a `POST /v1/open` locator request to the first reachable remote `wrr serve` hub.

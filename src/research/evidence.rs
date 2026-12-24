@@ -52,6 +52,8 @@ pub(super) struct Grant {
     pub decision_policy: DecisionPolicy,
     #[serde(default = "default_planner")]
     pub planner: String,
+    #[serde(skip)]
+    pub daily_scope: bool,
     #[serde(default)]
     pub sources: BTreeMap<String, Source>,
     pub library: Option<library::Library>,
@@ -173,6 +175,26 @@ impl Grant {
             _ => Default::default(),
         };
         let disabled = normalize_source_ids(std::mem::take(&mut profile.disabled_sources));
+        // Reserved personal daily profile. Re-evaluate on every authorization.
+        if let (Some(home), Some(active)) = (wrr::profile::user_home_dir(), run.profile.as_ref()) {
+            let reserved = home.join(".config/wrr/research-profile.json");
+            grant.daily_scope = *active == reserved || (reserved.is_file()
+                && active.is_file() && fs::canonicalize(active)? == fs::canonicalize(&reserved)?);
+            #[cfg(unix)]
+            if !grant.daily_scope && reserved.is_file() && active.is_file() {
+                use std::os::unix::fs::MetadataExt;
+                let (a, b) = (fs::metadata(active)?, fs::metadata(&reserved)?);
+                grant.daily_scope = a.dev() == b.dev() && a.ino() == b.ino();
+            }
+        }
+        if grant.daily_scope {
+            ensure!(run.had_profile && grant.budget <= 12 && grant.max_wall_secs.unwrap_or(900) <= 900,
+                "invalid daily scope");
+            ensure!(!grant.allow_models || grant.planner == "group/lllm", "explicit daily planner required");
+            for id in ["h200/qwen", "group/lllm"] {
+                ensure!(!is_source_disabled_in(&disabled, id), "daily route disabled");
+            }
+        }
         for role in [
             "research",
             "dcard",
@@ -200,7 +222,7 @@ impl Grant {
         );
         for (id, s) in &grant.sources {
             ensure!(
-                !id.is_empty() && !s.collection.trim().is_empty() && s.disclose,
+                !(if grant.daily_scope { id.trim() } else { id }).is_empty() && !s.collection.trim().is_empty() && s.disclose,
                 "source disclosure denied"
             );
             ensure!(

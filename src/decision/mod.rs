@@ -282,6 +282,24 @@ pub trait QueryPlanner: Send + Sync {
 }
 
 /// Phase-affinity multi-backend decision & query planning router with automatic failover.
+#[derive(Debug)]
+pub(crate) struct DirectDenied(pub u16);
+
+impl std::fmt::Display for DirectDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0 == 429 { "direct_rate_limited" } else { "direct_access_denied" })
+    }
+}
+impl std::error::Error for DirectDenied {}
+
+pub(crate) fn fallback_allowed<T>(outcome: Result<T>) -> Result<Option<T>> {
+    match outcome {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.is::<DirectDenied>() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[derive(Clone)]
 pub struct DecisionRouter {
     pub mode: JudgeMode,
@@ -295,8 +313,16 @@ pub struct DecisionRouter {
 
 impl DecisionRouter {
     pub fn new(mode: JudgeMode, secrets: SecretStore) -> Self {
-        let local = Arc::new(local_judge::LocalOpenAiJudge::from_env(secrets.clone()));
-        let planner = Arc::new(local_judge::LocalOpenAiJudge::planner_from_env(secrets.clone()));
+        Self::build(mode, secrets, false)
+    }
+
+    pub(crate) fn for_engine(mode: JudgeMode, secrets: SecretStore) -> Self {
+        Self::build(mode, secrets, true)
+    }
+
+    fn build(mode: JudgeMode, secrets: SecretStore, managed: bool) -> Self {
+        let local = Arc::new(local_judge::LocalOpenAiJudge::managed_from_env(secrets.clone(), managed));
+        let planner = Arc::new(local_judge::LocalOpenAiJudge::managed_planner_from_env(secrets.clone(), managed));
         let jev = Arc::new(jev_judge::JevJudge::new());
         let google = Arc::new(google_decision::GoogleDecision1Judge::new(secrets));
         let heuristic = Arc::new(heuristic_judge::HeuristicJudge::new());
@@ -373,18 +399,74 @@ impl DecisionRouter {
         context: Option<&str>,
         available: &[SourceDescriptor],
     ) -> SourceSelection {
+        self.checked_select_sources(question, context, available).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn rerank_and_screen(
+        &self,
+        question: &str,
+        candidates: &[EvidenceItem],
+        top_k: usize,
+    ) -> RerankOutcome {
+        self.checked_rerank_and_screen(question, candidates, top_k).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn verify_claim_against_excerpt(
+        &self,
+        claim: &str,
+        excerpt: &str,
+    ) -> ClaimVerification {
+        self.checked_verify_claim_against_excerpt(claim, excerpt).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn decide_next_hop(&self, state: &HopDecisionState) -> NextHopDecision {
+        self.checked_decide_next_hop(state).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn plan_dialect_queries(
+        &self,
+        question: &str,
+        context: Option<&str>,
+        sources: &[SourceDescriptor],
+    ) -> (String, BTreeMap<String, Vec<String>>) {
+        self.checked_plan_dialect_queries(question, context, sources).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn extract_claims_and_leads(
+        &self,
+        question: &str,
+        items: &[EvidenceItem],
+    ) -> ClaimsAndLeads {
+        self.checked_extract_claims_and_leads(question, items).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub async fn propose_counter_queries(
+        &self,
+        question: &str,
+        open_gaps: &[EvidenceGap],
+        tried_queries: &[String],
+    ) -> Vec<String> {
+        self.checked_propose_counter_queries(question, open_gaps, tried_queries).await.expect("public router cannot contain scoped judges")
+    }
+
+    pub(crate) async fn checked_select_sources(
+        &self,
+        question: &str,
+        context: Option<&str>,
+        available: &[SourceDescriptor],
+    ) -> Result<SourceSelection> {
         // 0ms fast-path if heuristic detects explicit exact identifier (DOI / arXiv / GitHub URL / Obsidian path)
         if self.mode == JudgeMode::Auto {
             if let Some(exact) = self.heuristic.detect_exact_identifier_selection(question, available) {
-                return exact;
+                return Ok(exact);
             }
         }
         for judge in self.ordered_judges_for_stage("select_sources") {
-            if let Ok(mut sel) = judge.select_sources(question, context, available).await {
+            if let Some(mut sel) = fallback_allowed(judge.select_sources(question, context, available).await)? {
                 filter_unrequested_monid_fanout(question, context, &mut sel.selected_sources);
                 if !sel.selected_sources.is_empty() {
                     enforce_exa_primary_priority(&mut sel.selected_sources, available);
-                    return sel;
+                    return Ok(sel);
                 }
             }
         }
@@ -395,17 +477,17 @@ impl DecisionRouter {
             .unwrap();
         filter_unrequested_monid_fanout(question, context, &mut sel.selected_sources);
         enforce_exa_primary_priority(&mut sel.selected_sources, available);
-        sel
+        Ok(sel)
     }
 
-    pub async fn rerank_and_screen(
+    pub(crate) async fn checked_rerank_and_screen(
         &self,
         question: &str,
         candidates: &[EvidenceItem],
         top_k: usize,
-    ) -> RerankOutcome {
+    ) -> Result<RerankOutcome> {
         if candidates.is_empty() {
-            return RerankOutcome {
+            return Ok(RerankOutcome {
                 backend: "none".to_string(),
                 screening: "none".to_string(),
                 selected_ids: Vec::new(),
@@ -413,102 +495,100 @@ impl DecisionRouter {
                 scores: HashMap::new(),
                 answerable: None,
                 actual_model: "unknown".to_string(),
-            };
+            });
         }
         for judge in self.ordered_judges_for_stage("rerank_and_screen") {
-            if let Ok(out) = judge.rerank_and_screen(question, candidates, top_k).await {
-                return out;
+            if let Some(out) = fallback_allowed(judge.rerank_and_screen(question, candidates, top_k).await)? {
+                return Ok(out);
             }
         }
         self.heuristic
             .rerank_and_screen(question, candidates, top_k)
             .await
-            .unwrap()
     }
 
-    pub async fn verify_claim_against_excerpt(
+    pub(crate) async fn checked_verify_claim_against_excerpt(
         &self,
         claim: &str,
         excerpt: &str,
-    ) -> ClaimVerification {
+    ) -> Result<ClaimVerification> {
         for judge in self.ordered_judges_for_stage("verify_claim") {
-            if let Ok(v) = judge.verify_claim_against_excerpt(claim, excerpt).await {
-                return v;
+            if let Some(v) = fallback_allowed(judge.verify_claim_against_excerpt(claim, excerpt).await)? {
+                return Ok(v);
             }
         }
         self.heuristic
             .verify_claim_against_excerpt(claim, excerpt)
             .await
-            .unwrap()
     }
 
-    pub async fn decide_next_hop(&self, state: &HopDecisionState) -> NextHopDecision {
+    pub(crate) async fn checked_decide_next_hop(&self, state: &HopDecisionState) -> Result<NextHopDecision> {
         for judge in self.ordered_judges_for_stage("decide_next_hop") {
-            if let Ok(dec) = judge.decide_next_hop(state).await {
-                return dec;
+            if let Some(dec) = fallback_allowed(judge.decide_next_hop(state).await)? {
+                return Ok(dec);
             }
         }
-        self.heuristic.decide_next_hop(state).await.unwrap()
+        self.heuristic.decide_next_hop(state).await
     }
 
-    async fn try_planner<T>(&self, call: impl Future<Output = Result<T>>) -> Option<T> {
+    async fn try_planner<T>(&self, call: impl Future<Output = Result<T>>) -> Result<Option<T>> {
         use std::time::{Duration, Instant};
-        if self.mode == JudgeMode::Heuristic || self.planner_failed.lock().ok()?.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
-            return None;
+        if self.mode == JudgeMode::Heuristic || self.planner_failed.lock().ok().is_none_or(|last| last.is_some_and(|t| t.elapsed() < Duration::from_secs(30))) {
+            return Ok(None);
         }
         match tokio::time::timeout(Duration::from_secs(3), call).await {
-            Ok(Ok(value)) => Some(value),
+            Ok(Ok(value)) => Ok(Some(value)),
+            Ok(Err(e)) if e.is::<DirectDenied>() => Err(e),
             _ => {
-                *self.planner_failed.lock().ok()? = Some(Instant::now());
-                None
+                if let Ok(mut failed) = self.planner_failed.lock() { *failed = Some(Instant::now()); }
+                Ok(None)
             }
         }
     }
 
-    pub async fn plan_dialect_queries(
+    pub(crate) async fn checked_plan_dialect_queries(
         &self,
         question: &str,
         context: Option<&str>,
         sources: &[SourceDescriptor],
-    ) -> (String, BTreeMap<String, Vec<String>>) {
-        if sources.is_empty() { return ("heuristic".into(), BTreeMap::new()); }
-        if let Some(map) = self.try_planner(self.planner.plan_dialect_queries(question, context, sources)).await {
-            return (QueryPlanner::name(self.planner.as_ref()).to_string(), map);
+    ) -> Result<(String, BTreeMap<String, Vec<String>>)> {
+        if sources.is_empty() { return Ok(("heuristic".into(), BTreeMap::new())); }
+        if let Some(map) = self.try_planner(self.planner.plan_dialect_queries(question, context, sources)).await? {
+            return Ok((QueryPlanner::name(self.planner.as_ref()).to_string(), map));
         }
         let map = self
             .heuristic
             .plan_dialect_queries(question, context, sources)
             .await
             .unwrap_or_default();
-        (QueryPlanner::name(self.heuristic.as_ref()).to_string(), map)
+        Ok((QueryPlanner::name(self.heuristic.as_ref()).to_string(), map))
     }
 
-    pub async fn extract_claims_and_leads(
+    pub(crate) async fn checked_extract_claims_and_leads(
         &self,
         question: &str,
         items: &[EvidenceItem],
-    ) -> ClaimsAndLeads {
-        if let Some(cl) = self.try_planner(self.planner.extract_claims_and_leads(question, items)).await {
-            return cl;
+    ) -> Result<ClaimsAndLeads> {
+        if let Some(cl) = self.try_planner(self.planner.extract_claims_and_leads(question, items)).await? {
+            return Ok(cl);
         }
         self.heuristic
             .extract_claims_and_leads(question, items)
             .await
-            .unwrap()
     }
 
-    pub async fn propose_counter_queries(
+    pub(crate) async fn checked_propose_counter_queries(
         &self,
         question: &str,
         open_gaps: &[EvidenceGap],
         tried_queries: &[String],
-    ) -> Vec<String> {
-        if let Some(qs) = self.try_planner(self.planner.propose_counter_queries(question, open_gaps, tried_queries)).await {
-            if !qs.is_empty() { return qs; }
+    ) -> Result<Vec<String>> {
+        if let Some(qs) = self.try_planner(self.planner.propose_counter_queries(question, open_gaps, tried_queries)).await? {
+            if !qs.is_empty() { return Ok(qs); }
         }
-        self.heuristic
+        Ok(self.heuristic
             .propose_counter_queries(question, open_gaps, tried_queries)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 }

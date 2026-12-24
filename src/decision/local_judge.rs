@@ -19,35 +19,90 @@ use std::net::IpAddr;
 pub const DEFAULT_LOCAL_BASE_URL: &str = DEFAULT_PUBLIC_LOCAL_JUDGE_URL;
 pub const DEFAULT_LOCAL_MODEL: &str = DEFAULT_PUBLIC_LOCAL_JUDGE_MODEL;
 
+fn check_group_status(status: reqwest::StatusCode) -> Result<()> {
+    if status.is_redirection() || matches!(status.as_u16(), 401 | 403 | 407 | 429) {
+        return Err(super::DirectDenied(if status.as_u16() == 429 { 429 } else { 403 }).into());
+    }
+    anyhow::ensure!(status.is_success(), "hub request failed");
+    Ok(())
+}
+
+fn check_group_reply(outer: &Value) -> Result<()> {
+    if outer["model"] != HUB_GROUP || outer["choices"][0]["finish_reason"] != "stop"
+        || !outer["choices"][0]["message"]["refusal"].is_null()
+        || !outer["error"].is_null()
+        || ["requested_model", "model_served"].iter().any(|k| outer.get(*k).is_some_and(|v| v != HUB_GROUP)) {
+        return Err(super::DirectDenied(403).into());
+    }
+    Ok(())
+}
+
+const HUB_GROUP: &str = "group/lllm";
+const HUB_BASE: &str = "http://127.0.0.1:3425/v1";
+
+fn scoped_pair(base: &str, model: &str) -> bool {
+    if model != "qwen" || crate::profile::explicit_profile_path().is_some() {
+        return false;
+    }
+    let Ok(source) = std::env::var("WRR_DIRECT_QWEN_SOURCE_URL") else { return false };
+    base.trim_end_matches('/') == source && source.starts_with("http://") && source.ends_with(":8088/v1")
+}
+
+fn scoped_key() -> Option<String> {
+    if !crate::remote::direct_protocol() { return None; }
+    let p = crate::profile::load_profile();
+    if ["h200/qwen", HUB_GROUP, "gateway:magpie_nas"].iter()
+        .any(|id| crate::profile::is_source_disabled_in(&p.disabled_sources, id)) {
+        return None;
+    }
+    std::env::var("WRR_DIRECT_HUB_KEY").ok().filter(|s| !s.trim().is_empty())
+}
+
 pub struct LocalOpenAiJudge {
+    scoped: bool,
+    blocked_override: bool,
     label: &'static str,
     base_url: String,
     model: String,
     explicit_api_key: Option<String>,
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
 }
 
 impl LocalOpenAiJudge {
     pub fn from_env(secrets: SecretStore) -> Self {
+        Self::managed_from_env(secrets, false)
+    }
+
+    pub(super) fn managed_from_env(secrets: SecretStore, managed: bool) -> Self {
         let base_url = resolved_local_judge_url();
         let model = resolved_local_judge_model();
+        if managed && scoped_pair(&base_url, &model) {
+            return Self::build("local", HUB_BASE.to_owned(), HUB_GROUP.to_owned(), None, secrets, true, managed);
+        }
         let explicit_api_key = std::env::var("WRR_LOCAL_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        Self::build("local", base_url, model, explicit_api_key, secrets)
+        Self::build("local", base_url, model, explicit_api_key, secrets, false, managed)
     }
 
     /// Separate hot-swappable QueryPlanner slot (can point to a dedicated 3B~9B local model via
     /// `WRR_PLANNER_BASE_URL` / `WRR_PLANNER_MODEL` or `profile.json`, defaulting to the local judge endpoint).
     pub fn planner_from_env(secrets: SecretStore) -> Self {
+        Self::managed_planner_from_env(secrets, false)
+    }
+
+    pub(super) fn managed_planner_from_env(secrets: SecretStore, managed: bool) -> Self {
         let base_url = resolved_planner_url();
         let model = resolved_planner_model();
+        if managed && scoped_pair(&base_url, &model) {
+            return Self::build("local-planner", HUB_BASE.to_owned(), HUB_GROUP.to_owned(), None, secrets, true, managed);
+        }
         let explicit_api_key = std::env::var("WRR_PLANNER_API_KEY")
             .or_else(|_| std::env::var("WRR_LOCAL_API_KEY"))
             .ok()
             .filter(|s| !s.trim().is_empty());
-        Self::build("local-planner", base_url, model, explicit_api_key, secrets)
+        Self::build("local-planner", base_url, model, explicit_api_key, secrets, false, managed)
     }
 
     pub fn with_endpoint(
@@ -56,7 +111,7 @@ impl LocalOpenAiJudge {
         api_key: Option<String>,
         secrets: SecretStore,
     ) -> Self {
-        Self::build("local", base_url.into(), model.into(), api_key, secrets)
+        Self::build("local", base_url.into(), model.into(), api_key, secrets, false, false)
     }
 
     fn is_lan_or_loopback(base_url: &str) -> bool {
@@ -83,14 +138,23 @@ impl LocalOpenAiJudge {
         model: String,
         explicit_api_key: Option<String>,
         secrets: SecretStore,
+        scoped: bool,
+        managed: bool,
     ) -> Self {
         let is_lan = Self::is_lan_or_loopback(&base_url);
         let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
         if is_lan {
             builder = builder.no_proxy();
         }
-        let client = builder.build().unwrap_or_default();
+        let client = if scoped {
+            builder.no_proxy().redirect(reqwest::redirect::Policy::none()).build()
+                .ok()
+        } else {
+            Some(builder.build().unwrap_or_default())
+        };
         Self {
+            scoped,
+            blocked_override: managed && !scoped && base_url == HUB_BASE && model == HUB_GROUP && std::env::var_os("WRR_DIRECT_QWEN_SOURCE_URL").is_some(),
             label,
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
@@ -104,17 +168,23 @@ impl LocalOpenAiJudge {
         &self.base_url
     }
 
+    pub(crate) fn is_scoped(&self) -> bool { self.scoped || self.blocked_override }
+
     pub fn model(&self) -> &str {
         &self.model
     }
 
-    async fn chat_json(&self, system_prompt: &str, user_prompt: &str, max_tokens: u32) -> Result<Value> {
-        let api_key = match &self.explicit_api_key {
+    async fn prepare_chat(&self, system_prompt: &str, user_prompt: &str, max_tokens: u32) -> Result<reqwest::RequestBuilder> {
+        if self.blocked_override { return Err(super::DirectDenied(403).into()); }
+        let api_key = if self.scoped {
+            if self.base_url != HUB_BASE || self.explicit_api_key.is_some() { return Err(super::DirectDenied(403).into()); }
+            Some(scoped_key().ok_or(super::DirectDenied(403))?)
+        } else { match &self.explicit_api_key {
             Some(k) => Some(k.clone()),
             None => self.secrets.get_local_judge_api_key().await,
-        };
+        }};
         let url = format!("{}/chat/completions", self.base_url);
-        let payload = json!({
+        let mut payload = json!({
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -124,8 +194,11 @@ impl LocalOpenAiJudge {
             "temperature": 0.0,
             "max_tokens": max_tokens
         });
+        if self.scoped {
+            payload["chat_template_kwargs"] = json!({"enable_thinking":false});
+        }
         let mut req = self
-            .client
+            .client.as_ref().context("scoped client construction failed")?
             .post(&url)
             .header("Content-Type", "application/json")
             .json(&payload);
@@ -133,8 +206,14 @@ impl LocalOpenAiJudge {
             req = req.header("Authorization", format!("Bearer {}", k));
         }
 
+        Ok(req)
+    }
+
+    async fn chat_json(&self, system_prompt: &str, user_prompt: &str, max_tokens: u32) -> Result<Value> {
+        let req = self.prepare_chat(system_prompt, user_prompt, max_tokens).await?;
         let resp = req.send().await.context("local OpenAI-compatible request failed")?;
         let status = resp.status();
+        if self.scoped { check_group_status(status)?; }
         let raw = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             let safe = self.secrets.redact(&raw).await;
@@ -145,6 +224,7 @@ impl LocalOpenAiJudge {
             ));
         }
         let outer: Value = serde_json::from_str(&raw).context("invalid outer JSON from local judge")?;
+        if self.scoped { check_group_reply(&outer)?; }
         let content = outer
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
