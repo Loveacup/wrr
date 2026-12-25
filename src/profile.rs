@@ -129,6 +129,13 @@ pub struct ProfileConfig {
     /// Source IDs hard-blocked from routing, explicit `--sources`, `open` auto-detection, and `doctor`.
     #[serde(default)]
     pub disabled_sources: Vec<String>,
+    /// Explicit CLI paid-provider opt-in override (`None` defers to `channels.default_paid_locked`).
+    #[serde(default)]
+    pub allow_paid_providers: Option<bool>,
+    /// Explicit opt-in allowing stateless grant-pinned anonymous `free_capped` `fetch_bridge` adapters
+    /// inside isolated profiles while keeping `disable_remote_fallback` and vault confinement locked.
+    #[serde(default)]
+    pub allow_anonymous_fetch_bridge: bool,
 }
 
 impl Default for ProfileConfig {
@@ -181,6 +188,8 @@ impl Default for ProfileConfig {
             state_dir: None,
             tenant_taint: Vec::new(),
             disabled_sources: Vec::new(),
+            allow_paid_providers: None,
+            allow_anonymous_fetch_bridge: false,
         }
     }
 }

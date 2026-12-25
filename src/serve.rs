@@ -191,6 +191,8 @@ struct ServeOpenPayload {
     #[serde(default)]
     extractor: Option<String>,
     #[serde(default)]
+    allow_paid_extract: Option<bool>,
+    #[serde(default)]
     allow_paid_monid: Option<bool>,
     #[serde(default)]
     max_monid_usd: Option<f64>,
@@ -539,13 +541,15 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                     .config
                                     .group_allows_open_route(gid, &route_id, &payload.locator)
                         });
+                        let req_paid_extract = payload.allow_paid_extract.unwrap_or(false);
+                        let req_paid_monid = payload.allow_paid_monid.unwrap_or(false);
                         if !target_allowed || explicit_group_denied {
                             let mut err = json!({"error": "group_not_allowed"});
                             if let Some(ref gid) = explicit_group {
                                 err["group"] = json!(gid);
                             }
                             (403, "Forbidden", err)
-                        } else if !caller.check_paid_allowed(payload.allow_paid_monid.unwrap_or(false)) {
+                        } else if !caller.check_paid_allowed(req_paid_monid || req_paid_extract) {
                             (
                                 403,
                                 "Forbidden",
@@ -575,7 +579,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 depth: parsed_depth.unwrap_or(OpenDepth::Standard),
                                 layers: payload.layers,
                                 source_status_id: payload.source_status_id,
-                                allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                                allow_paid_extract: req_paid_extract,
+                                allow_paid_monid: req_paid_monid,
                                 max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                                 group: explicit_group,
                                 extractor: payload.extractor,

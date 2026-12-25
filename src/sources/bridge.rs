@@ -69,10 +69,12 @@ pub(crate) fn catalog(profile: &ProfileConfig) -> Result<Catalog> {
     let Some(config) = &profile.fetch_bridge else {
         return Ok(catalog);
     };
-    if profile_locks_obsidian_scope(profile)
-        || crate::profile::resolved_obsidian_isolation_enabled()
-        || is_source_disabled_in(&profile.disabled_sources, "bridge")
-    {
+    let isolated = profile_locks_obsidian_scope(profile)
+        || crate::profile::resolved_obsidian_isolation_enabled();
+    if is_source_disabled_in(&profile.disabled_sources, "bridge") {
+        return Ok(catalog);
+    }
+    if isolated && !profile.allow_anonymous_fetch_bridge {
         return Ok(catalog);
     }
     ensure!(
@@ -107,6 +109,9 @@ pub(crate) fn catalog(profile: &ProfileConfig) -> Result<Catalog> {
             "invalid or duplicate bridge entry"
         );
         if is_source_disabled_in(&profile.disabled_sources, &entry.id) {
+            continue;
+        }
+        if isolated && entry.cost != Cost::FreeCapped {
             continue;
         }
         let mut grants = config.grants.iter().filter(|g| g.id == entry.id);

@@ -210,7 +210,10 @@ fn m11_pure_gateway_cli_strips_research_and_preserves_legacy_contracts() {
 #[test]
 fn m12_channels_defaults_secret_rejection_and_remote_wrr_validation() {
     let def = builtin_default_channels();
-    assert_eq!(def.groups.len(), 7);
+    assert_eq!(def.groups.len(), 8);
+    assert!(def.group("group/wechat").is_some());
+    assert!(def.provider("tikhub-wechat").is_some());
+    assert!(def.provider("opencli:weixin").is_some());
     let xhs = def.provider("tikhub-xiaohongshu").unwrap();
     assert!(xhs.disabled);
     assert_eq!(

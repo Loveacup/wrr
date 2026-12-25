@@ -201,6 +201,14 @@ fn is_provider_configured(
                 && resolve_binary("defuddle").is_some()
         }
         "opencli" => resolve_binary("opencli").is_some(),
+        "opencli:weixin" => !profile.is_isolated() && resolve_binary("opencli").is_some(),
+        "tikhub-wechat" => {
+            resolve_binary("mcporter").is_some()
+                && crate::sources::mcporter::mcporter_catalog_has_server(
+                    &crate::profile::resolved_mcporter_catalog_path(),
+                    "tikhub-wechat",
+                )
+        }
         "obsidian_qmd" => {
             let has_profile_vault = profile
                 .obsidian_vault_path
@@ -320,7 +328,8 @@ pub fn build_status_report(
 
         let prof_disabled = is_source_disabled_in(&disabled_profile, &pid)
             || (matches!(pid.as_str(), "openalex" | "arxiv")
-                && is_source_disabled_in(&disabled_profile, "academic"));
+                && is_source_disabled_in(&disabled_profile, "academic"))
+            || (pid == "opencli:weixin" && profile.is_isolated());
         let ch_disabled = channels_state.config.is_provider_disabled(&pid);
         let configured = is_provider_configured(&pid, profile, secrets, &bridge_ids, wx_ready, channels_state);
 
@@ -763,5 +772,87 @@ mod tests {
             false,
             &ch_state,
         ));
+    }
+
+    #[test]
+    fn test_status_distinguishes_opencli_tiers_and_tikhub_wechat_catalog() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for name in ["opencli", "mcporter"] {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let cat = dir.path().join("catalog.json");
+        std::fs::write(
+            &cat,
+            serde_json::json!({ "mcpServers": { "tikhub-wechat": {} } }).to_string(),
+        )
+        .unwrap();
+        let _g_path = EnvGuard::set("PATH", bin_dir.to_str().unwrap());
+        let _g_cat = EnvGuard::set("WRR_MCPORTER_CATALOG", cat.to_str().unwrap());
+
+        let ch_state = ChannelsManager::builtin_only().snapshot();
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+
+        let normal = ProfileConfig::default();
+        let r_normal = build_status_report(
+            &ch_state,
+            dir.path(),
+            dir.path(),
+            &normal,
+            &secrets,
+            None,
+            StatusView::Full,
+        );
+        let provs_n = r_normal.providers.unwrap();
+        assert_eq!(
+            provs_n.iter().find(|p| p.id == "opencli").unwrap().state,
+            "configured_untested"
+        );
+        assert_eq!(
+            provs_n
+                .iter()
+                .find(|p| p.id == "opencli:weixin")
+                .unwrap()
+                .state,
+            "configured_untested"
+        );
+        assert_eq!(
+            provs_n
+                .iter()
+                .find(|p| p.id == "tikhub-wechat")
+                .unwrap()
+                .state,
+            "configured_untested"
+        );
+
+        let isolated = ProfileConfig {
+            disable_remote_fallback: true,
+            ..Default::default()
+        };
+        let r_iso = build_status_report(
+            &ch_state,
+            dir.path(),
+            dir.path(),
+            &isolated,
+            &secrets,
+            None,
+            StatusView::Full,
+        );
+        let provs_i = r_iso.providers.unwrap();
+        assert_eq!(
+            provs_i.iter().find(|p| p.id == "opencli").unwrap().state,
+            "configured_untested"
+        );
+        assert_eq!(
+            provs_i
+                .iter()
+                .find(|p| p.id == "opencli:weixin")
+                .unwrap()
+                .state,
+            "disabled"
+        );
     }
 }

@@ -75,6 +75,9 @@ enum Commands {
         /// Maximum autonomous escalation hops (explicit values above one request deep research)
         #[arg(long)]
         max_hops: Option<usize>,
+        /// Explicitly authorize paid query providers when `channels.default_paid_locked` is true
+        #[arg(long, visible_alias = "allow-paid-providers", default_value_t = false)]
+        allow_paid: bool,
         /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
         #[arg(long, default_value_t = false)]
         allow_paid_monid: bool,
@@ -115,6 +118,9 @@ enum Commands {
         /// Preferred HTML extractor: auto|webxtract|defuddle|html_parser
         #[arg(long, default_value = "auto")]
         extractor: String,
+        /// Explicitly authorize paid vertical extractors (e.g. tikhub-wechat); default false
+        #[arg(long, default_value_t = false)]
+        allow_paid_extract: bool,
         /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
         #[arg(long, default_value_t = false)]
         allow_paid_monid: bool,
@@ -382,6 +388,7 @@ async fn run(cli: Cli) -> Result<()> {
             tags,
             deep,
             max_hops,
+            allow_paid,
             allow_paid_monid,
             max_monid_usd,
             remote,
@@ -406,6 +413,17 @@ async fn run(cli: Cli) -> Result<()> {
             });
 
             let engine = ResearchEngine::routed(judge_mode, remote_mode, remote.as_deref())?;
+            let profile = load_profile();
+            let default_paid_locked = engine
+                .channels_manager()
+                .snapshot()
+                .config
+                .default_paid_locked;
+            let allow_paid_providers = wrr::channels::resolve_cli_allow_paid_providers(
+                allow_paid,
+                profile.allow_paid_providers,
+                default_paid_locked,
+            );
             let opts = QueryOptions {
                 question,
                 context,
@@ -419,6 +437,7 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_paid_monid,
                 max_monid_usd,
                 groups: group,
+                allow_paid_providers,
                 ..Default::default()
             }
             .with_depth(deep, max_hops);
@@ -446,6 +465,7 @@ async fn run(cli: Cli) -> Result<()> {
             source_status_id,
             group,
             extractor,
+            allow_paid_extract,
             allow_paid_monid,
             max_monid_usd,
             remote,
@@ -462,6 +482,18 @@ async fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             let max_monid_usd = validate_max_monid_usd(max_monid_usd)?;
+            let engine = ResearchEngine::routed(JudgeMode::Heuristic, remote_mode, remote.as_deref())?;
+            let profile = load_profile();
+            let default_paid_locked = engine
+                .channels_manager()
+                .snapshot()
+                .config
+                .default_paid_locked;
+            let caller_allow_paid = wrr::channels::resolve_cli_allow_paid_extract(
+                allow_paid_extract,
+                profile.allow_paid_providers,
+                default_paid_locked,
+            );
             let open_opts = OpenOptions {
                 line_range,
                 l0_only,
@@ -470,24 +502,26 @@ async fn run(cli: Cli) -> Result<()> {
                 source_status_id: source_status_id
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
+                allow_paid_extract,
                 allow_paid_monid,
                 max_monid_usd,
                 group,
                 extractor: Some(extractor),
-                caller_allow_paid: Some(true),
+                caller_allow_paid: Some(caller_allow_paid),
                 allowed_groups: None,
                 tenant_taint: Vec::new(),
             };
-            let engine = ResearchEngine::routed(JudgeMode::Heuristic, remote_mode, remote.as_deref())?;
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
             match res {
                 Ok(resp) => print_open_response(&resp, json)?,
                 Err(err) => {
-                    if json {
-                        if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
+                    if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
+                        if json {
                             println!("{}", serde_json::to_string_pretty(&ce.to_error_json())?);
-                            std::process::exit(2);
+                        } else {
+                            eprintln!("{}", wrr::telemetry::sanitize_error_text(&ce.to_string()));
                         }
+                        std::process::exit(2);
                     }
                     return Err(err);
                 }

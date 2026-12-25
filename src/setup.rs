@@ -228,10 +228,24 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         ),
         "opencli" => (
             vec![
-                "Run `opencli doctor` to inspect local public adapters and browser bridge status.".into(),
-                "For cross-device login-gated adapters, configure `WRR_OPENCLI_REMOTE_SSH=<user>@<host>` with key-based SSH.".into(),
+                "Tier A anonymous public HTTP adapters (browser=false): hackernews, v2ex, wikipedia, arxiv, stackoverflow, crates, npm, substack, bluesky.".into(),
+                "Run `opencli doctor` to inspect local OpenCLI installation; Tier C personal/login-required adapters remain hard-blocked.".into(),
             ],
-            vec!["WRR_OPENCLI_REMOTE_SSH".into()],
+            vec![],
+        ),
+        "opencli:weixin" => (
+            vec![
+                "Tier B public browser adapter (`opencli weixin search --site-session ephemeral -f json`); hard-blocked in isolated profiles.".into(),
+                "`opencli weixin download` is intentionally kept outside WRR.".into(),
+            ],
+            vec![],
+        ),
+        "tikhub-wechat" => (
+            vec![
+                "Register `tikhub-wechat` (`wechat_mp_v2_fetch_article_detail_h5`) in your mcporter catalog with SOPS+age offline secret injection.".into(),
+                "Paid extractor locked by default: pass `--allow-paid-extract` on `wrr open` (or `allow_paid_extract: true` on `POST /v1/open`) when authorized.".into(),
+            ],
+            vec!["SOPS_AGE_KEY_FILE".into()],
         ),
         "agent_reach" => (
             vec![

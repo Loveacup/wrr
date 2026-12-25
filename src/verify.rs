@@ -1156,6 +1156,12 @@ impl ResearchEngine {
         opts.tags = crate::profile::normalize_source_ids(opts.tags);
         let channels_state = self.channels_manager().snapshot();
         let channels_cfg = &channels_state.config;
+        let active_profile = self
+            .profile_override
+            .clone()
+            .unwrap_or_else(crate::profile::load_profile);
+        let is_profile_isolated = active_profile.is_isolated()
+            || (self.profile_override.is_none() && resolved_obsidian_isolation_enabled());
         let mut base_taint = crate::profile::resolved_tenant_taint();
         crate::types::merge_restrictions(&mut base_taint, opts.tenant_taint.clone());
         if opts.qmd_lookup()
@@ -1248,11 +1254,7 @@ impl ResearchEngine {
         {
             Default::default()
         } else {
-            let prof = self
-                .profile_override
-                .clone()
-                .unwrap_or_else(crate::profile::load_profile);
-            crate::sources::bridge::catalog(&prof)?
+            crate::sources::bridge::catalog(&active_profile)?
         };
         // Reject unknown or disallowed group IDs and expand group members.
         if !requested_groups.is_empty() {
@@ -1283,10 +1285,29 @@ impl ResearchEngine {
                     if !opts.allow_paid_providers
                         && channels_cfg.provider_billing(pid) == crate::channels::BillingMode::Paid
                     {
+                        source_metadata.insert(
+                            pid.to_string(),
+                            json!({
+                                "status": "skipped:paid_locked",
+                                "skipped": true,
+                                "skip_reason": "skipped:paid_locked"
+                            }),
+                        );
+                        continue;
+                    }
+                    if pid == "opencli:weixin" && is_profile_isolated {
+                        source_metadata.insert(
+                            pid.to_string(),
+                            json!({
+                                "status": "skipped:isolated_profile_tier_b_blocked",
+                                "skipped": true,
+                                "skip_reason": "skipped:isolated_profile_tier_b_blocked"
+                            }),
+                        );
                         continue;
                     }
                     // Skip extraction-only synthetic entries in query routing.
-                    if matches!(pid, "raw_md" | "webxtract" | "defuddle" | "html_parser") {
+                    if matches!(pid, "raw_md" | "webxtract" | "defuddle" | "html_parser" | "tikhub-wechat") {
                         continue;
                     }
                     group_member_to_group.insert(pid.to_string(), gid.clone());
@@ -1389,6 +1410,12 @@ impl ResearchEngine {
             {
                 return false;
             }
+            if id.eq_ignore_ascii_case("tikhub-wechat") {
+                return false;
+            }
+            if id.eq_ignore_ascii_case("opencli:weixin") && is_profile_isolated {
+                return false;
+            }
             if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(id) {
                 if crate::profile::is_source_disabled_in(&opts.exclude_sources, &format!("monid:{provider}:{endpoint}")) { return false; }
             }
@@ -1401,6 +1428,27 @@ impl ResearchEngine {
             opts.tags.is_empty() || (id == "obsidian_qmd" && opts.tags.iter().all(|t| matches!(t.as_str(), "local" | "notes" | "search")))
         };
         if let Some(ids) = &mut opts.explicit_sources {
+            for id in ids.iter() {
+                if !opts.allow_paid_providers
+                    && channels_cfg.provider_billing(id) == crate::channels::BillingMode::Paid
+                {
+                    source_metadata.entry(id.clone()).or_insert_with(|| {
+                        json!({
+                            "status": "skipped:paid_locked",
+                            "skipped": true,
+                            "skip_reason": "skipped:paid_locked"
+                        })
+                    });
+                } else if id.eq_ignore_ascii_case("opencli:weixin") && is_profile_isolated {
+                    source_metadata.entry(id.clone()).or_insert_with(|| {
+                        json!({
+                            "status": "skipped:isolated_profile_tier_b_blocked",
+                            "skipped": true,
+                            "skip_reason": "skipped:isolated_profile_tier_b_blocked"
+                        })
+                    });
+                }
+            }
             ids.retain(|id| eligible(id));
         }
         let session_id = opts

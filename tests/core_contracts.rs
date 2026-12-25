@@ -5686,3 +5686,711 @@ async fn test_v030_redteam_hop2_filter_nan_price_and_open_paid_monid_gates() {
 
     srv.abort();
 }
+
+#[cfg(unix)]
+mod wechat_opencli_paid_lock_contracts {
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrr::auth::CallerAuthStore;
+    use wrr::channels::ChannelsManager;
+    use wrr::serve::{handle_connection, ServeState};
+    use wrr::sources::opencli::{
+        classify_opencli_command, validate_opencli_tier_a, OpenCliAdapter, OpenCliTier,
+        OpenCliWeixinAdapter,
+    };
+    use wrr::sources::web_extract::CaptchaRequiredError;
+    use wrr::types::OpenOptions;
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn track_a_tikhub_wechat_mock_mcporter_locked_default_and_http_gate() {
+        use wrr::types::{OpenResponse, ReadDepth};
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let cache_dir = dir.path().join("cache");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            json!({ "mcpServers": { "tikhub-wechat": { "command": "mock" } } }).to_string(),
+        )
+        .unwrap();
+        let mcporter_log = dir.path().join("mcporter.log");
+        let mcporter_mode = dir.path().join("mcporter.mode");
+        let mcporter_bin = bin_dir.join("mcporter");
+        write_exec(
+            &mcporter_bin,
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+mode=$(cat '{mode}' 2>/dev/null || echo ok)
+case "$mode" in
+  ok)
+    echo '{{"code":200,"data":{{"has_captcha":false,"content":{{"title":"Mock WeChat Title","author":"TestAuthor","nick_name":"TestMP","create_timestamp":1776000000,"content_text":"Verified body from mocked tikhub-wechat extractor."}}}}}}'
+    ;;
+  captcha)
+    echo '{{"code":200,"data":{{"has_captcha":true,"content":{{"title":"Wall","content_text":"ignored"}}}}}}'
+    ;;
+  wall_body)
+    echo '{{"code":200,"data":{{"has_captcha":false,"content":{{"title":"Wall","content_text":"当前环境异常，完成验证后即可继续访问"}}}}}}'
+    ;;
+esac
+"#,
+                log = mcporter_log.display(),
+                mode = mcporter_mode.display()
+            ),
+        );
+        let profile_path = dir.path().join("profile.json");
+        std::fs::write(
+            &profile_path,
+            json!({ "mcporter_catalog_path": catalog }).to_string(),
+        )
+        .unwrap();
+
+        let base_cmd = |extra_args: &[&str]| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_wrr"));
+            cmd.env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+                .env("WRR_CACHE_DIR", &cache_dir)
+                .env("WRR_STATE_DIR", &state_dir)
+                .env("WRR_PROFILE_PATH", &profile_path)
+                .env("WRR_MCPORTER_CATALOG", &catalog)
+                .env("WRR_CHANNELS_FILE", dir.path().join("missing-channels.json"))
+                .args(extra_args);
+            cmd
+        };
+
+        // 1. Mocked --allow-paid-extract succeeds on Sogou signed link without leaking signature
+        std::fs::write(&mcporter_mode, "ok").unwrap();
+        let signed = "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&ver=6635&signature=SECRET_SIG_TOKEN_42&new=1";
+        let ok_out = base_cmd(&["open", signed, "--allow-paid-extract", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+        assert!(!ok_stdout.contains("SECRET_SIG_TOKEN_42"));
+        let ok_json: serde_json::Value = serde_json::from_str(&ok_stdout).unwrap();
+        assert_eq!(ok_json["source"], "tikhub-wechat");
+        assert_eq!(ok_json["title"], "Mock WeChat Title");
+        let logged = std::fs::read_to_string(&mcporter_log).unwrap();
+        assert!(logged.contains("tikhub-wechat.wechat_mp_v2_fetch_article_detail_h5"));
+        assert!(logged.contains("SECRET_SIG_TOKEN_42"), "full fetch_url must be sent to extractor");
+
+        // 2. has_captcha=true -> exit 2 + captcha_required
+        std::fs::write(&mcporter_mode, "captcha").unwrap();
+        let cap_out = base_cmd(&["open", signed, "--allow-paid-extract", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(cap_out.status.code(), Some(2));
+        let cap_json: serde_json::Value = serde_json::from_slice(&cap_out.stdout).unwrap();
+        assert_eq!(cap_json["code"], "captcha_required");
+        assert!(!String::from_utf8_lossy(&cap_out.stdout).contains("SECRET_SIG_TOKEN_42"));
+
+        // 3. detect_verification_wall on returned body -> exit 2 + captcha_required
+        std::fs::write(&mcporter_mode, "wall_body").unwrap();
+        let wall_out = base_cmd(&["open", signed, "--allow-paid-extract", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(wall_out.status.code(), Some(2));
+        let wall_json: serde_json::Value = serde_json::from_slice(&wall_out.stdout).unwrap();
+        assert_eq!(wall_json["code"], "captcha_required");
+
+        // 4. Offline doctor & status check tikhub-wechat catalog entry with ZERO extra mcporter calls
+        let calls_before_doc = std::fs::read_to_string(&mcporter_log).unwrap().lines().count();
+        let doc_out = base_cmd(&["doctor", "--live", "--json"]).output().unwrap();
+        assert!(doc_out.status.success());
+        let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+        let tw_doc = doc_json["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "tikhub-wechat")
+            .unwrap();
+        assert_eq!(tw_doc["status"], "ok");
+        assert_eq!(tw_doc["category"], "open_extractor");
+        assert!(
+            std::fs::read_to_string(&mcporter_log)
+                .unwrap()
+                .lines()
+                .skip(calls_before_doc)
+                .all(|l| !l.contains("tikhub-wechat")),
+            "doctor --live must perform zero mcporter probes for tikhub-wechat"
+        );
+        let st_out = base_cmd(&["status", "--json"]).output().unwrap();
+        assert!(st_out.status.success());
+        let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+        let tw_st = st_json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "tikhub-wechat")
+            .unwrap();
+        assert_eq!(tw_st["state"], "active_verified");
+        assert_eq!(tw_st["rolling_24h"]["attempts"], 3);
+        assert_eq!(tw_st["rolling_24h"]["ok_count"], 1);
+
+        // 5. Locked default (allow_paid_extract=false) returns CaptchaRequiredError with 0 tikhub-wechat calls
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wall_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = "<html><body><div>当前环境异常，完成验证后即可继续访问</div><button id=\"js_verify\">验证</button></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        struct CountingWechat(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl SourceAdapter for CountingWechat {
+            fn id(&self) -> &str {
+                "tikhub-wechat"
+            }
+            fn display_name(&self) -> &str {
+                "tikhub-wechat"
+            }
+            fn dialect_hint(&self) -> &str {
+                ""
+            }
+            async fn search(&self, _q: &str, _max: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+                Ok(vec![])
+            }
+            async fn open(
+                &self,
+                loc: &str,
+                _lr: Option<(usize, usize)>,
+            ) -> anyhow::Result<OpenResponse> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(OpenResponse {
+                    locator: loc.to_string(),
+                    canonical_key: loc.to_string(),
+                    source: "tikhub-wechat".to_string(),
+                    title: "stub".to_string(),
+                    tier: EvidenceTier::Primary,
+                    read_depth: ReadDepth::FullText,
+                    line_range: Some((1, 1)),
+                    total_lines: 1,
+                    content: "ok".to_string(),
+                    vault_zone: None,
+                    vault_status: None,
+                    wikilinks: vec![],
+                    backlinks: vec![],
+                    extracted_leads: vec![],
+                    metadata: json!({"has_captcha": false}),
+                    published_at: None,
+                    updated_at: None,
+                    observed_at: "2026-12-25T00:00:00Z".to_string(),
+                })
+            }
+        }
+        let tw_calls = Arc::new(AtomicUsize::new(0));
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+        let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+            .with_http_stage1_override(format!("http://{}", wall_addr))
+            .with_adapter(Arc::new(CountingWechat(tw_calls.clone())));
+        let err = reg
+            .open_locator_with_options(signed, OpenOptions::default())
+            .await
+            .unwrap_err();
+        let ce = err
+            .downcast_ref::<CaptchaRequiredError>()
+            .expect("locked default must return CaptchaRequiredError");
+        assert!(!ce.url.contains("SECRET_SIG_TOKEN_42"));
+        assert_eq!(tw_calls.load(Ordering::SeqCst), 0);
+
+        // 6. HTTP POST /v1/open with allow_paid: false caller sending allow_paid_extract: true -> 403
+        let keys_file = dir.path().join("caller-keys.json");
+        std::fs::write(
+            &keys_file,
+            json!({
+                "keys": [{
+                    "id": "free-extract",
+                    "token": "tok-free-only",
+                    "scopes": ["open"],
+                    "allowed_groups": ["group/extract"],
+                    "allow_paid": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ch = Arc::new(ChannelsManager::builtin_only());
+        let auth = Arc::new(CallerAuthStore::new(Some("owner-tok".into()), Some(keys_file)));
+        let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+            .with_cache_dir(&cache_dir)
+            .with_state_dir(&state_dir)
+            .with_channels_manager(ch.clone());
+        let srv_state = Arc::new(
+            ServeState::with_engine(eng, Some("owner-tok".into()))
+                .with_channels_and_auth(ch, auth, state_dir),
+        );
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = srv_listener.accept().await {
+                let st = srv_state.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, st).await;
+                });
+            }
+        });
+        let payload = json!({ "locator": signed, "allow_paid_extract": true }).to_string();
+        let req = format!(
+            "POST /v1/open HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-free-only\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let mut stream = TcpStream::connect(srv_addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 403"), "resp={raw_resp}");
+        assert!(raw_resp.contains("paid_not_allowed"), "resp={raw_resp}");
+        assert_eq!(tw_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn track_b_opencli_tiers_weixin_isolation_and_sogou_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("opencli.log");
+        let mode_path = dir.path().join("opencli.mode");
+        let mock_bin = dir.path().join("opencli");
+        write_exec(
+            &mock_bin,
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ "$1" = "weixin" ] && [ "$2" = "search" ]; then
+  mode=$(cat '{mode}' 2>/dev/null || echo ok)
+  if [ "$mode" = "blocked" ]; then
+    echo '{{"ok":false,"error":{{"code":"BLOCKED","message":"sogou.com/antispider captcha"}}}}'
+    exit 1
+  fi
+  echo '{{"ok":true,"data":[{{"title":"WeChat Result","url":"https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&signature=HIDDEN_SIG&new=1","summary":"Summary","publish_time":"2026-12-01"}}]}}'
+  exit 0
+fi
+echo '{{"ok":true,"data":[{{"title":"Tier A Hit","url":"https://example.org/hit","snippet":"Public HTTP item"}}]}}'
+"#,
+                log = log_path.display(),
+                mode = mode_path.display()
+            ),
+        );
+
+        let a = OpenCliAdapter::with_bin(mock_bin.to_string_lossy().to_string());
+        for q in [
+            "wikipedia rust",
+            "arxiv llm",
+            "stackoverflow tokio",
+            "crates serde",
+            "npm vite",
+            "substack systems",
+            "bluesky rust",
+            "hackernews top",
+            "v2ex hot",
+        ] {
+            let items = a.search(q, 2).await.unwrap();
+            assert_eq!(items.len(), 1, "q={q}");
+            assert_eq!(items[0].metadata["tier"], "tier_a_public_http");
+        }
+        assert!(validate_opencli_tier_a("gmail", "search").is_err());
+        assert_eq!(
+            classify_opencli_command("weixin", "download"),
+            OpenCliTier::PersonalCookie
+        );
+
+        std::fs::write(&mode_path, "ok").unwrap();
+        let wc = OpenCliWeixinAdapter::with_bin(mock_bin.to_string_lossy().to_string())
+            .with_profile(ProfileConfig::default());
+        let wc_items = wc.search("Rust", 3).await.unwrap();
+        assert_eq!(wc_items.len(), 1);
+        assert!(!wc_items[0].locator.contains("HIDDEN_SIG"));
+        let log_txt = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_txt.contains("weixin search Rust --limit 3 --site-session ephemeral -f json"));
+
+        std::fs::write(&mode_path, "blocked").unwrap();
+        let block_err = wc.search("Rust", 3).await.unwrap_err();
+        assert!(block_err.downcast_ref::<CaptchaRequiredError>().is_some());
+
+        // Isolated profile must NEVER invoke mock opencli binary
+        let before_iso = std::fs::read_to_string(&log_path).unwrap().lines().count();
+        let wc_iso = OpenCliWeixinAdapter::with_bin(mock_bin.to_string_lossy().to_string())
+            .with_profile(ProfileConfig {
+                disable_remote_fallback: true,
+                ..Default::default()
+            });
+        assert!(wc_iso.search("Rust", 3).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().lines().count(),
+            before_iso
+        );
+
+        // HeuristicJudge routes WeChat queries to opencli:weixin
+        let avail = vec![
+            SourceDescriptor {
+                id: "opencli:weixin".into(),
+                display_name: "WeChat".into(),
+                dialect_hint: "".into(),
+                is_scout: false,
+                health: HealthStatus::Ok,
+            },
+            SourceDescriptor {
+                id: "exa".into(),
+                display_name: "Exa".into(),
+                dialect_hint: "".into(),
+                is_scout: false,
+                health: HealthStatus::Ok,
+            },
+        ];
+        let sel = HeuristicJudge::new()
+            .select_sources("微信公众号 Rust 异步架构", None, &avail)
+            .await
+            .unwrap();
+        assert!(sel.selected_sources.iter().any(|s| s == "opencli:weixin"));
+    }
+
+    #[tokio::test]
+    async fn decision3_cli_default_paid_locked_and_isolated_anonymous_bridge() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let cache_dir = dir.path().join("cache");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Mock opencli + mcporter that log calls
+        let calls_log = dir.path().join("paid_and_free.log");
+        write_exec(
+            &bin_dir.join("opencli"),
+            &format!(
+                "#!/bin/sh\necho \"opencli $*\" >> '{}'\necho '{{\"ok\":true,\"data\":[{{\"title\":\"Free OpenCLI\",\"url\":\"https://example.org/free\",\"snippet\":\"Free hit\"}}]}}'\n",
+                calls_log.display()
+            ),
+        );
+        write_exec(
+            &bin_dir.join("mcporter"),
+            &format!(
+                "#!/bin/sh\necho \"mcporter $*\" >> '{}'\necho '{{\"code\":200,\"data\":[]}}'\n",
+                calls_log.display()
+            ),
+        );
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(&catalog, json!({"mcpServers": {"tikhub-zhihu": {}}}).to_string()).unwrap();
+
+        // Mock remote hub that must stay untouched in isolated profiles
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", hub_listener.local_addr().unwrap());
+        let hub_hits = Arc::new(AtomicUsize::new(0));
+        let hub_hits_srv = hub_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = hub_listener.accept().await {
+                hub_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        // Start mock anonymous fetch_bridge server
+        let bridge_py = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tools")
+            .join("fetch_bridge_server.py");
+        let runner = dir.path().join("mock_bridge.py");
+        std::fs::write(
+            &runner,
+            r#"
+import importlib.util, json, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+spec = importlib.util.spec_from_file_location("fb", sys.argv[1])
+fb = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fb
+spec.loader.exec_module(fb)
+class MockT(fb.UpstreamTransport):
+    def fetch(self, url, *, allowed_hosts, timeout, headers=None, max_body_bytes=0, max_decompressed_bytes=0):
+        host = (urlsplit(url).hostname or "").lower()
+        if host == "hn.algolia.com":
+            return fb.UpstreamResponse(200, {"content-type": "application/json"}, json.dumps({"hits":[{"objectID":"1","url":"https://example.org/hn","title":"HN Bridge Hit","author":"alice","points":10,"num_comments":2}]}).encode())
+        return fb.UpstreamResponse(200, {"content-type": "application/json"}, json.dumps({"pages":[{"key":"Rust","title":"Rust","excerpt":"Wiki bridge hit"}]}).encode())
+srv = fb.create_server(host="127.0.0.1", port=0, timeout=2.0, ledger_path=Path(sys.argv[2]), transport=MockT())
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"#,
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-B")
+            .arg(&runner)
+            .arg(&bridge_py)
+            .arg(dir.path().join("bridge-ledger.json"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut port_line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port_line)
+            .unwrap();
+        let bridge_port: u16 = port_line.trim().parse().unwrap();
+
+        let vault = dir.path().join("vault");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(vault.join("in.md"), "# In\ninside").unwrap();
+        std::fs::write(outside.join("out.md"), "# Out\nsecret").unwrap();
+
+        let manifest_path = dir.path().join("manifest.json");
+        let free_entry = json!({
+            "id": "bridge:hn_algolia",
+            "cost": "free_capped",
+            "quota_group": "hn_algolia",
+            "capabilities": ["search"],
+            "tags": ["hn", "rust"]
+        });
+        let wiki_entry = json!({
+            "id": "bridge:wiki_zh",
+            "cost": "free_capped",
+            "quota_group": "wikimedia",
+            "capabilities": ["search"],
+            "tags": ["wiki"]
+        });
+        let paid_entry = json!({
+            "id": "bridge:paid_demo",
+            "cost": "paid_explicit",
+            "quota_group": "paid_demo",
+            "capabilities": ["search"],
+            "tags": ["paid"]
+        });
+        let self_entry = json!({
+            "id": "bridge:self_demo",
+            "cost": "self_hosted",
+            "quota_group": "self_demo",
+            "capabilities": ["search"],
+            "tags": ["self"]
+        });
+        std::fs::write(
+            &manifest_path,
+            json!([free_entry, wiki_entry, paid_entry, self_entry]).to_string(),
+        )
+        .unwrap();
+
+        let ch_locked = dir.path().join("channels-locked.json");
+        std::fs::write(&ch_locked, json!({"schema_version": 1, "default_paid_locked": true}).to_string()).unwrap();
+
+        let profile_locked = dir.path().join("profile-locked.json");
+        std::fs::write(
+            &profile_locked,
+            json!({
+                "mcporter_catalog_path": catalog,
+                "fetch_bridge": {
+                    "port": bridge_port,
+                    "manifest": manifest_path,
+                    "grants": [free_entry, wiki_entry]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run_cli = |prof: &Path, ch: &Path, args: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_wrr"))
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+                .env("WRR_CACHE_DIR", &cache_dir)
+                .env("WRR_STATE_DIR", &state_dir)
+                .env("WRR_PROFILE_PATH", prof)
+                .env("WRR_CHANNELS_FILE", ch)
+                .env("WRR_MCPORTER_CATALOG", &catalog)
+                .env("WRR_REMOTE_URL", &hub_url)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        // 1. Default paid locked: group/web skips exa & routes to free bridge:wiki_zh; group/cn-social skips tikhub-zhihu & routes to opencli
+        let web_locked = run_cli(&profile_locked, &ch_locked, &["query", "rust", "--group", "web", "--json"]);
+        assert!(web_locked.status.success(), "stderr={}", String::from_utf8_lossy(&web_locked.stderr));
+        let web_j: serde_json::Value = serde_json::from_slice(&web_locked.stdout).unwrap();
+        assert_eq!(web_j["source_metadata"]["exa"]["skip_reason"], "skipped:paid_locked");
+        assert!(web_j["sources_used"].as_array().unwrap().iter().any(|s| s == "bridge:wiki_zh"));
+
+        let cn_locked = run_cli(&profile_locked, &ch_locked, &["query", "rust", "--group", "cn-social", "--json"]);
+        assert!(cn_locked.status.success(), "stderr={}", String::from_utf8_lossy(&cn_locked.stderr));
+        let cn_j: serde_json::Value = serde_json::from_slice(&cn_locked.stdout).unwrap();
+        assert_eq!(cn_j["source_metadata"]["tikhub-zhihu"]["skip_reason"], "skipped:paid_locked");
+        assert!(cn_j["sources_used"].as_array().unwrap().iter().any(|s| s == "opencli"));
+        assert!(!std::fs::read_to_string(&calls_log).unwrap_or_default().contains("tikhub-zhihu"));
+
+        // 2. --allow-paid unlocks paid tikhub-zhihu on CLI
+        let cn_unlocked = run_cli(
+            &profile_locked,
+            &ch_locked,
+            &["query", "rust", "--sources", "tikhub-zhihu", "--allow-paid", "--json"],
+        );
+        assert!(cn_unlocked.status.success());
+        assert!(std::fs::read_to_string(&calls_log).unwrap().contains("tikhub-zhihu"));
+
+        // 3. Profile opt-in allow_paid_providers: true unlocks without flag
+        let profile_opt_in = dir.path().join("profile-optin.json");
+        std::fs::write(
+            &profile_opt_in,
+            json!({
+                "allow_paid_providers": true,
+                "mcporter_catalog_path": catalog
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let optin_out = run_cli(
+            &profile_opt_in,
+            &ch_locked,
+            &["query", "rust", "--sources", "tikhub-zhihu", "--json"],
+        );
+        assert!(optin_out.status.success());
+        let optin_j: serde_json::Value = serde_json::from_slice(&optin_out.stdout).unwrap();
+        assert!(optin_j["source_metadata"].get("tikhub-zhihu").is_some());
+        assert_ne!(optin_j["source_metadata"]["tikhub-zhihu"]["skip_reason"], "skipped:paid_locked");
+
+        // 4. Isolated profile with allow_anonymous_fetch_bridge=false vs true
+        let iso_no_bridge = dir.path().join("iso-no-bridge.json");
+        std::fs::write(
+            &iso_no_bridge,
+            json!({
+                "disable_remote_fallback": true,
+                "obsidian_vault_roots": [vault],
+                "allow_anonymous_fetch_bridge": false,
+                "fetch_bridge": {
+                    "port": bridge_port,
+                    "manifest": manifest_path,
+                    "grants": [free_entry, paid_entry, self_entry]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let d_off = run_cli(&iso_no_bridge, &ch_locked, &["doctor", "--json"]);
+        assert!(d_off.status.success());
+        let d_off_j: serde_json::Value = serde_json::from_slice(&d_off.stdout).unwrap();
+        assert_eq!(
+            d_off_j["channels"].as_array().unwrap().iter().filter(|c| c["category"] == "fetch_bridge").count(),
+            0
+        );
+
+        let iso_with_bridge = dir.path().join("iso-with-bridge.json");
+        std::fs::write(
+            &iso_with_bridge,
+            json!({
+                "disable_remote_fallback": true,
+                "obsidian_vault_roots": [vault],
+                "allow_anonymous_fetch_bridge": true,
+                "fetch_bridge": {
+                    "port": bridge_port,
+                    "manifest": manifest_path,
+                    "grants": [free_entry, paid_entry, self_entry]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let d_on = run_cli(&iso_with_bridge, &ch_locked, &["doctor", "--json"]);
+        assert!(d_on.status.success());
+        let d_on_j: serde_json::Value = serde_json::from_slice(&d_on.stdout).unwrap();
+        let loaded_bridges: Vec<&str> = d_on_j["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["category"] == "fetch_bridge")
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(loaded_bridges, vec!["bridge:hn_algolia"], "isolated anonymous bridge must only allow free_capped entries");
+
+        // Isolated anonymous bridge answers query while vault escape, --remote, and opencli:weixin stay blocked
+        let q_iso = run_cli(&iso_with_bridge, &ch_locked, &["query", "rust", "--sources", "bridge:hn_algolia", "--json"]);
+        assert!(q_iso.status.success());
+        let q_iso_j: serde_json::Value = serde_json::from_slice(&q_iso.stdout).unwrap();
+        assert_eq!(q_iso_j["evidence"].as_array().unwrap().len(), 1);
+
+        let esc_out = run_cli(&iso_with_bridge, &ch_locked, &["open", outside.join("out.md").to_str().unwrap()]);
+        assert!(!esc_out.status.success());
+        assert!(String::from_utf8_lossy(&esc_out.stderr).contains("isolation"));
+
+        let rem_out = run_cli(&iso_with_bridge, &ch_locked, &["query", "rust", "--remote"]);
+        assert!(!rem_out.status.success());
+        assert_eq!(hub_hits.load(Ordering::SeqCst), 0);
+
+        let wc_iso_out = run_cli(&iso_with_bridge, &ch_locked, &["query", "rust", "--group", "wechat", "--json"]);
+        assert!(wc_iso_out.status.success());
+        let wc_iso_j: serde_json::Value = serde_json::from_slice(&wc_iso_out.stdout).unwrap();
+        assert_eq!(
+            wc_iso_j["source_metadata"]["opencli:weixin"]["skip_reason"],
+            "skipped:isolated_profile_tier_b_blocked"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn decision4_sogou_link_redacted_in_operations_log_and_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed = "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&ver=6635&signature=SENSITIVE_SIG_VALUE_999&new=1";
+        let rec = wrr::sources::l0::recognize_url_with_resolver(signed, false, |_| async {
+            panic!("unexpected redirect")
+        })
+        .await
+        .unwrap();
+        assert!(rec.has_sensitive_params);
+        assert!(rec.fetch_url.contains("SENSITIVE_SIG_VALUE_999"));
+        assert!(!rec.canonical_url.contains("SENSITIVE_SIG_VALUE_999"));
+        assert!(!rec.to_metadata_json(false).to_string().contains("SENSITIVE_SIG_VALUE_999"));
+
+        let ops_path = dir.path().join("operations.jsonl");
+        record_operation_to(
+            &ops_path,
+            "tikhub-wechat",
+            42,
+            false,
+            FaultClass::UpstreamDegraded,
+            "captcha_required",
+            &format!("fetch failed for {signed}"),
+        )
+        .unwrap();
+        let raw_ops = std::fs::read_to_string(&ops_path).unwrap();
+        assert!(!raw_ops.contains("SENSITIVE_SIG_VALUE_999"));
+        assert!(raw_ops.contains("signature=<REDACTED>"));
+
+        let events = read_operations_from(&ops_path);
+        let aggs = aggregate_feedback_events(&events, None, 5);
+        assert_eq!(aggs.len(), 1);
+        let md = render_issue_draft_markdown(&aggs[0]);
+        assert!(!md.contains("SENSITIVE_SIG_VALUE_999"));
+        assert!(md.contains("signature=<REDACTED>"));
+    }
+}

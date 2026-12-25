@@ -48,6 +48,20 @@
       "restrictions": []
     },
     {
+      "id": "opencli:weixin",
+      "kind": "social_browser",
+      "billing": "free",
+      "quota_group": "opencli_browser",
+      "restrictions": []
+    },
+    {
+      "id": "tikhub-wechat",
+      "kind": "open_extractor",
+      "billing": "paid",
+      "quota_group": "tikhub",
+      "restrictions": []
+    },
+    {
       "id": "webxtract",
       "kind": "open_extractor",
       "billing": "free",
@@ -137,8 +151,17 @@
         { "provider_id": "defuddle", "priority": 20 },
         { "provider_id": "html_parser", "priority": 30 },
         { "provider_id": "monid:tinyfish_fetch", "priority": 40 },
+        { "provider_id": "tikhub-wechat", "priority": 45 },
         { "provider_id": "exa", "priority": 50 },
         { "provider_id": "composio:firecrawl", "priority": 60 }
+      ]
+    },
+    {
+      "id": "group/wechat",
+      "name": "WeChat Official Accounts",
+      "routing": "order",
+      "members": [
+        { "provider_id": "opencli:weixin", "priority": 10 }
       ]
     },
     {

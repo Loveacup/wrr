@@ -17,6 +17,24 @@ pub fn mcporter_catalog_path() -> PathBuf {
     resolved_mcporter_catalog_path()
 }
 
+/// Offline catalog check: returns `true` when `catalog_path` is a valid JSON file containing
+/// `server_id` under `mcpServers` or `servers` (zero network or paid API probes).
+pub fn mcporter_catalog_has_server(catalog_path: &std::path::Path, server_id: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(catalog_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("mcpServers")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.contains_key(server_id))
+        || val
+            .get("servers")
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key(server_id))
+}
+
 fn mcporter_bin() -> String {
     resolve_binary_or_name("mcporter")
 }
@@ -44,11 +62,12 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let safe_stderr = crate::telemetry::sanitize_error_text(&stderr);
         return Err(anyhow!(
             "mcporter {} failed (rc={:?}): {}",
             tool_ref,
             output.status.code(),
-            stderr.chars().take(200).collect::<String>()
+            safe_stderr.chars().take(200).collect::<String>()
         ));
     }
     let val: Value = serde_json::from_str(stdout.trim())
@@ -555,6 +574,16 @@ impl TikHubAdapter {
         }
     }
 
+    pub fn wechat() -> Self {
+        Self {
+            id: "tikhub-wechat",
+            display_name: "TikHub WeChat MP (微信公众号, Paid Vertical Extractor)",
+            dialect_hint: "Paid vertical extractor for WeChat Official Account articles (mp.weixin.qq.com); requires explicit --allow-paid-extract.",
+            tool_ref: "tikhub-wechat.wechat_mp_v2_fetch_article_detail_h5",
+            platform_base: "https://mp.weixin.qq.com/s/",
+        }
+    }
+
     pub fn tool_ref(&self) -> &str {
         self.tool_ref
     }
@@ -582,6 +611,7 @@ impl TikHubAdapter {
             "tikhub-reddit" => json!({ "query": query, "sort": "RELEVANCE" }),
             "tikhub-twitter" => json!({ "keyword": query, "search_type": "Top" }),
             "tikhub-youtube" => json!({ "keyword": query }),
+            "tikhub-wechat" => json!({ "url": query, "raw": false }),
             _ => json!({ "keyword": query }),
         }
     }
@@ -758,8 +788,211 @@ impl TikHubAdapter {
             observed_at: now_rfc3339(),
         })
     }
+    /// Parses `tikhub-wechat.wechat_mp_v2_fetch_article_detail_h5` responses strictly:
+    /// requires `code == 200`, `has_captcha == false`, a `data.content` dictionary, and passes
+    /// both `content_noencode` and final body text through `detect_verification_wall`.
+    /// Never logs or emits raw JSON payloads or sensitive query parameters.
+    pub fn parse_wechat_open_response(
+        locator: &str,
+        payload: &Value,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let safe_locator = crate::types::strip_sensitive_query(locator);
+        let root = extract_mcp_json(payload);
+        let code = root.get("code").and_then(|v| v.as_i64());
+        if code != Some(200) {
+            return Err(anyhow!(
+                "tikhub-wechat returned non-200 status (code={:?})",
+                code
+            ));
+        }
+        let data = root
+            .get("data")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| anyhow!("tikhub-wechat response missing data object"))?;
+        let content_obj = data.get("content").and_then(|v| v.as_object());
+        let captcha_val = data
+            .get("has_captcha")
+            .or_else(|| content_obj.and_then(|c| c.get("has_captcha")))
+            .or_else(|| root.get("has_captcha"));
+        match captcha_val {
+            Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(crate::sources::web_extract::CaptchaRequiredError {
+                    wall_kind: "wechat_captcha".to_string(),
+                    url: safe_locator,
+                    reason: "tikhub-wechat reported has_captcha=true; aborting without bypass"
+                        .to_string(),
+                }
+                .into());
+            }
+            Some(Value::Number(n)) if n.as_i64() == Some(1) => {
+                return Err(crate::sources::web_extract::CaptchaRequiredError {
+                    wall_kind: "wechat_captcha".to_string(),
+                    url: safe_locator,
+                    reason: "tikhub-wechat reported has_captcha=true; aborting without bypass"
+                        .to_string(),
+                }
+                .into());
+            }
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => {
+                return Err(crate::sources::web_extract::CaptchaRequiredError {
+                    wall_kind: "wechat_captcha".to_string(),
+                    url: safe_locator,
+                    reason: "tikhub-wechat reported has_captcha=true; aborting without bypass"
+                        .to_string(),
+                }
+                .into());
+            }
+            _ => {
+                return Err(anyhow!(
+                    "tikhub-wechat validation failed: expected has_captcha == false"
+                ));
+            }
+        }
+        let content_map = content_obj
+            .ok_or_else(|| anyhow!("tikhub-wechat response missing data.content dictionary"))?;
+
+        let str_field = |map: &serde_json::Map<String, Value>, keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = map.get(*k).and_then(|v| v.as_str()).map(str::trim) {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        };
+
+        let title = str_field(content_map, &["title"]).unwrap_or_else(|| safe_locator.clone());
+        let author = str_field(content_map, &["author"]);
+        let nick_name = str_field(content_map, &["nick_name", "nickname"]);
+        let published_at = parse_wechat_timestamp(
+            content_map
+                .get("create_time")
+                .or_else(|| content_map.get("create_timestamp"))
+                .or_else(|| data.get("create_time"))
+                .or_else(|| data.get("create_timestamp")),
+        );
+
+        let raw_noencode = content_map
+            .get("content_noencode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_text = content_map
+            .get("content_text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(raw_html) = raw_noencode {
+            if let Some(mut ce) =
+                crate::sources::web_extract::detect_verification_wall(raw_html, &safe_locator, 200)
+            {
+                ce.url = safe_locator;
+                return Err(ce.into());
+            }
+        }
+
+        let body = raw_text
+            .map(String::from)
+            .or_else(|| raw_noencode.map(crate::sources::web_extract::html_to_clean_text))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("tikhub-wechat returned empty article body"))?;
+
+        if let Some(mut ce) =
+            crate::sources::web_extract::detect_verification_wall(&body, &safe_locator, 200)
+        {
+            ce.url = safe_locator;
+            return Err(ce.into());
+        }
+
+        let mut sections = Vec::new();
+        if title != safe_locator {
+            sections.push(format!("# {}", title));
+        }
+        let mut meta_parts = Vec::new();
+        if let Some(ref nn) = nick_name {
+            meta_parts.push(format!("Account: {}", nn));
+        }
+        if let Some(ref au) = author {
+            meta_parts.push(format!("Author: {}", au));
+        }
+        if let Some(ref ts) = published_at {
+            meta_parts.push(format!("Published: {}", ts));
+        }
+        if !meta_parts.is_empty() {
+            sections.push(meta_parts.join(" | "));
+        }
+        sections.push(body);
+        let full = sections.join("\n\n");
+        let (sliced, range, total, read_depth) = slice_lines(&full, line_range, 160);
+
+        let mut meta = json!({
+            "provider": "tikhub-wechat",
+            "extractor": "tikhub-wechat",
+            "tool": "wechat_mp_v2_fetch_article_detail_h5",
+            "has_captcha": false,
+        });
+        if let Some(obj) = meta.as_object_mut() {
+            if let Some(ref au) = author {
+                obj.insert("author".to_string(), json!(au));
+            }
+            if let Some(ref nn) = nick_name {
+                obj.insert("nick_name".to_string(), json!(nn));
+            }
+        }
+
+        Ok(OpenResponse {
+            locator: safe_locator.clone(),
+            canonical_key: canonicalize_locator(&safe_locator),
+            source: "tikhub-wechat".to_string(),
+            title,
+            tier: EvidenceTier::Primary,
+            read_depth,
+            line_range: Some(range),
+            total_lines: total,
+            content: sliced,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: meta,
+            published_at,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+        })
+    }
 }
 
+fn parse_wechat_timestamp(val: Option<&Value>) -> Option<String> {
+    let val = val?;
+    let epoch_opt = match val {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed.parse::<i64>().ok()
+            } else {
+                return normalize_partial_timestamp(Some(trimmed));
+            }
+        }
+        _ => None,
+    };
+    let epoch = epoch_opt?;
+    if epoch <= 0 {
+        return None;
+    }
+    let dt = if epoch >= 10_000_000_000 {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch)
+    } else {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0)
+    }?;
+    Some(dt.to_rfc3339())
+}
 #[async_trait]
 impl SourceAdapter for TikHubAdapter {
     fn id(&self) -> &str {
@@ -775,6 +1008,11 @@ impl SourceAdapter for TikHubAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        if self.id == "tikhub-wechat" {
+            return Err(anyhow!(
+                "source 'tikhub-wechat' is an open_extractor and does not support search()"
+            ));
+        }
         let resp = run_mcporter_call(self.tool_ref, self.build_args(query))
             .await
             .map_err(|err| self.diagnose_error(&err))?;
@@ -786,6 +1024,15 @@ impl SourceAdapter for TikHubAdapter {
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
+        if self.id == "tikhub-wechat" {
+            let resp = run_mcporter_call(
+                self.tool_ref,
+                json!({ "url": locator, "raw": false }),
+            )
+            .await
+            .map_err(|e| anyhow!("{}", crate::telemetry::sanitize_error_text(&e.to_string())))?;
+            return Self::parse_wechat_open_response(locator, &resp, line_range);
+        }
         if self.id != "tikhub-reddit" {
             return Err(anyhow!(
                 "source '{}' does not implement direct open()",
@@ -1356,5 +1603,120 @@ mod tests {
         assert!(resp.published_at.is_some());
         assert!(resp.updated_at.is_some());
         assert_eq!(resp.metadata["post_id"], "t3_1uvc8w4");
+    }
+
+    #[tokio::test]
+    async fn test_tikhub_wechat_parser_guards_and_catalog_check() {
+        let adapter = TikHubAdapter::wechat();
+        assert_eq!(adapter.id(), "tikhub-wechat");
+        assert_eq!(
+            adapter.tool_ref(),
+            "tikhub-wechat.wechat_mp_v2_fetch_article_detail_h5"
+        );
+        assert!(adapter.search("anything", 3).await.is_err());
+
+        let signed_url = "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&signature=WECHAT_SIG_SECRET&new=1";
+        // 1. Normal data.content dict with content_text
+        let ok_payload = json!({
+            "code": 200,
+            "data": {
+                "has_captcha": false,
+                "content": {
+                    "title": "Sample WeChat Article",
+                    "author": "Author Name",
+                    "nick_name": "Public Account",
+                    "create_timestamp": 1776000000,
+                    "content_text": "Clean extracted body text for verification."
+                }
+            }
+        });
+        let resp = TikHubAdapter::parse_wechat_open_response(signed_url, &ok_payload, None).unwrap();
+        assert_eq!(resp.source, "tikhub-wechat");
+        assert_eq!(resp.title, "Sample WeChat Article");
+        assert!(!resp.locator.contains("WECHAT_SIG_SECRET"));
+        assert!(!resp.metadata.to_string().contains("WECHAT_SIG_SECRET"));
+        assert!(!resp.content.contains("WECHAT_SIG_SECRET"));
+        assert!(resp.content.contains("Account: Public Account"));
+        assert!(resp.content.contains("Author: Author Name"));
+        assert!(resp.content.contains("Clean extracted body text"));
+        assert!(resp.published_at.is_some());
+        assert_eq!(resp.metadata["has_captcha"], false);
+
+        // 2. Fallback to HTML-stripped content_noencode when content_text is absent
+        let html_fallback = json!({
+            "code": 200,
+            "data": {
+                "has_captcha": false,
+                "content": {
+                    "title": "HTML Fallback",
+                    "content_noencode": "<p>First paragraph.</p><script>bad()</script><p>Second paragraph.</p>"
+                }
+            }
+        });
+        let fb_resp =
+            TikHubAdapter::parse_wechat_open_response(signed_url, &html_fallback, None).unwrap();
+        assert!(fb_resp.content.contains("First paragraph."));
+        assert!(fb_resp.content.contains("Second paragraph."));
+        assert!(!fb_resp.content.contains("<p>"));
+        assert!(!fb_resp.content.contains("bad()"));
+
+        // 3. has_captcha == true rejects with CaptchaRequiredError and redacted URL
+        let captcha_payload = json!({
+            "code": 200,
+            "data": {
+                "has_captcha": true,
+                "content": { "title": "Blocked", "content_text": "ignored" }
+            }
+        });
+        let cap_err =
+            TikHubAdapter::parse_wechat_open_response(signed_url, &captcha_payload, None)
+                .unwrap_err();
+        let ce = cap_err
+            .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+            .expect("expected CaptchaRequiredError");
+        assert!(!ce.url.contains("WECHAT_SIG_SECRET"));
+
+        // 4. Missing has_captcha fails closed
+        let missing_cap = json!({
+            "code": 200,
+            "data": { "content": { "title": "No Flag", "content_text": "body" } }
+        });
+        assert!(
+            TikHubAdapter::parse_wechat_open_response(signed_url, &missing_cap, None).is_err()
+        );
+
+        // 5. Verification wall inside returned body (even with has_captcha: false) fails closed
+        let wall_body = json!({
+            "code": 200,
+            "data": {
+                "has_captcha": false,
+                "content": {
+                    "title": "Wall",
+                    "content_text": "当前环境异常，完成验证后即可继续访问"
+                }
+            }
+        });
+        let wall_err =
+            TikHubAdapter::parse_wechat_open_response(signed_url, &wall_body, None).unwrap_err();
+        assert!(wall_err
+            .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+            .is_some());
+
+        // 6. Non-200 code fails closed without leaking raw JSON
+        let bad_code = json!({ "code": 500, "data": { "secret_blob": "RAW_BODY_DO_NOT_LEAK" } });
+        let code_err =
+            TikHubAdapter::parse_wechat_open_response(signed_url, &bad_code, None).unwrap_err();
+        assert!(!code_err.to_string().contains("RAW_BODY_DO_NOT_LEAK"));
+
+        // 7. Offline catalog entry lookup
+        let dir = tempfile::tempdir().unwrap();
+        let cat = dir.path().join("catalog.json");
+        std::fs::write(
+            &cat,
+            json!({ "mcpServers": { "tikhub-wechat": { "command": "npx" } } }).to_string(),
+        )
+        .unwrap();
+        assert!(mcporter_catalog_has_server(&cat, "tikhub-wechat"));
+        assert!(!mcporter_catalog_has_server(&cat, "other-server"));
     }
 }

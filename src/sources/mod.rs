@@ -126,6 +126,7 @@ pub struct SourceRegistry {
     x_public: Arc<x_public::XPublicClient>,
     bilibili_public: Arc<bilibili_public::BilibiliPublicClient>,
     allow_loopback_http: bool,
+    http_stage1_override: Option<String>,
     http: reqwest::Client,
     /// Normalized `disabled_sources`: hard-blocked from routing, explicit sources, and `open`.
     disabled_sources: Vec<String>,
@@ -377,6 +378,7 @@ impl SourceRegistry {
             } else {
                 opencli::OpenCliAdapter::new()
             }),
+            Arc::new(opencli::OpenCliWeixinAdapter::new()),
             Arc::new(opencli::AgentReachAdapter::new()),
             Arc::new(optional_local::SagAdapter::new(secrets.clone())),
             Arc::new(optional_local::HindsightAdapter::new()),
@@ -391,6 +393,9 @@ impl SourceRegistry {
         for a in &adapters {
             by_id.insert(a.id().to_string(), a.clone());
         }
+        // Open-only vertical extractor: registered in `by_id` for `open_local()`, excluded from search descriptors.
+        let wechat_extractor: Arc<dyn SourceAdapter> = Arc::new(mcporter::TikHubAdapter::wechat());
+        by_id.insert(wechat_extractor.id().to_string(), wechat_extractor);
         let initial_dynamic = composio
             .load_cached_snapshot_sync()
             .map(|snap| composio.build_dynamic_adapters_from_snapshot(&snap))
@@ -416,6 +421,7 @@ impl SourceRegistry {
             x_public,
             bilibili_public,
             allow_loopback_http,
+            http_stage1_override: None,
             http,
             disabled_sources: resolved_disabled_sources(),
             runtime: Arc::new(RwLock::new(HashMap::new())),
@@ -718,6 +724,14 @@ impl SourceRegistry {
         self
     }
 
+    /// Test-only loopback base override for Stage 1 HTTP fetches so offline tests can exercise
+    /// host-aware verification-wall detection without external DNS/network calls.
+    pub fn with_http_stage1_override(mut self, base: impl Into<String>) -> Self {
+        self.http_stage1_override = Some(base.into());
+        self.allow_loopback_http = true;
+        self
+    }
+
     pub fn with_adapter(mut self, adapter: Arc<dyn SourceAdapter>) -> Self {
         let id = adapter.id().to_string();
         if let Some(slot) = self.adapters.iter_mut().find(|a| a.id() == id) {
@@ -853,7 +867,12 @@ impl SourceRegistry {
         }
         all_adapters
             .iter()
-            .filter(|a| !self.is_disabled(a.id()))
+            .filter(|a| {
+                !self.is_disabled(a.id())
+                    && a.id() != "tikhub-wechat"
+                    && !(a.id() == "opencli:weixin"
+                        && crate::profile::resolved_obsidian_isolation_enabled())
+            })
             .map(|a| {
                 let default_health = match a.id() {
                     "hithink" => if self.secrets.has_fast(&[hithink::KEY]) {
@@ -1344,6 +1363,101 @@ impl SourceRegistry {
                         }
                     }
                 }
+                "wechat" => {
+                    let tikhub_group_allowed = opts.allowed_groups.as_ref().is_none_or(|ag| {
+                        ag.iter().any(|g| g == "*")
+                            || ag.iter().any(|gid| {
+                                ch_cfg.group_allows_open_route(gid, "tikhub-wechat", &public_locator)
+                            })
+                    });
+                    if opts.allow_paid_extract
+                        && caller_allow_paid
+                        && tikhub_group_allowed
+                        && !self.is_disabled("tikhub-wechat")
+                        && !ch_cfg.is_provider_disabled("tikhub-wechat")
+                        && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-wechat")
+                    {
+                        if let Some(tw) = self.get("tikhub-wechat") {
+                            let t0 = std::time::Instant::now();
+                            match tw.open(&effective_url, line_range).await {
+                                Ok(res) => {
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    let qg = ch_cfg.provider_quota_group("tikhub-wechat");
+                                    if res.metadata.get("has_captcha").and_then(|v| v.as_bool())
+                                        == Some(true)
+                                    {
+                                        crate::health_ledger::record_outcome(
+                                            &self.effective_state_dir(),
+                                            "tikhub-wechat",
+                                            &qg,
+                                            ms,
+                                            false,
+                                            Some("captcha_required"),
+                                        );
+                                        return Err(web_extract::CaptchaRequiredError {
+                                            wall_kind: "wechat_captcha".to_string(),
+                                            url: strip_sensitive_query(&public_locator),
+                                            reason: "tikhub-wechat reported has_captcha=true; aborting without bypass"
+                                                .to_string(),
+                                        }
+                                        .into());
+                                    }
+                                    if let Some(mut ce) = web_extract::detect_verification_wall(
+                                        &res.content,
+                                        &public_locator,
+                                        200,
+                                    ) {
+                                        ce.url = strip_sensitive_query(&ce.url);
+                                        crate::health_ledger::record_outcome(
+                                            &self.effective_state_dir(),
+                                            "tikhub-wechat",
+                                            &qg,
+                                            ms,
+                                            false,
+                                            Some("captcha_required"),
+                                        );
+                                        return Err(ce.into());
+                                    }
+                                    crate::health_ledger::record_outcome(
+                                        &self.effective_state_dir(),
+                                        "tikhub-wechat",
+                                        &qg,
+                                        ms,
+                                        true,
+                                        None,
+                                    );
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    let qg = ch_cfg.provider_quota_group("tikhub-wechat");
+                                    let (_, rc) = crate::telemetry::classify_error(&e.to_string());
+                                    crate::health_ledger::record_outcome(
+                                        &self.effective_state_dir(),
+                                        "tikhub-wechat",
+                                        &qg,
+                                        ms,
+                                        false,
+                                        Some(&rc),
+                                    );
+                                    if e.downcast_ref::<web_extract::CaptchaRequiredError>()
+                                        .is_some()
+                                    {
+                                        return Err(e);
+                                    }
+                                    upstream_errors.push(format!(
+                                        "tikhub-wechat: {}",
+                                        crate::telemetry::sanitize_error_text(&e.to_string())
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 "reddit" => {
                     let reddit_loc = if composio::ComposioRedditAdapter::is_reddit_post_locator(loc)
                     {
@@ -1530,6 +1644,26 @@ impl SourceRegistry {
     }
 
     async fn fetch_stage1_http(&self, url: &str) -> Result<(reqwest::StatusCode, String, String, String)> {
+        if self.allow_loopback_http {
+            if let Some(ref override_base) = self.http_stage1_override {
+                let parsed = url::Url::parse(url)?;
+                let mut target = format!("{}{}", override_base.trim_end_matches('/'), parsed.path());
+                if let Some(q) = parsed.query() {
+                    target.push('?');
+                    target.push_str(q);
+                }
+                let resp = self.http.get(&target).send().await?;
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let raw = resp.text().await.unwrap_or_default();
+                return Ok((status, url.to_string(), ct, raw));
+            }
+        }
         if self.allow_loopback_http && l0::is_loopback_literal(url) {
             let resp = self.http.get(url).send().await?;
             let status = resp.status();
@@ -1664,9 +1798,10 @@ impl SourceRegistry {
                     }
                 } else {
                     // Fail-closed circuit breaker: abort immediately on WeChat / Cloudflare / CAPTCHA walls!
-                    if let Some(captcha_err) =
+                    if let Some(mut captcha_err) =
                         web_extract::detect_verification_wall(&raw, &final_url, status.as_u16())
                     {
+                        captcha_err.url = strip_sensitive_query(&captcha_err.url);
                         return Err(captcha_err.into());
                     }
 
@@ -1881,7 +2016,10 @@ impl SourceRegistry {
         if let Some(fb) = exa_fallback {
             return Ok(fb);
         }
-        Err(anyhow!("failed to fetch primary document at {}", url))
+        Err(anyhow!(
+            "failed to fetch primary document at {}",
+            strip_sensitive_query(url)
+        ))
     }
 }
 

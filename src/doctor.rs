@@ -138,12 +138,14 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         academic_h,
         packages_h,
         opencli_h,
+        opencli_weixin_h,
         agent_reach_h,
         sag_h,
         hindsight_h,
         x_public_h,
         bilibili_public_h,
         webxtract_h,
+        tikhub_wechat_h,
         composio_h,
         monid_h,
         mcporter_h,
@@ -166,12 +168,14 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         gated(d, "academic", "primary_source", probe_academic(live, &client)),
         gated(d, "packages", "primary_source", probe_packages(live, &client)),
         gated(d, "opencli", "primary_source", probe_opencli(live)),
+        gated(d, "opencli:weixin", "primary_source", probe_opencli_weixin()),
         gated(d, "agent_reach", "primary_source", probe_agent_reach(live)),
         gated(d, "sag", "optional_local", probe_sag(live, &secrets, &lan_client)),
         gated(d, "hindsight", "optional_local", probe_hindsight(live, &lan_client)),
         gated(d, "x_public", "open_extractor", probe_x_public(live, &client)),
         gated(d, "bilibili_public", "open_extractor", probe_bilibili_public(live, &client)),
         gated(d, "webxtract", "open_extractor", probe_webxtract()),
+        gated(d, "tikhub-wechat", "open_extractor", probe_tikhub_wechat()),
         // A family with any disabled member is probed offline only (no network); disabled IDs are
         // then reported as disabled below.
         probe_composio(live && !is_source_family_disabled_in(d, "composio"), &secrets),
@@ -207,12 +211,14 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         academic_h,
         packages_h,
         opencli_h,
+        opencli_weixin_h,
         agent_reach_h,
         sag_h,
         hindsight_h,
         x_public_h,
         bilibili_public_h,
         webxtract_h,
+        tikhub_wechat_h,
     ];
     channels.extend(composio_h);
     channels.extend(monid_h);
@@ -2339,11 +2345,23 @@ async fn probe_opencli(live: bool) -> ChannelHealth {
             status: HealthStatus::MissingConfig,
             latency_ms: None,
             endpoint: Some("opencli".to_string()),
-            models: vec![],
-            detail: "opencli binary not found on PATH".to_string(),
+            models: vec!["tier_a:public_http".into()],
+            detail: "opencli binary not found on PATH (Tier A public HTTP)".to_string(),
         };
     };
     let bin = bin_path.to_string_lossy().to_string();
+    let tier_a_models = vec![
+        "tier_a:public_http".into(),
+        "hackernews".into(),
+        "v2ex".into(),
+        "wikipedia".into(),
+        "arxiv".into(),
+        "stackoverflow".into(),
+        "crates".into(),
+        "npm".into(),
+        "substack".into(),
+        "bluesky".into(),
+    ];
     if !live {
         return ChannelHealth {
             id: "opencli".to_string(),
@@ -2351,8 +2369,8 @@ async fn probe_opencli(live: bool) -> ChannelHealth {
             status: HealthStatus::Ok,
             latency_ms: None,
             endpoint: Some(bin),
-            models: vec!["public-first".into()],
-            detail: "opencli binary present (public-first + WRR_OPENCLI_REMOTE_SSH fallback)".to_string(),
+            models: tier_a_models,
+            detail: "opencli Tier A anonymous public HTTP adapters ready (browser=false; Tier C blocked)".to_string(),
         };
     }
     let t0 = Instant::now();
@@ -2366,8 +2384,8 @@ async fn probe_opencli(live: bool) -> ChannelHealth {
             status: HealthStatus::Ok,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
             endpoint: Some(bin),
-            models: vec!["hackernews".into(), "v2ex".into()],
-            detail: "opencli public-first probe ok (hackernews top)".to_string(),
+            models: tier_a_models,
+            detail: "opencli Tier A public HTTP probe ok (hackernews top, browser=false)".to_string(),
         },
         _ => ChannelHealth {
             id: "opencli".to_string(),
@@ -2375,9 +2393,93 @@ async fn probe_opencli(live: bool) -> ChannelHealth {
             status: HealthStatus::Degraded,
             latency_ms: Some(t0.elapsed().as_millis() as u64),
             endpoint: Some(bin),
-            models: vec![],
-            detail: "opencli probe failed or timed out".to_string(),
+            models: vec!["tier_a:public_http".into()],
+            detail: "opencli Tier A probe failed or timed out".to_string(),
         },
+    }
+}
+
+/// Offline readiness check for Tier B `opencli:weixin` (zero browser launch during doctor).
+async fn probe_opencli_weixin() -> ChannelHealth {
+    if resolved_obsidian_isolation_enabled() {
+        return ChannelHealth {
+            id: "opencli:weixin".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::Disabled,
+            latency_ms: None,
+            endpoint: Some("opencli weixin search".to_string()),
+            models: vec!["tier_b:public_browser".into(), "weixin:search".into()],
+            detail: "Tier B public browser adapter hard-blocked in isolated profile".to_string(),
+        };
+    }
+    let Some(bin_path) = resolve_binary("opencli") else {
+        return ChannelHealth {
+            id: "opencli:weixin".to_string(),
+            category: "primary_source".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some("opencli weixin search".to_string()),
+            models: vec!["tier_b:public_browser".into()],
+            detail: "opencli binary not found on PATH (Tier B public browser)".to_string(),
+        };
+    };
+    ChannelHealth {
+        id: "opencli:weixin".to_string(),
+        category: "primary_source".to_string(),
+        status: HealthStatus::Ok,
+        latency_ms: Some(0),
+        endpoint: Some(bin_path.to_string_lossy().to_string()),
+        models: vec!["tier_b:public_browser".into(), "weixin:search".into()],
+        detail: "Tier B public browser adapter ready (weixin search --site-session ephemeral; zero live browser probe; weixin download excluded)".to_string(),
+    }
+}
+
+/// Offline readiness check for paid `tikhub-wechat` extractor (zero paid probes even under `--live`).
+async fn probe_tikhub_wechat() -> ChannelHealth {
+    let catalog_path = resolved_mcporter_catalog_path();
+    let catalog_str = catalog_path.to_string_lossy().to_string();
+    if resolve_binary("mcporter").is_none() {
+        return ChannelHealth {
+            id: "tikhub-wechat".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "mcporter binary not found on PATH (offline check; zero paid probes)".to_string(),
+        };
+    }
+    if !catalog_path.is_file() {
+        return ChannelHealth {
+            id: "tikhub-wechat".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "mcporter catalog.json missing (offline check; zero paid probes)".to_string(),
+        };
+    }
+    if crate::sources::mcporter::mcporter_catalog_has_server(&catalog_path, "tikhub-wechat") {
+        ChannelHealth {
+            id: "tikhub-wechat".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(0),
+            endpoint: Some(catalog_str),
+            models: vec!["wechat_mp_v2_fetch_article_detail_h5".into()],
+            detail: "mcporter catalog entry present (offline check; paid, requires --allow-paid-extract; zero paid probes)".to_string(),
+        }
+    } else {
+        ChannelHealth {
+            id: "tikhub-wechat".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: Some(0),
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "tikhub-wechat entry absent from mcporter catalog (offline check; zero paid probes)".to_string(),
+        }
     }
 }
 

@@ -504,6 +504,9 @@ impl RemoteHubClient {
         if let Some(ref extractor) = opts.extractor {
             body_obj.insert("extractor".to_string(), json!(extractor));
         }
+        if opts.allow_paid_extract {
+            body_obj.insert("allow_paid_extract".to_string(), json!(true));
+        }
         if opts.allow_paid_monid {
             body_obj.insert("allow_paid_monid".to_string(), json!(true));
             body_obj.insert("max_monid_usd".to_string(), json!(opts.max_monid_usd));

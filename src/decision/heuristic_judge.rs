@@ -272,7 +272,16 @@ impl DecisionJudge for HeuristicJudge {
         {
             push_unique(&mut selected, "packages");
         }
-        if (combined.contains("hackernews") || combined.contains("hacker news") || combined.contains("v2ex"))
+        if (combined.contains("hackernews")
+            || combined.contains("hacker news")
+            || combined.contains("v2ex")
+            || combined.contains("stackoverflow")
+            || combined.contains("stack overflow")
+            || combined.contains("substack")
+            || combined.contains("bluesky")
+            || combined.contains("bsky")
+            || combined.contains("wikipedia")
+            || combined.contains("维基"))
             && has("opencli")
         {
             push_unique(&mut selected, "opencli");
@@ -350,6 +359,19 @@ impl DecisionJudge for HeuristicJudge {
             matched_social_platform = true;
             if has("tikhub-zhihu") {
                 push_unique(&mut selected, "tikhub-zhihu");
+            }
+        }
+        if combined.contains("微信公众号")
+            || combined.contains("公众号")
+            || combined.contains("搜狗微信")
+            || combined.contains("mp.weixin.qq.com")
+            || combined.contains("微信")
+            || combined.contains("wechat")
+            || combined.contains("weixin")
+        {
+            matched_social_platform = true;
+            if has("opencli:weixin") {
+                push_unique(&mut selected, "opencli:weixin");
             }
         }
         if combined.contains("bilibili") || combined.contains("b站") || combined.contains("up主") {

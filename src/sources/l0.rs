@@ -1119,6 +1119,9 @@ fn normalize_wechat(parsed: &Url) -> Result<(String, String, String, String), L0
     let mut idx: Option<String> = None;
     let mut sn: Option<String> = None;
     let mut chksm: Option<String> = None;
+    let mut sogou_src: Option<String> = None;
+    let mut sogou_timestamp: Option<String> = None;
+    let mut sogou_signature: Option<String> = None;
     for (k, v) in parsed.query_pairs() {
         let val = v.into_owned();
         if val.is_empty() {
@@ -1130,38 +1133,95 @@ fn normalize_wechat(parsed: &Url) -> Result<(String, String, String, String), L0
             "idx" if idx.is_none() => idx = Some(val),
             "sn" if sn.is_none() => sn = Some(val),
             "chksm" if chksm.is_none() => chksm = Some(val),
+            "src" if sogou_src.is_none() => sogou_src = Some(val),
+            "timestamp" if sogou_timestamp.is_none() => sogou_timestamp = Some(val),
+            "signature" if sogou_signature.is_none() => sogou_signature = Some(val),
             _ => {}
         }
     }
-    let (Some(biz), Some(mid), Some(idx)) = (biz, mid, idx) else {
-        return Err(L0Error::NoContentId {
-            source_id: "wechat".into(),
-            message: "公众号 link must identify /s/ARTICLE or __biz, mid, and idx".into(),
-        });
-    };
-    if !mid.bytes().all(|b| b.is_ascii_digit()) || !idx.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(L0Error::NoContentId {
-            source_id: "wechat".into(),
-            message: "公众号 mid and idx must be numeric".into(),
-        });
+    if let (Some(biz), Some(mid), Some(idx)) = (biz, mid, idx) {
+        if !mid.bytes().all(|b| b.is_ascii_digit()) || !idx.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(L0Error::NoContentId {
+                source_id: "wechat".into(),
+                message: "公众号 mid and idx must be numeric".into(),
+            });
+        }
+        let canonical = format!(
+            "https://mp.weixin.qq.com/s?{}",
+            encode_query_pairs(&[("__biz", &biz), ("mid", &mid), ("idx", &idx)])
+        );
+        let mut fetch_pairs: Vec<(&str, &str)> = vec![("__biz", &biz), ("mid", &mid), ("idx", &idx)];
+        if let Some(ref sn_val) = sn {
+            fetch_pairs.push(("sn", sn_val));
+        }
+        if let Some(ref chksm_val) = chksm {
+            fetch_pairs.push(("chksm", chksm_val));
+        }
+        let fetch_url = format!(
+            "https://mp.weixin.qq.com/s?{}",
+            encode_query_pairs(&fetch_pairs)
+        );
+        let cid = format!("{}:{}:{}", biz, mid, idx);
+        return Ok((cid, canonical, fetch_url, "article".into()));
     }
-    let canonical = format!(
-        "https://mp.weixin.qq.com/s?{}",
-        encode_query_pairs(&[("__biz", &biz), ("mid", &mid), ("idx", &idx)])
-    );
-    let mut fetch_pairs: Vec<(&str, &str)> = vec![("__biz", &biz), ("mid", &mid), ("idx", &idx)];
-    if let Some(ref sn_val) = sn {
-        fetch_pairs.push(("sn", sn_val));
+    if sogou_src.as_deref() == Some("11") {
+        let Some(timestamp) = sogou_timestamp
+            .filter(|ts| !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            return Err(L0Error::NoContentId {
+                source_id: "wechat".into(),
+                message: "公众号 Sogou link must include src=11, numeric timestamp, and signature"
+                    .into(),
+            });
+        };
+        let Some(sig) = sogou_signature.filter(|s| !s.is_empty()) else {
+            return Err(L0Error::NoContentId {
+                source_id: "wechat".into(),
+                message: "公众号 Sogou link must include src=11, numeric timestamp, and signature"
+                    .into(),
+            });
+        };
+        let mut fetch_owned: Vec<(String, String)> = Vec::new();
+        let mut canonical_owned: Vec<(String, String)> = Vec::new();
+        for (k, v) in parsed.query_pairs() {
+            let key = k.into_owned();
+            if key.is_empty() {
+                continue;
+            }
+            let kl = key.to_ascii_lowercase();
+            if kl.starts_with("utm_") || TRACKING_PARAMS.contains(&kl.as_str()) {
+                continue;
+            }
+            let val = v.into_owned();
+            fetch_owned.push((key.clone(), val.clone()));
+            if !SENSITIVE_PARAMS.contains(&kl.as_str()) {
+                canonical_owned.push((key, val));
+            }
+        }
+        let fetch_pairs: Vec<(&str, &str)> = fetch_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let canonical_pairs: Vec<(&str, &str)> = canonical_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let fetch_url = format!(
+            "https://mp.weixin.qq.com/s?{}",
+            encode_query_pairs(&fetch_pairs)
+        );
+        let canonical_url = format!(
+            "https://mp.weixin.qq.com/s?{}",
+            encode_query_pairs(&canonical_pairs)
+        );
+        let sig_hash = &crate::channels::sha256_hex(sig.as_bytes())[..16];
+        let cid = format!("sogou:11:{}:{}", timestamp, sig_hash);
+        return Ok((cid, canonical_url, fetch_url, "article".into()));
     }
-    if let Some(ref chksm_val) = chksm {
-        fetch_pairs.push(("chksm", chksm_val));
-    }
-    let fetch_url = format!(
-        "https://mp.weixin.qq.com/s?{}",
-        encode_query_pairs(&fetch_pairs)
-    );
-    let cid = format!("{}:{}:{}", biz, mid, idx);
-    Ok((cid, canonical, fetch_url, "article".into()))
+    Err(L0Error::NoContentId {
+        source_id: "wechat".into(),
+        message: "公众号 link must identify /s/ARTICLE or __biz, mid, and idx".into(),
+    })
 }
 
 fn normalize_zhihu(parsed: &Url) -> Result<(String, String, String, String), L0Error> {
@@ -2622,5 +2682,57 @@ mod tests {
             source_id: "x".into(),
             message: "none".into(),
         })));
+    }
+
+    #[tokio::test]
+    async fn test_wechat_sogou_temporary_signed_link_normalization_and_redaction() {
+        let https_url = "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&ver=6635&signature=FAKE_SIG_SECRET_XYZ&new=1&utm_source=sogou#rd";
+        let rec = recognize_url_with_resolver(https_url, false, no_network)
+            .await
+            .unwrap();
+        assert_eq!(rec.source_id, "wechat");
+        assert_eq!(rec.content_kind, "article");
+        assert!(rec.has_sensitive_params);
+        assert!(rec.canonical_id.starts_with("sogou:11:1776000000:"));
+        assert!(!rec.canonical_id.contains("FAKE_SIG_SECRET_XYZ"));
+        assert!(!rec.canonical_url.contains("signature="));
+        assert!(!rec.canonical_url.contains("FAKE_SIG_SECRET_XYZ"));
+        assert!(!rec.canonical_url.contains("utm_source"));
+        assert!(rec.canonical_url.contains("src=11"));
+        assert!(rec.canonical_url.contains("timestamp=1776000000"));
+        assert!(rec.canonical_url.contains("new=1"));
+        assert!(rec.fetch_url.contains("signature=FAKE_SIG_SECRET_XYZ"));
+        assert!(!rec.fetch_url.contains("utm_source"));
+        let disk_meta = rec.to_metadata_json(false).to_string();
+        assert!(!disk_meta.contains("FAKE_SIG_SECRET_XYZ"));
+        assert!(!disk_meta.contains("signature="));
+        let mem_meta = rec.to_metadata_json(true);
+        assert!(mem_meta["fetch_url"]
+            .as_str()
+            .unwrap()
+            .contains("signature=FAKE_SIG_SECRET_XYZ"));
+
+        let http_url =
+            "http://mp.weixin.qq.com/s?new=1&signature=HTTP_SIG_987&timestamp=1776000001&src=11";
+        let rec_http = recognize_url_with_resolver(http_url, false, no_network)
+            .await
+            .unwrap();
+        assert_eq!(rec_http.source_id, "wechat");
+        assert!(rec_http.has_sensitive_params);
+        assert!(rec_http.fetch_url.starts_with("https://mp.weixin.qq.com/s?"));
+        assert!(rec_http.fetch_url.contains("signature=HTTP_SIG_987"));
+        assert!(!rec_http.canonical_url.contains("HTTP_SIG_987"));
+
+        for invalid in [
+            "https://mp.weixin.qq.com/s?src=11&timestamp=notnumeric&signature=LEAK_ME&new=1",
+            "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&new=1",
+            "https://mp.weixin.qq.com/s?src=11&signature=LEAK_ME&new=1",
+        ] {
+            let err = recognize_url_with_resolver(invalid, false, no_network)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, L0Error::NoContentId { .. }), "url={invalid}");
+            assert!(!err.to_string().contains("LEAK_ME"));
+        }
     }
 }

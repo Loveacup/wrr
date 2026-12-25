@@ -1,13 +1,453 @@
 use super::{slice_lines, SourceAdapter};
-use crate::profile::{resolve_binary_or_name, resolved_opencli_remote_ssh};
+use crate::profile::{resolve_binary_or_name, resolved_opencli_remote_ssh, ProfileConfig};
 use crate::secrets::sanitize_child_env;
+use crate::sources::web_extract::CaptchaRequiredError;
 use crate::types::{
-    canonicalize_locator, now_rfc3339, EvidenceItem, EvidenceTier, OpenResponse, ReadDepth,
+    canonicalize_locator, normalize_partial_timestamp, now_rfc3339, strip_sensitive_query,
+    url_has_sensitive_params, EvidenceItem, EvidenceTier, OpenResponse, ReadDepth,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::process::Command;
+
+/// Compile-time security tier for OpenCLI site commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenCliTier {
+    /// Tier A: Anonymous public HTTP adapters (`browser: false`).
+    PublicHttp,
+    /// Tier B: Non-login public browser-backed adapters (`browser: true`, ephemeral session).
+    PublicBrowser,
+    /// Tier C: Personal cookie / login-required / write / download adapters — hard-rejected.
+    PersonalCookie,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenCliCommandSpec {
+    pub site: &'static str,
+    pub command: &'static str,
+    pub tier: OpenCliTier,
+    pub browser: bool,
+}
+
+/// Compile-time allowlist for Tier A anonymous public HTTP search adapters (`browser: false`).
+pub const TIER_A_PUBLIC_HTTP_ALLOWLIST: &[OpenCliCommandSpec] = &[
+    OpenCliCommandSpec {
+        site: "hackernews",
+        command: "top",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "hackernews",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "v2ex",
+        command: "hot",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "wikipedia",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "arxiv",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "stackoverflow",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "crates",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "npm",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "substack",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+    OpenCliCommandSpec {
+        site: "bluesky",
+        command: "search",
+        tier: OpenCliTier::PublicHttp,
+        browser: false,
+    },
+];
+
+/// Compile-time allowlist for Tier B public non-login browser adapters (`browser: true`).
+/// `weixin download` is intentionally excluded from WRR.
+pub const TIER_B_PUBLIC_BROWSER_ALLOWLIST: &[OpenCliCommandSpec] = &[OpenCliCommandSpec {
+    site: "weixin",
+    command: "search",
+    tier: OpenCliTier::PublicBrowser,
+    browser: true,
+}];
+
+/// Default-deny classifier: anything outside Tier A and Tier B is classified as Tier C (`PersonalCookie`).
+pub fn classify_opencli_command(site: &str, command: &str) -> OpenCliTier {
+    let s = site.trim().to_ascii_lowercase();
+    let c = command.trim().to_ascii_lowercase();
+    if TIER_A_PUBLIC_HTTP_ALLOWLIST
+        .iter()
+        .any(|spec| spec.site == s && spec.command == c)
+    {
+        return OpenCliTier::PublicHttp;
+    }
+    if TIER_B_PUBLIC_BROWSER_ALLOWLIST
+        .iter()
+        .any(|spec| spec.site == s && spec.command == c)
+    {
+        return OpenCliTier::PublicBrowser;
+    }
+    OpenCliTier::PersonalCookie
+}
+
+/// Validates that `(site, command)` belongs strictly to Tier A (`PublicHttp`, `browser: false`).
+pub fn validate_opencli_tier_a(site: &str, command: &str) -> Result<OpenCliCommandSpec> {
+    let s = site.trim().to_ascii_lowercase();
+    let c = command.trim().to_ascii_lowercase();
+    if let Some(spec) = TIER_A_PUBLIC_HTTP_ALLOWLIST
+        .iter()
+        .find(|spec| spec.site == s && spec.command == c)
+    {
+        return Ok(*spec);
+    }
+    match classify_opencli_command(&s, &c) {
+        OpenCliTier::PublicBrowser => Err(anyhow!(
+            "opencli tier policy rejected '{s} {c}': Tier B browser adapter is not allowed in Tier A search"
+        )),
+        OpenCliTier::PersonalCookie => Err(anyhow!(
+            "opencli tier policy rejected '{s} {c}': Tier C personal/login-required or unallowlisted command"
+        )),
+        OpenCliTier::PublicHttp => unreachable!(),
+    }
+}
+
+/// Validates that `(site, command)` belongs strictly to Tier B (`PublicBrowser`) AND that the
+/// caller's profile is NOT isolated (isolated profiles must never touch the host browser session).
+pub fn validate_opencli_tier_b(
+    site: &str,
+    command: &str,
+    profile: &ProfileConfig,
+) -> Result<OpenCliCommandSpec> {
+    if profile.is_isolated() {
+        return Err(anyhow!(
+            "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles"
+        ));
+    }
+    let s = site.trim().to_ascii_lowercase();
+    let c = command.trim().to_ascii_lowercase();
+    if let Some(spec) = TIER_B_PUBLIC_BROWSER_ALLOWLIST
+        .iter()
+        .find(|spec| spec.site == s && spec.command == c)
+    {
+        return Ok(*spec);
+    }
+    Err(anyhow!(
+        "opencli tier policy rejected '{s} {c}': command is not in Tier B public browser allowlist"
+    ))
+}
+
+fn strip_routing_prefix_tokens(query: &str, remove_phrases: &[&str]) -> String {
+    let mut cleaned = query.trim().to_string();
+    for phrase in remove_phrases {
+        let low = cleaned.to_ascii_lowercase();
+        let needle = phrase.to_ascii_lowercase();
+        if let Some(pos) = low.find(&needle) {
+            // Only strip complete prefix/token occurrences for ASCII phrases, or exact matches for CJK.
+            let end = pos + needle.len();
+            let is_cjk = !needle.is_ascii();
+            let left_ok = is_cjk
+                || pos == 0
+                || !cleaned.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let right_ok = is_cjk
+                || end >= cleaned.len()
+                || !cleaned.as_bytes()[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                let mut next = String::with_capacity(cleaned.len());
+                next.push_str(&cleaned[..pos]);
+                next.push(' ');
+                next.push_str(&cleaned[end..]);
+                cleaned = next;
+            }
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| matches!(c, ':' | ',' | ';' | '：' | '，'));
+    if trimmed.trim().is_empty() {
+        query.trim().to_string()
+    } else {
+        trimmed.trim().to_string()
+    }
+}
+
+/// Routes a query to one of the compile-time allowlisted Tier A (`PublicHttp`) OpenCLI commands.
+pub fn select_tier_a_opencli_command(
+    query: &str,
+    max_results: usize,
+) -> (&'static str, &'static str, Vec<String>) {
+    let trimmed = query.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let limit_s = max_results.clamp(1, 8).to_string();
+    let has_word = |w: &str| {
+        low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .any(|tok| tok == w)
+    };
+
+    if has_word("v2ex") {
+        return ("v2ex", "hot", vec!["--limit".into(), limit_s]);
+    }
+    if low.contains("维基") || has_word("wikipedia") || has_word("wiki") {
+        let q = strip_routing_prefix_tokens(trimmed, &["wikipedia", "wiki", "维基百科", "维基"]);
+        let lang = if q.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+            "zh"
+        } else {
+            "en"
+        };
+        return (
+            "wikipedia",
+            "search",
+            vec![q, "--limit".into(), limit_s, "--lang".into(), lang.into()],
+        );
+    }
+    if low.contains("论文") || has_word("arxiv") || has_word("paper") || has_word("papers") {
+        let q = strip_routing_prefix_tokens(trimmed, &["arxiv", "papers", "paper", "论文"]);
+        return ("arxiv", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if low.contains("stack overflow") || has_word("stackoverflow") {
+        let q = strip_routing_prefix_tokens(trimmed, &["stackoverflow", "stack overflow"]);
+        return ("stackoverflow", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if low.contains("crates.io") || low.contains("crate:") || has_word("crates") {
+        let q = strip_routing_prefix_tokens(trimmed, &["crates.io", "crates", "crate:"]);
+        return ("crates", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if has_word("npm") || has_word("npmjs") {
+        let q = strip_routing_prefix_tokens(trimmed, &["npmjs", "npm"]);
+        return ("npm", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if has_word("substack") || has_word("newsletter") {
+        let q = strip_routing_prefix_tokens(trimmed, &["substack", "newsletter"]);
+        return ("substack", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if has_word("bluesky") || has_word("bsky") {
+        let q = strip_routing_prefix_tokens(trimmed, &["bluesky", "bsky"]);
+        return ("bluesky", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if low.contains("hacker news") || has_word("hackernews") || has_word("hn") {
+        let q = strip_routing_prefix_tokens(trimmed, &["hackernews", "hacker news", "hn"]);
+        if has_word("top")
+            || q.eq_ignore_ascii_case("hackernews")
+            || q.eq_ignore_ascii_case("hacker news")
+            || q.eq_ignore_ascii_case("hn")
+        {
+            return ("hackernews", "top", vec!["--limit".into(), "15".into()]);
+        }
+        return ("hackernews", "search", vec![q, "--limit".into(), limit_s]);
+    }
+    if has_word("top") || has_word("hot") {
+        return ("hackernews", "top", vec!["--limit".into(), "15".into()]);
+    }
+    ("hackernews", "search", vec![trimmed.to_string(), "--limit".into(), limit_s])
+}
+
+fn entry_url_for_tier_a(site: &str, entry: &Value) -> String {
+    if let Some(u) = entry
+        .get("url")
+        .or_else(|| entry.get("link"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return u.to_string();
+    }
+    match site {
+        "hackernews" => entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://news.ycombinator.com/item?id={}", id))
+            .unwrap_or_default(),
+        "v2ex" => entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://www.v2ex.com/t/{}", id))
+            .unwrap_or_default(),
+        "arxiv" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                if id.starts_with("http://") || id.starts_with("https://") {
+                    id.to_string()
+                } else {
+                    format!("https://arxiv.org/abs/{}", id)
+                }
+            })
+            .unwrap_or_default(),
+        "stackoverflow" => entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://stackoverflow.com/questions/{}", id))
+            .unwrap_or_default(),
+        "crates" => entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("https://crates.io/crates/{}", name))
+            .unwrap_or_default(),
+        "npm" => entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("https://www.npmjs.com/package/{}", name))
+            .unwrap_or_default(),
+        "bluesky" => entry
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|handle| format!("https://bsky.app/profile/{}", handle.trim_start_matches('@')))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Parses structured JSON output from any Tier A OpenCLI adapter into primary `EvidenceItem`s.
+pub fn parse_opencli_tier_a_items(
+    site: &str,
+    command: &str,
+    query: &str,
+    val: &Value,
+    max_results: usize,
+) -> Vec<EvidenceItem> {
+    let data = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let low = query.to_ascii_lowercase();
+    let q_tokens: Vec<String> = low
+        .split_whitespace()
+        .filter(|w| w.len() >= 3)
+        .map(String::from)
+        .collect();
+    let is_feed = command == "top" || command == "hot";
+
+    let mut matched = Vec::new();
+    let mut fallback = Vec::new();
+    for entry in data {
+        let title = entry
+            .get("title")
+            .or_else(|| entry.get("name"))
+            .or_else(|| entry.get("handle"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let url = entry_url_for_tier_a(site, &entry);
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        let score = entry.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
+        let comments = entry
+            .get("comments")
+            .or_else(|| entry.get("replies"))
+            .or_else(|| entry.get("answers"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let author = entry
+            .get("author")
+            .or_else(|| entry.get("authors"))
+            .or_else(|| entry.get("publisher"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let desc = entry
+            .get("snippet")
+            .or_else(|| entry.get("description"))
+            .or_else(|| entry.get("summary"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let snippet = if let Some(d) = desc {
+            d.chars().take(420).collect::<String>()
+        } else {
+            format!(
+                "{} (score={}, comments={}, author={})",
+                title, score, comments, author
+            )
+        };
+        let mut item = EvidenceItem::new(
+            "opencli",
+            &url,
+            title,
+            snippet,
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        );
+        item.published_at = entry
+            .get("published")
+            .or_else(|| entry.get("date"))
+            .or_else(|| entry.get("updated"))
+            .or_else(|| entry.get("creation_date"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_partial_timestamp(Some(s)));
+        item.metadata = json!({
+            "adapter": "opencli",
+            "tier": "tier_a_public_http",
+            "site": site,
+            "command": command,
+            "score": score,
+            "comments": comments,
+            "author": author
+        });
+        if is_feed {
+            let title_low = title.to_ascii_lowercase();
+            if !q_tokens.is_empty() && q_tokens.iter().any(|t| title_low.contains(t)) {
+                matched.push(item);
+            } else {
+                fallback.push(item);
+            }
+        } else {
+            matched.push(item);
+        }
+    }
+    let mut items = matched;
+    if is_feed
+        && items.is_empty()
+        && (low.contains("hackernews")
+            || low.contains("hn")
+            || low.contains("v2ex")
+            || low.contains("top")
+            || low.contains("hot"))
+    {
+        items.extend(fallback);
+    }
+    items.truncate(max_results);
+    items
+}
 
 /// Extracts the first JSON object/array from CLI stdout (ignoring trailing update notices).
 pub fn parse_first_json_value(stdout: &str) -> Result<Value> {
@@ -61,8 +501,57 @@ impl OpenCliAdapter {
         }
     }
 
+    pub fn with_bin(bin: impl Into<String>) -> Self {
+        Self {
+            opencli_bin: bin.into(),
+            remote_ssh: None,
+        }
+    }
+
     pub(super) fn local_only() -> Self {
         Self { opencli_bin: resolve_binary_or_name("opencli"), remote_ssh: None }
+    }
+
+    /// Executes a compile-time allowlisted Tier A (`PublicHttp`, `browser: false`) command.
+    /// Rejects Tier B and Tier C commands before spawning any subprocess and never uses personal SSH fallback.
+    pub async fn run_opencli_tier_a_json(
+        &self,
+        site: &str,
+        command: &str,
+        extra_args: &[&str],
+    ) -> Result<Value> {
+        validate_opencli_tier_a(site, command)?;
+        let mut full_args: Vec<&str> = Vec::with_capacity(extra_args.len() + 4);
+        full_args.push(site);
+        full_args.push(command);
+        full_args.extend_from_slice(extra_args);
+        if !full_args.contains(&"-f") && !full_args.contains(&"--format") {
+            full_args.push("-f");
+            full_args.push("json");
+        }
+        let mut cmd = Command::new(&self.opencli_bin);
+        sanitize_child_env(&mut cmd);
+        cmd.args(&full_args);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| anyhow!("opencli timed out"))?
+            .context("failed to execute opencli")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            let val = parse_first_json_value(&stdout)?;
+            if val.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+                return Ok(val);
+            }
+        }
+        let detail = extract_cli_error_detail(&stdout, &stderr);
+        Err(anyhow!(
+            "opencli {} {} failed (rc={:?}): {}",
+            site,
+            command,
+            out.status.code(),
+            crate::telemetry::sanitize_error_text(&detail)
+        ))
     }
     pub async fn run_opencli_json(&self, args: &[&str]) -> Result<Value> {
         let mut full_args: Vec<&str> = args.to_vec();
@@ -136,87 +625,295 @@ impl SourceAdapter for OpenCliAdapter {
     }
 
     fn display_name(&self) -> &str {
-        "OpenCLI Public Site Adapters (HackerNews / V2EX / cross-device SSH fallback)"
+        "OpenCLI Tier A Public HTTP Adapters (HN / V2EX / Wikipedia / arXiv / SO / crates / npm / Substack / Bluesky)"
     }
 
     fn dialect_hint(&self) -> &str {
-        "Public-first non-interactive site adapters via opencli (e.g. Hacker News top/discussions, V2EX hot) with cross-device WRR_OPENCLI_REMOTE_SSH fallback for login-gated sessions."
+        "Anonymous Tier A public HTTP search adapters (browser: false) via compile-time allowlist: hackernews, v2ex, wikipedia, arxiv, stackoverflow, crates, npm, substack, bluesky."
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        let limit_s = max_results.clamp(1, 8).to_string();
-        let low = query.to_ascii_lowercase();
-        let val = if low.contains("v2ex") {
-            self.run_opencli_json(&["v2ex", "hot", "--limit", &limit_s])
-                .await?
-        } else {
-            // Public-first Hacker News top stories (filtered by query tokens when possible)
-            self.run_opencli_json(&["hackernews", "top", "--limit", "15"])
-                .await?
+        let (site, command, args) = select_tier_a_opencli_command(query, max_results);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let val = self.run_opencli_tier_a_json(site, command, &arg_refs).await?;
+        Ok(parse_opencli_tier_a_items(
+            site,
+            command,
+            query,
+            &val,
+            max_results,
+        ))
+    }
+}
+
+/// Detects Sogou WeChat verification / anti-spider / CAPTCHA output fail-closed.
+pub fn detect_sogou_weixin_block(stdout: &str, stderr: &str) -> Option<CaptchaRequiredError> {
+    let combined = format!("{}\n{}", stderr, stdout);
+    let low = combined.to_ascii_lowercase();
+    const BLOCK_ASCII: &[&str] = &[
+        "antispider",
+        "sogou.com/antispider",
+        "wappoc_appmsgcaptcha",
+        "secitptpage/verify",
+        "seccode",
+        "verifycode",
+        "captcha_required",
+        "risk_control",
+        "captcha",
+    ];
+    const BLOCK_CJK: &[&str] = &[
+        "请输入验证码",
+        "验证码",
+        "访问过于频繁",
+        "您的访问过于频繁",
+        "异常访问",
+        "当前环境异常",
+        "环境异常",
+        "完成验证后即可继续访问",
+        "人机验证",
+        "安全验证",
+    ];
+    let hit = BLOCK_ASCII
+        .iter()
+        .copied()
+        .find(|m| low.contains(m))
+        .or_else(|| BLOCK_CJK.iter().copied().find(|m| combined.contains(m)))?;
+    Some(CaptchaRequiredError {
+        wall_kind: "sogou_weixin_captcha".to_string(),
+        url: "https://weixin.sogou.com/".to_string(),
+        reason: format!(
+            "Sogou WeChat search blocked by verification wall ({}); aborting without bypass",
+            hit
+        ),
+    })
+}
+
+fn item_shows_sogou_block(url: &str, title: &str, summary: &str) -> Option<CaptchaRequiredError> {
+    let low_url = url.to_ascii_lowercase();
+    const URL_MARKERS: &[&str] = &[
+        "antispider",
+        "seccode",
+        "verifycode",
+        "wappoc_appmsgcaptcha",
+        "secitptpage/verify",
+        "captcha",
+    ];
+    if let Some(m) = URL_MARKERS.iter().copied().find(|m| low_url.contains(m)) {
+        return Some(CaptchaRequiredError {
+            wall_kind: "sogou_weixin_captcha".to_string(),
+            url: strip_sensitive_query(url),
+            reason: format!(
+                "Sogou WeChat result redirected to verification wall ({}); aborting without bypass",
+                m
+            ),
+        });
+    }
+    let text = format!("{}\n{}", title, summary);
+    const TEXT_MARKERS: &[&str] = &[
+        "请输入验证码",
+        "访问过于频繁",
+        "您的访问过于频繁",
+        "异常访问",
+        "当前环境异常",
+        "完成验证后即可继续访问",
+        "人机验证",
+        "安全验证",
+    ];
+    if let Some(m) = TEXT_MARKERS.iter().copied().find(|m| text.contains(m)) {
+        return Some(CaptchaRequiredError {
+            wall_kind: "sogou_weixin_captcha".to_string(),
+            url: strip_sensitive_query(url),
+            reason: format!(
+                "Sogou WeChat result indicates verification wall ({}); aborting without bypass",
+                m
+            ),
+        });
+    }
+    None
+}
+
+/// Parses `opencli weixin search <query> --limit <n> --site-session ephemeral -f json` output.
+pub fn parse_weixin_search_output(stdout: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+    let val = match parse_first_json_value(stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            if let Some(ce) = detect_sogou_weixin_block(stdout, "") {
+                return Err(ce.into());
+            }
+            return Err(anyhow!("opencli:weixin output did not contain valid JSON"));
+        }
+    };
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let err_str = val.to_string();
+        if let Some(ce) = detect_sogou_weixin_block(&err_str, "") {
+            return Err(ce.into());
+        }
+        let detail = extract_cli_error_detail(stdout, "");
+        return Err(anyhow!(
+            "opencli:weixin failed: {}",
+            crate::telemetry::sanitize_error_text(&detail)
+        ));
+    }
+
+    let data = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    for entry in data {
+        let title = entry
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let url = entry
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let summary = entry
+            .get("summary")
+            .or_else(|| entry.get("snippet"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if let Some(ce) = item_shows_sogou_block(url, title, summary) {
+            return Err(ce.into());
+        }
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        let has_sensitive = url_has_sensitive_params(url);
+        let mut item = EvidenceItem::new(
+            "opencli:weixin",
+            url,
+            title,
+            summary.chars().take(420).collect::<String>(),
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        );
+        item.published_at = entry
+            .get("publish_time")
+            .or_else(|| entry.get("published_at"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_partial_timestamp(Some(s)));
+        item.metadata = json!({
+            "adapter": "opencli:weixin",
+            "tier": "tier_b_public_browser",
+            "site": "weixin",
+            "command": "search",
+            "site_session": "ephemeral",
+            "has_sensitive_params": has_sensitive,
+        });
+        items.push(item);
+        if items.len() >= max_results {
+            break;
+        }
+    }
+    if items.is_empty() {
+        if let Some(ce) = detect_sogou_weixin_block(stdout, "") {
+            return Err(ce.into());
+        }
+    }
+    Ok(items)
+}
+
+/// Tier B (`PublicBrowser`, `browser: true`) adapter for `opencli weixin search`.
+/// Hard-blocked in isolated profiles so external profiles never touch the host Chrome session.
+/// `opencli weixin download` is intentionally kept outside WRR.
+pub struct OpenCliWeixinAdapter {
+    opencli_bin: String,
+    profile_override: Option<ProfileConfig>,
+}
+
+impl OpenCliWeixinAdapter {
+    pub fn new() -> Self {
+        Self {
+            opencli_bin: resolve_binary_or_name("opencli"),
+            profile_override: None,
+        }
+    }
+
+    pub fn with_bin(bin: impl Into<String>) -> Self {
+        Self {
+            opencli_bin: bin.into(),
+            profile_override: None,
+        }
+    }
+
+    pub fn with_profile(mut self, profile: ProfileConfig) -> Self {
+        self.profile_override = Some(profile);
+        self
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for OpenCliWeixinAdapter {
+    fn id(&self) -> &str {
+        "opencli:weixin"
+    }
+
+    fn display_name(&self) -> &str {
+        "OpenCLI WeChat MP Search (Tier B Public Browser, ephemeral session)"
+    }
+
+    fn dialect_hint(&self) -> &str {
+        "Tier B public non-login browser search for WeChat Official Accounts (微信公众号 / Sogou WeChat); blocked in isolated profiles."
+    }
+
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        let (profile, isolated) = match &self.profile_override {
+            Some(p) => (p.clone(), p.is_isolated()),
+            None => {
+                let p = crate::profile::load_profile();
+                let iso = p.is_isolated() || crate::profile::resolved_obsidian_isolation_enabled();
+                (p, iso)
+            }
         };
-
-        let mut items = Vec::new();
-        let data = val
-            .get("data")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let q_tokens: Vec<String> = low
-            .split_whitespace()
-            .filter(|w| w.len() >= 3)
-            .map(String::from)
-            .collect();
-
-        // First pass: matching items; second pass: top items if query was generic ("hackernews top")
-        let mut matched = Vec::new();
-        let mut fallback = Vec::new();
-        for entry in data {
-            let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let url = entry
-                .get("url")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    entry
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .map(|id| format!("https://news.ycombinator.com/item?id={}", id))
-                })
-                .unwrap_or_default();
-            if title.is_empty() || url.is_empty() {
-                continue;
-            }
-            let score = entry.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
-            let comments = entry.get("comments").and_then(|v| v.as_u64()).unwrap_or(0);
-            let author = entry.get("author").and_then(|v| v.as_str()).unwrap_or("");
-            let mut item = EvidenceItem::new(
-                "opencli",
-                &url,
-                title,
-                format!("{} (score={}, comments={}, author={})", title, score, comments, author),
-                EvidenceTier::Primary,
-                ReadDepth::SnippetOnly,
-            );
-            item.metadata = json!({
-                "adapter": "opencli",
-                "score": score,
-                "comments": comments,
-                "author": author
-            });
-            let title_low = title.to_ascii_lowercase();
-            if !q_tokens.is_empty() && q_tokens.iter().any(|t| title_low.contains(t)) {
-                matched.push(item);
-            } else {
-                fallback.push(item);
-            }
+        if isolated {
+            return Err(anyhow!(
+                "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles"
+            ));
         }
-        items.extend(matched);
-        if items.is_empty() && (low.contains("hackernews") || low.contains("hn") || low.contains("v2ex") || low.contains("top") || low.contains("hot")) {
-            items.extend(fallback);
+        validate_opencli_tier_b("weixin", "search", &profile)?;
+
+        let limit_s = max_results.clamp(1, 10).to_string();
+        let mut cmd = Command::new(&self.opencli_bin);
+        sanitize_child_env(&mut cmd);
+        cmd.args([
+            "weixin",
+            "search",
+            query,
+            "--limit",
+            &limit_s,
+            "--site-session",
+            "ephemeral",
+            "-f",
+            "json",
+        ]);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
+            .await
+            .map_err(|_| anyhow!("opencli:weixin timed out"))?
+            .context("failed to execute opencli weixin search")?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            if let Some(ce) = detect_sogou_weixin_block(&stdout, &stderr) {
+                return Err(ce.into());
+            }
+            let detail = extract_cli_error_detail(&stdout, &stderr);
+            return Err(anyhow!(
+                "opencli:weixin failed (rc={:?}): {}",
+                out.status.code(),
+                crate::telemetry::sanitize_error_text(&detail)
+            ));
         }
-        items.truncate(max_results);
-        Ok(items)
+        if let Some(ce) = detect_sogou_weixin_block("", &stderr) {
+            return Err(ce.into());
+        }
+        parse_weixin_search_output(&stdout, max_results)
     }
 }
 
@@ -444,5 +1141,143 @@ fn collect_agent_reach_items(val: &Value, out: &mut Vec<EvidenceItem>, max_resul
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opencli_tier_allowlist_and_static_rejection() {
+        // Tier A public HTTP
+        for (site, cmd) in [
+            ("hackernews", "top"),
+            ("hackernews", "search"),
+            ("v2ex", "hot"),
+            ("wikipedia", "search"),
+            ("arxiv", "search"),
+            ("stackoverflow", "search"),
+            ("crates", "search"),
+            ("npm", "search"),
+            ("substack", "search"),
+            ("bluesky", "search"),
+        ] {
+            assert_eq!(classify_opencli_command(site, cmd), OpenCliTier::PublicHttp);
+            let spec = validate_opencli_tier_a(site, cmd).unwrap();
+            assert!(!spec.browser);
+        }
+
+        // Tier B public browser
+        assert_eq!(
+            classify_opencli_command("weixin", "search"),
+            OpenCliTier::PublicBrowser
+        );
+        assert!(validate_opencli_tier_a("weixin", "search").is_err());
+        let normal = ProfileConfig::default();
+        assert!(validate_opencli_tier_b("weixin", "search", &normal).unwrap().browser);
+        let isolated = ProfileConfig {
+            disable_remote_fallback: true,
+            ..Default::default()
+        };
+        assert!(validate_opencli_tier_b("weixin", "search", &isolated).is_err());
+
+        // Tier C static rejection (including weixin download, personal/login adapters)
+        for (site, cmd) in [
+            ("weixin", "download"),
+            ("gmail", "search"),
+            ("xiaohongshu", "search"),
+            ("zhihu", "search"),
+            ("v2ex", "me"),
+            ("twitter", "bookmarks"),
+            ("browser", "eval"),
+        ] {
+            assert_eq!(
+                classify_opencli_command(site, cmd),
+                OpenCliTier::PersonalCookie,
+                "{site} {cmd} must be Tier C"
+            );
+            assert!(validate_opencli_tier_a(site, cmd).is_err());
+            assert!(validate_opencli_tier_b(site, cmd, &normal).is_err());
+        }
+    }
+
+    #[test]
+    fn test_select_tier_a_routing_and_parse_items() {
+        let (s, c, a) = select_tier_a_opencli_command("wikipedia Rust programming", 4);
+        assert_eq!((s, c), ("wikipedia", "search"));
+        assert_eq!(a, vec!["Rust programming", "--limit", "4", "--lang", "en"]);
+
+        let (s_zh, c_zh, a_zh) = select_tier_a_opencli_command("维基 量子计算", 3);
+        assert_eq!((s_zh, c_zh), ("wikipedia", "search"));
+        assert_eq!(a_zh, vec!["量子计算", "--limit", "3", "--lang", "zh"]);
+
+        assert_eq!(select_tier_a_opencli_command("arxiv transformers", 5).0, "arxiv");
+        assert_eq!(select_tier_a_opencli_command("stackoverflow async rust", 5).0, "stackoverflow");
+        assert_eq!(select_tier_a_opencli_command("crates serde", 5).0, "crates");
+        assert_eq!(select_tier_a_opencli_command("npm react", 5).0, "npm");
+        assert_eq!(select_tier_a_opencli_command("substack ai engineering", 5).0, "substack");
+        assert_eq!(select_tier_a_opencli_command("bluesky rustlang", 5).0, "bluesky");
+        assert_eq!(select_tier_a_opencli_command("v2ex hot", 5).0, "v2ex");
+        assert_eq!(select_tier_a_opencli_command("hackernews top", 5).1, "top");
+        assert_eq!(select_tier_a_opencli_command("hackernews rust", 5).1, "search");
+
+        let bsky_items = parse_opencli_tier_a_items(
+            "bluesky",
+            "search",
+            "bluesky rustlang",
+            &json!({"ok": true, "data": [{"handle": "alice.bsky.social", "name": "Alice", "description": "Rust dev"}]}),
+            3,
+        );
+        assert_eq!(bsky_items.len(), 1);
+        assert_eq!(bsky_items[0].locator, "https://bsky.app/profile/alice.bsky.social");
+        assert_eq!(bsky_items[0].metadata["tier"], "tier_a_public_http");
+    }
+
+    #[test]
+    fn test_parse_weixin_search_output_and_sogou_block_fail_closed() {
+        let ok_stdout = json!({
+            "ok": true,
+            "data": [{
+                "rank": 1,
+                "page": 1,
+                "title": "Rust Gateway Design",
+                "url": "https://mp.weixin.qq.com/s?src=11&timestamp=1776000000&signature=SOGOU_SIG_SECRET&new=1",
+                "summary": "Public summary text.",
+                "publish_time": "2026-12-01"
+            }]
+        })
+        .to_string();
+        let items = parse_weixin_search_output(&ok_stdout, 5).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, "opencli:weixin");
+        assert_eq!(items[0].metadata["tier"], "tier_b_public_browser");
+        assert_eq!(items[0].metadata["has_sensitive_params"], true);
+        assert!(!items[0].locator.contains("SOGOU_SIG_SECRET"));
+        assert!(!items[0].metadata.to_string().contains("SOGOU_SIG_SECRET"));
+        assert_eq!(items[0].published_at.as_deref(), Some("2026-12-01"));
+
+        for blocked in [
+            r#"{"ok":false,"error":{"code":"BLOCKED","message":"sogou.com/antispider triggered"}}"#,
+            r#"{"ok":true,"data":[{"title":"请输入验证码","url":"https://weixin.sogou.com/antispider/?from=1","summary":""}]}"#,
+            "<html><body>您的访问过于频繁，请完成安全验证</body></html>",
+        ] {
+            let err = parse_weixin_search_output(blocked, 5).unwrap_err();
+            assert!(
+                err.downcast_ref::<CaptchaRequiredError>().is_some(),
+                "expected CaptchaRequiredError for: {blocked}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_opencli_weixin_hard_blocked_in_isolated_profile() {
+        let adapter = OpenCliWeixinAdapter::with_bin("/nonexistent/should-never-run")
+            .with_profile(ProfileConfig {
+                disable_remote_fallback: true,
+                ..Default::default()
+            });
+        let err = adapter.search("test query", 3).await.unwrap_err();
+        assert!(err.to_string().contains("isolated"), "err={err}");
     }
 }

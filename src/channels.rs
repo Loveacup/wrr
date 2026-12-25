@@ -215,6 +215,35 @@ fn default_true() -> bool {
     true
 }
 
+/// Resolves whether CLI query calls may invoke paid providers under `channels.default_paid_locked`.
+/// Precedence: explicit CLI flag > `ProfileConfig.allow_paid_providers` > `!default_paid_locked`.
+pub fn resolve_cli_allow_paid_providers(
+    cli_allow_paid: bool,
+    profile_allow_paid: Option<bool>,
+    default_paid_locked: bool,
+) -> bool {
+    if cli_allow_paid {
+        true
+    } else if let Some(v) = profile_allow_paid {
+        v
+    } else {
+        !default_paid_locked
+    }
+}
+
+/// Resolves whether CLI open calls may invoke paid extractors under `channels.default_paid_locked`.
+pub fn resolve_cli_allow_paid_extract(
+    cli_allow_paid_extract: bool,
+    profile_allow_paid: Option<bool>,
+    default_paid_locked: bool,
+) -> bool {
+    resolve_cli_allow_paid_providers(
+        cli_allow_paid_extract,
+        profile_allow_paid,
+        default_paid_locked,
+    )
+}
+
 pub fn normalize_group_id(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed == "*" {
@@ -276,6 +305,7 @@ pub fn builtin_default_channels() -> ChannelsConfig {
         p("bridge:bilibili_search", "fetch_bridge", BillingMode::Free, "bilibili_anon", false, None),
         p("tikhub-zhihu", "social", BillingMode::Paid, "tikhub", false, None),
         p("opencli", "social", BillingMode::Free, "opencli", false, None),
+        p("opencli:weixin", "social_browser", BillingMode::Free, "opencli_browser", false, None),
         p(
             "tikhub-xiaohongshu",
             "social",
@@ -302,6 +332,7 @@ pub fn builtin_default_channels() -> ChannelsConfig {
         p("defuddle", "open_extractor", BillingMode::Free, "local_extract", false, None),
         p("html_parser", "open_extractor", BillingMode::Free, "local_extract", false, None),
         p("monid:tinyfish_fetch", "open_extractor", BillingMode::Free, "monid_tinyfish", false, None),
+        p("tikhub-wechat", "open_extractor", BillingMode::Paid, "tikhub", false, None),
         p("composio:firecrawl", "open_extractor", BillingMode::Paid, "composio", false, None),
         p("obsidian_qmd", "vault", BillingMode::SelfHosted, "obsidian_qmd", false, None),
         p("linear", "vault", BillingMode::Free, "linear", false, None),
@@ -371,9 +402,16 @@ pub fn builtin_default_channels() -> ChannelsConfig {
                 m("defuddle", 20),
                 m("html_parser", 30),
                 m("monid:tinyfish_fetch", 40),
+                m("tikhub-wechat", 45),
                 m("exa", 50),
                 m("composio:firecrawl", 60),
             ],
+        },
+        GroupConfig {
+            id: "group/wechat".to_string(),
+            name: "WeChat Official Accounts".to_string(),
+            routing: GroupRouting::Order,
+            members: vec![m("opencli:weixin", 10)],
         },
         GroupConfig {
             id: "group/vault".to_string(),
@@ -1035,4 +1073,62 @@ impl ChannelsManager {
 
 pub fn shared_channels_manager() -> Arc<ChannelsManager> {
     Arc::new(ChannelsManager::from_env_and_profile())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_paid_lock_truth_table_and_new_wechat_defaults() {
+        // Explicit CLI flag wins over profile and channels default
+        assert!(resolve_cli_allow_paid_providers(true, Some(false), true));
+        assert!(resolve_cli_allow_paid_providers(true, None, true));
+        // Profile opt-in/opt-out wins over channels.default_paid_locked
+        assert!(resolve_cli_allow_paid_providers(false, Some(true), true));
+        assert!(!resolve_cli_allow_paid_providers(false, Some(false), false));
+        // Otherwise channels.default_paid_locked decides
+        assert!(!resolve_cli_allow_paid_providers(false, None, true));
+        assert!(resolve_cli_allow_paid_providers(false, None, false));
+        assert!(!resolve_cli_allow_paid_extract(false, None, true));
+        assert!(resolve_cli_allow_paid_extract(true, None, true));
+        assert!(resolve_cli_allow_paid_extract(false, Some(true), true));
+
+        let def = builtin_default_channels();
+        let tw = def.provider("tikhub-wechat").unwrap();
+        assert_eq!(tw.kind, "open_extractor");
+        assert_eq!(tw.billing, BillingMode::Paid);
+        assert_eq!(tw.effective_quota_group(), "tikhub");
+        let ext = def.group("group/extract").unwrap();
+        let tw_prio = ext
+            .members
+            .iter()
+            .find(|m| m.provider_id == "tikhub-wechat")
+            .unwrap()
+            .priority;
+        let tiny_prio = ext
+            .members
+            .iter()
+            .find(|m| m.provider_id == "monid:tinyfish_fetch")
+            .unwrap()
+            .priority;
+        let exa_prio = ext
+            .members
+            .iter()
+            .find(|m| m.provider_id == "exa")
+            .unwrap()
+            .priority;
+        assert!(tw_prio > tiny_prio && tw_prio < exa_prio);
+
+        let wc = def.group("group/wechat").unwrap();
+        assert_eq!(wc.routing, GroupRouting::Order);
+        assert_eq!(wc.members.len(), 1);
+        assert_eq!(wc.members[0].provider_id, "opencli:weixin");
+        assert!(!def
+            .group("group/cn-social")
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.provider_id == "opencli:weixin"));
+    }
 }
