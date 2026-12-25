@@ -818,6 +818,8 @@ pub fn is_structured_vertical_locator(locator: &str) -> bool {
         || PackagesAdapter::is_package_locator(loc)
         || AcademicAdapter::is_academic_locator(loc)
         || loc.contains("github.com/")
+        || loc.contains("api.github.com/")
+        || loc.contains("raw.githubusercontent.com/")
 }
 
 pub struct ResearchEngine {
@@ -874,8 +876,19 @@ impl ResearchEngine {
     }
 
     pub fn with_profile(mut self, profile: crate::profile::ProfileConfig) -> Self {
+        self.sources = self.sources.with_profile(profile.clone());
         self.profile_override = Some(profile);
         self
+    }
+
+    pub fn profile_override(&self) -> Option<crate::profile::ProfileConfig> {
+        self.profile_override.clone()
+    }
+
+    pub fn effective_profile(&self) -> crate::profile::ProfileConfig {
+        self.profile_override
+            .clone()
+            .unwrap_or_else(crate::profile::load_profile)
     }
 
     pub fn with_channels_manager(self, mgr: Arc<crate::channels::ChannelsManager>) -> Self {
@@ -1162,6 +1175,8 @@ impl ResearchEngine {
             .unwrap_or_else(crate::profile::load_profile);
         let is_profile_isolated = active_profile.is_isolated()
             || (self.profile_override.is_none() && resolved_obsidian_isolation_enabled());
+        let opencli_weixin_blocked_by_isolation =
+            is_profile_isolated && !active_profile.allow_opencli_weixin_in_isolated;
         let mut base_taint = crate::profile::resolved_tenant_taint();
         crate::types::merge_restrictions(&mut base_taint, opts.tenant_taint.clone());
         if opts.qmd_lookup()
@@ -1212,6 +1227,15 @@ impl ResearchEngine {
         if let Some(ref direct) = opts.explicit_sources {
             if !direct.is_empty() {
                 self.sources.reject_disabled(direct)?;
+                if opencli_weixin_blocked_by_isolation
+                    && direct
+                        .iter()
+                        .any(|s| s.trim().eq_ignore_ascii_case("opencli:weixin"))
+                {
+                    return Err(anyhow::anyhow!(
+                        "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles (allow_opencli_weixin_in_isolated=false)"
+                    ));
+                }
             }
         }
 
@@ -1295,7 +1319,7 @@ impl ResearchEngine {
                         );
                         continue;
                     }
-                    if pid == "opencli:weixin" && is_profile_isolated {
+                    if pid == "opencli:weixin" && opencli_weixin_blocked_by_isolation {
                         source_metadata.insert(
                             pid.to_string(),
                             json!({
@@ -1413,7 +1437,7 @@ impl ResearchEngine {
             if id.eq_ignore_ascii_case("tikhub-wechat") {
                 return false;
             }
-            if id.eq_ignore_ascii_case("opencli:weixin") && is_profile_isolated {
+            if id.eq_ignore_ascii_case("opencli:weixin") && opencli_weixin_blocked_by_isolation {
                 return false;
             }
             if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(id) {
@@ -1439,7 +1463,7 @@ impl ResearchEngine {
                             "skip_reason": "skipped:paid_locked"
                         })
                     });
-                } else if id.eq_ignore_ascii_case("opencli:weixin") && is_profile_isolated {
+                } else if id.eq_ignore_ascii_case("opencli:weixin") && opencli_weixin_blocked_by_isolation {
                     source_metadata.entry(id.clone()).or_insert_with(|| {
                         json!({
                             "status": "skipped:isolated_profile_tier_b_blocked",
@@ -2314,6 +2338,8 @@ impl ResearchEngine {
                 }
             }
             let mut hop_raw_items = Vec::new();
+            let mut first_captcha_err: Option<crate::sources::web_extract::CaptchaRequiredError> =
+                None;
             for (src, res) in search_outputs {
                 match res {
                     Ok((mut items, meta)) => {
@@ -2380,6 +2406,13 @@ impl ResearchEngine {
                             );
                             selected_source_ids.retain(|id| id != &src);
                         } else {
+                            if first_captcha_err.is_none() {
+                                if let Some(ce) =
+                                    e.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+                                {
+                                    first_captcha_err = Some(ce.clone());
+                                }
+                            }
                             let (_, reason) = classify_error(&e.to_string());
                             if let Some(adapter) = bridge.get(&src) {
                                 let state = self.sources.runtime_snapshot(&src);
@@ -2391,6 +2424,13 @@ impl ResearchEngine {
                             source_errors.insert(src, sanitize_error_text(&reason));
                         }
                     }
+                }
+            }
+            if let Some(ce) = first_captcha_err {
+                if selected_source_ids.len() == 1
+                    || (hop_raw_items.is_empty() && ledger.evidence_items.is_empty())
+                {
+                    return Err(ce.into());
                 }
             }
             let raw_candidates_count = hop_raw_items.len();

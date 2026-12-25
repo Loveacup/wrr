@@ -135,6 +135,7 @@ pub struct SourceRegistry {
     runtime_path: Arc<RwLock<Option<PathBuf>>>,
     channels: Arc<RwLock<Arc<crate::channels::ChannelsManager>>>,
     state_dir: Arc<RwLock<Option<PathBuf>>>,
+    profile_override: Arc<RwLock<Option<crate::profile::ProfileConfig>>>,
 }
 
 /// Error message for a source blocked by `disabled_sources`.
@@ -341,6 +342,7 @@ impl SourceRegistry {
         // Place paid primary Exa Direct REST early so bounded scorer slices never drop it.
         // Note: composio:firecrawl and monid:tinyfish_fetch are STRICTLY excluded from search adapters (open() fallback only).
         let runtime_path = Arc::new(RwLock::new(None));
+        let profile_override = Arc::new(RwLock::new(None));
         let mut adapters: Vec<Arc<dyn SourceAdapter>> = vec![
             Arc::new(hithink::Adapter::new(secrets.clone(), runtime_path.clone())),
             exa_adapter,
@@ -349,7 +351,7 @@ impl SourceRegistry {
             Arc::new(web_apis::BraveAdapter::new(secrets.clone())),
             Arc::new(composio::ComposioYouSearchAdapter::new(composio.clone())),
             Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub.legacy_adapter("linear"))),
-            Arc::new(github::GitHubAdapter::new(secrets.clone())),
+            Arc::new(github::GitHubAdapter::new(secrets.clone()).with_shared_profile(profile_override.clone())),
             Arc::new(academic::AcademicAdapter::new()),
             Arc::new(academic::OpenAlexAdapter::new()),
             Arc::new(academic::ArxivAdapter::new()),
@@ -378,7 +380,7 @@ impl SourceRegistry {
             } else {
                 opencli::OpenCliAdapter::new()
             }),
-            Arc::new(opencli::OpenCliWeixinAdapter::new()),
+            Arc::new(opencli::OpenCliWeixinAdapter::new().with_shared_profile(profile_override.clone())),
             Arc::new(opencli::AgentReachAdapter::new()),
             Arc::new(optional_local::SagAdapter::new(secrets.clone())),
             Arc::new(optional_local::HindsightAdapter::new()),
@@ -430,6 +432,51 @@ impl SourceRegistry {
                 crate::channels::ChannelsManager::from_env_and_profile(),
             ))),
             state_dir: Arc::new(RwLock::new(None)),
+            profile_override,
+        }
+    }
+
+    pub fn with_profile(mut self, profile: crate::profile::ProfileConfig) -> Self {
+        if !profile.disabled_sources.is_empty() {
+            for id in normalize_source_ids(profile.disabled_sources.clone()) {
+                if !self.disabled_sources.contains(&id) {
+                    self.disabled_sources.push(id);
+                }
+            }
+        }
+        if let Ok(mut g) = self.profile_override.write() {
+            *g = Some(profile);
+        }
+        self
+    }
+
+    pub fn is_github_public_only(&self) -> bool {
+        if let Some(p) = self
+            .profile_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            p.effective_github_public_only()
+        } else if let Some(p) = self.secrets.profile_override() {
+            p.effective_github_public_only()
+        } else {
+            crate::profile::resolved_github_public_only()
+        }
+    }
+
+    pub fn is_opencli_weixin_allowed(&self) -> bool {
+        if let Some(p) = self
+            .profile_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            p.allows_opencli_weixin()
+        } else if let Some(p) = self.secrets.profile_override() {
+            p.allows_opencli_weixin()
+        } else {
+            crate::profile::resolved_opencli_weixin_allowed()
         }
     }
 
@@ -870,8 +917,7 @@ impl SourceRegistry {
             .filter(|a| {
                 !self.is_disabled(a.id())
                     && a.id() != "tikhub-wechat"
-                    && !(a.id() == "opencli:weixin"
-                        && crate::profile::resolved_obsidian_isolation_enabled())
+                    && !(a.id() == "opencli:weixin" && !self.is_opencli_weixin_allowed())
             })
             .map(|a| {
                 let default_health = match a.id() {
@@ -1292,15 +1338,32 @@ impl SourceRegistry {
                 .map(crate::channels::normalize_group_id)
                 .unwrap_or_else(|| "group/extract".to_string());
             let caller_allow_paid = opts.caller_allow_paid.unwrap_or(true);
-            if effective_url.contains("github.com/")
-                || effective_url.contains("raw.githubusercontent.com/")
-            {
+            let gh_host = url::Url::parse(&effective_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+                .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string());
+            let is_github_host = matches!(
+                gh_host.as_deref(),
+                Some("github.com" | "api.github.com" | "raw.githubusercontent.com")
+            );
+            if is_github_host {
+                let is_api_or_raw = matches!(
+                    gh_host.as_deref(),
+                    Some("api.github.com" | "raw.githubusercontent.com")
+                );
                 if let Some(gh) = self.get("github") {
                     match gh.open(&effective_url, line_range).await {
                         Ok(res) => {
                             return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
-                        Err(e) => upstream_errors.push(format!("github: {}", e)),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let unrecognized = msg.contains("unrecognized GitHub locator");
+                            if (self.is_github_public_only() || is_api_or_raw) && !unrecognized {
+                                return Err(e);
+                            }
+                            upstream_errors.push(format!("github: {}", msg));
+                        }
                     }
                 }
             }
@@ -2103,7 +2166,7 @@ pub fn classify_open_route_id(locator: &str, l0_only: bool) -> Result<String> {
     if l0_only {
         return Ok("l0_normalize".to_owned());
     }
-    if matches!(bare, "github.com" | "raw.githubusercontent.com") {
+    if matches!(bare, "github.com" | "api.github.com" | "raw.githubusercontent.com") {
         return Ok("github".to_owned());
     }
     if academic::AcademicAdapter::is_academic_locator(loc) {

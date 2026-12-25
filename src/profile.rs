@@ -136,6 +136,15 @@ pub struct ProfileConfig {
     /// inside isolated profiles while keeping `disable_remote_fallback` and vault confinement locked.
     #[serde(default)]
     pub allow_anonymous_fetch_bridge: bool,
+    /// Force unauthenticated public-only GitHub REST access (zero `GITHUB_TOKEN`/`GH_TOKEN`,
+    /// zero `gh` CLI fallback). Always enforced when `is_isolated()` is true, even if set to `false`.
+    #[serde(default)]
+    pub github_public_only: bool,
+    /// Explicit opt-in allowing Tier B ephemeral `opencli:weixin` search
+    /// (`opencli weixin search --site-session ephemeral -f json`) inside isolated profiles.
+    /// Defaults to `false` (fail-closed). `disabled_sources` still takes precedence.
+    #[serde(default)]
+    pub allow_opencli_weixin_in_isolated: bool,
 }
 
 impl Default for ProfileConfig {
@@ -190,6 +199,8 @@ impl Default for ProfileConfig {
             disabled_sources: Vec::new(),
             allow_paid_providers: None,
             allow_anonymous_fetch_bridge: false,
+            github_public_only: false,
+            allow_opencli_weixin_in_isolated: false,
         }
     }
 }
@@ -199,6 +210,20 @@ impl ProfileConfig {
     /// `obsidian_vault_roots`), locking Obsidian scope against inherited host environment variables.
     pub fn is_isolated(&self) -> bool {
         profile_locks_obsidian_scope(self)
+    }
+
+    /// Authoritative fail-closed gate for zero-token public-only GitHub REST mode.
+    /// Returns `true` when explicitly requested OR whenever `is_isolated()` is true
+    /// (even if `github_public_only` is explicitly set to `false`).
+    pub fn effective_github_public_only(&self) -> bool {
+        self.github_public_only || self.is_isolated()
+    }
+
+    /// Authoritative fail-closed gate for Tier B ephemeral `opencli:weixin` search.
+    /// Allowed in non-isolated profiles, or in isolated profiles only when explicitly opted in.
+    /// Caller must also enforce `disabled_sources`.
+    pub fn allows_opencli_weixin(&self) -> bool {
+        !self.is_isolated() || self.allow_opencli_weixin_in_isolated
     }
 }
 
@@ -437,6 +462,17 @@ pub fn resolved_obsidian_vault_roots() -> Vec<PathBuf> {
 pub fn resolved_obsidian_isolation_enabled() -> bool {
     let profile = load_profile();
     profile_locks_obsidian_scope(&profile) || !configured_obsidian_vault_roots(&profile).is_empty()
+}
+
+pub fn resolved_github_public_only() -> bool {
+    let p = load_profile();
+    p.effective_github_public_only() || resolved_obsidian_isolation_enabled()
+}
+
+pub fn resolved_opencli_weixin_allowed() -> bool {
+    let p = load_profile();
+    let iso = p.is_isolated() || resolved_obsidian_isolation_enabled();
+    !iso || p.allow_opencli_weixin_in_isolated
 }
 
 pub fn remote_preferences() -> (Vec<String>, bool) {

@@ -450,10 +450,28 @@ async fn run(cli: Cli) -> Result<()> {
                         let _ = stdout.flush();
                     }
                 };
-                let _ = engine.run_query_with_emitter(opts, Some(&mut emit)).await?;
+                if let Err(err) = engine.run_query_with_emitter(opts, Some(&mut emit)).await {
+                    if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
+                        println!("{}", serde_json::to_string(&ce.to_error_json())?);
+                        std::process::exit(2);
+                    }
+                    return Err(err);
+                }
             } else {
-                let resp = engine.run_query(opts).await?;
-                print_query_response(&resp, json)?;
+                match engine.run_query(opts).await {
+                    Ok(resp) => print_query_response(&resp, json)?,
+                    Err(err) => {
+                        if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&ce.to_error_json())?);
+                            } else {
+                                eprintln!("{}", wrr::telemetry::sanitize_error_text(&ce.to_string()));
+                            }
+                            std::process::exit(2);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
         Commands::Open {
@@ -579,6 +597,13 @@ async fn run(cli: Cli) -> Result<()> {
                             g.state,
                             g.active_primary.as_deref().unwrap_or("-")
                         );
+                    }
+                }
+                if let Some(ref providers) = report.providers {
+                    for p in providers {
+                        if let Some(ref detail) = p.detail {
+                            println!("  * {} [{}]: {}", p.id, p.state, detail);
+                        }
                     }
                 }
             }

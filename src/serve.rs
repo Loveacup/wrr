@@ -1,7 +1,7 @@
 use crate::auth::{constant_time_bytes_eq, CallerAuthStore, CallerScope};
 use crate::channels::{normalize_group_id, ChannelsManager};
 use crate::decision::JudgeMode;
-use crate::doctor::run_local_doctor;
+use crate::doctor::run_local_doctor_with_profile;
 use crate::profile::load_profile;
 use crate::secrets::SecretStore;
 use crate::sources::web_extract::CaptchaRequiredError;
@@ -418,7 +418,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 match StatusView::from_str_opt(view_param.as_deref()) {
                     Ok(view) => {
                         let ch_state = state.channels.snapshot();
-                        let profile = load_profile();
+                        let profile = state.engine.effective_profile();
                         let cache_dir = crate::profile::resolved_cache_dir();
                         let report = build_status_report(
                             &ch_state,
@@ -455,7 +455,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 let live = query_str
                     .split('&')
                     .any(|kv| kv == "live=1" || kv == "live=true");
-                match run_local_doctor(live).await {
+                match run_local_doctor_with_profile(live, state.engine.effective_profile()).await {
                     Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
                     Err(e) => (
                         500,
@@ -700,11 +700,13 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                             let engine = if jmode == state.engine.judge_mode() {
                                 None
                             } else {
-                                Some(
-                                    ResearchEngine::new_local_only(jmode)
-                                        .with_channels_manager(state.channels.clone())
-                                        .with_state_dir(state.state_dir.clone()),
-                                )
+                                let mut alt = ResearchEngine::new_local_only(jmode)
+                                    .with_channels_manager(state.channels.clone())
+                                    .with_state_dir(state.state_dir.clone());
+                                if let Some(p) = state.engine.profile_override() {
+                                    alt = alt.with_profile(p);
+                                }
+                                Some(alt)
                             };
                             let eng_ref = engine.as_ref().unwrap_or(&state.engine);
                             let opts = QueryOptions {
@@ -748,12 +750,32 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                         (200, "OK", serde_json::to_value(&resp).unwrap_or_default())
                                     }
                                     Err(e) => {
-                                        let r1 = eng_ref.secrets().redact(&e.to_string()).await;
-                                        (
-                                            500,
-                                            "Internal Server Error",
-                                            error_json_redacted(state.engine.secrets(), r1).await,
-                                        )
+                                        if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
+                                            let mut val = ce.to_error_json();
+                                            redact_json_strings(state.engine.secrets(), &mut val)
+                                                .await;
+                                            (422, "Unprocessable Entity", val)
+                                        } else {
+                                            let msg = e.to_string();
+                                            if msg.contains("opencli:weixin refused")
+                                                || msg.contains("disabled by profile disabled_sources")
+                                            {
+                                                (
+                                                    403,
+                                                    "Forbidden",
+                                                    error_json_redacted(state.engine.secrets(), msg)
+                                                        .await,
+                                                )
+                                            } else {
+                                                let r1 = eng_ref.secrets().redact(&msg).await;
+                                                (
+                                                    500,
+                                                    "Internal Server Error",
+                                                    error_json_redacted(state.engine.secrets(), r1)
+                                                        .await,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

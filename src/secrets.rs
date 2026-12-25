@@ -221,6 +221,10 @@ impl SecretStore {
             .unwrap_or_else(load_profile)
     }
 
+    pub fn profile_override(&self) -> Option<ProfileConfig> {
+        self.inner.profile_override.clone()
+    }
+
     fn effective_env_file_path(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.inner.profile_override {
             return p
@@ -724,6 +728,13 @@ impl SecretStore {
     }
 
     pub async fn get_github_token(&self) -> Option<String> {
+        let profile = self.effective_profile();
+        if profile.effective_github_public_only()
+            || (self.inner.profile_override.is_none()
+                && crate::profile::resolved_obsidian_isolation_enabled())
+        {
+            return None;
+        }
         let names = ["GITHUB_TOKEN", "GH_TOKEN"];
         if let Some(k) = self.get_env_or_sops(&names).await {
             let trimmed = k.trim().to_string();

@@ -144,16 +144,21 @@ pub fn validate_opencli_tier_a(site: &str, command: &str) -> Result<OpenCliComma
 }
 
 /// Validates that `(site, command)` belongs strictly to Tier B (`PublicBrowser`) AND that the
-/// caller's profile is NOT isolated (isolated profiles must never touch the host browser session).
+/// caller's profile permits it (non-isolated OR explicit `allow_opencli_weixin_in_isolated: true`)
+/// AND that `opencli:weixin` is not blocked by `disabled_sources`.
 pub fn validate_opencli_tier_b(
     site: &str,
     command: &str,
     profile: &ProfileConfig,
 ) -> Result<OpenCliCommandSpec> {
-    if profile.is_isolated() {
+    if !profile.allows_opencli_weixin() {
         return Err(anyhow!(
-            "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles"
+            "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles (allow_opencli_weixin_in_isolated=false)"
         ));
+    }
+    let disabled = crate::profile::normalize_source_ids(profile.disabled_sources.clone());
+    if crate::profile::is_source_disabled_in(&disabled, "opencli:weixin") {
+        return Err(crate::sources::disabled_source_error("opencli:weixin"));
     }
     let s = site.trim().to_ascii_lowercase();
     let c = command.trim().to_ascii_lowercase();
@@ -825,6 +830,7 @@ pub fn parse_weixin_search_output(stdout: &str, max_results: usize) -> Result<Ve
 pub struct OpenCliWeixinAdapter {
     opencli_bin: String,
     profile_override: Option<ProfileConfig>,
+    shared_profile: Option<std::sync::Arc<std::sync::RwLock<Option<ProfileConfig>>>>,
 }
 
 impl OpenCliWeixinAdapter {
@@ -832,6 +838,7 @@ impl OpenCliWeixinAdapter {
         Self {
             opencli_bin: resolve_binary_or_name("opencli"),
             profile_override: None,
+            shared_profile: None,
         }
     }
 
@@ -839,11 +846,20 @@ impl OpenCliWeixinAdapter {
         Self {
             opencli_bin: bin.into(),
             profile_override: None,
+            shared_profile: None,
         }
     }
 
     pub fn with_profile(mut self, profile: ProfileConfig) -> Self {
         self.profile_override = Some(profile);
+        self
+    }
+
+    pub(crate) fn with_shared_profile(
+        mut self,
+        shared: std::sync::Arc<std::sync::RwLock<Option<ProfileConfig>>>,
+    ) -> Self {
+        self.shared_profile = Some(shared);
         self
     }
 }
@@ -859,21 +875,33 @@ impl SourceAdapter for OpenCliWeixinAdapter {
     }
 
     fn dialect_hint(&self) -> &str {
-        "Tier B public non-login browser search for WeChat Official Accounts (微信公众号 / Sogou WeChat); blocked in isolated profiles."
+        "Tier B public non-login browser search for WeChat Official Accounts (微信公众号 / Sogou WeChat); ephemeral session only; opt-in required in isolated profiles (allow_opencli_weixin_in_isolated=true)."
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        let (profile, isolated) = match &self.profile_override {
-            Some(p) => (p.clone(), p.is_isolated()),
-            None => {
-                let p = crate::profile::load_profile();
-                let iso = p.is_isolated() || crate::profile::resolved_obsidian_isolation_enabled();
-                (p, iso)
-            }
+        let (profile, allowed) = match &self.profile_override {
+            Some(p) => (p.clone(), p.allows_opencli_weixin()),
+            None => match self
+                .shared_profile
+                .as_ref()
+                .and_then(|lock| lock.read().ok().and_then(|g| g.clone()))
+            {
+                Some(p) => {
+                    let allowed = p.allows_opencli_weixin();
+                    (p, allowed)
+                }
+                None => {
+                    let p = crate::profile::load_profile();
+                    let iso =
+                        p.is_isolated() || crate::profile::resolved_obsidian_isolation_enabled();
+                    let allowed = !iso || p.allow_opencli_weixin_in_isolated;
+                    (p, allowed)
+                }
+            },
         };
-        if isolated {
+        if !allowed {
             return Err(anyhow!(
-                "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles"
+                "opencli:weixin refused: Tier B browser adapter is hard-blocked in isolated profiles (allow_opencli_weixin_in_isolated=false)"
             ));
         }
         validate_opencli_tier_b("weixin", "search", &profile)?;

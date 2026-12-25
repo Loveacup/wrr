@@ -323,18 +323,19 @@ pub fn classify_provider_fault(message: &str) -> &'static str {
         || (lower.contains("432") && lower.contains("quota"))
     {
         "quota_exhausted"
+    } else if lower.contains("429")
+        || lower.contains("rate limited")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
+        "rate_limited"
     } else if lower.contains("auth failed")
         || lower.contains("http 401")
         || lower.contains("http 403")
         || lower.contains("unauthorized")
     {
         "auth_rejected"
-    } else if lower.contains("429")
-        || lower.contains("rate limited")
-        || lower.contains("rate_limit")
-        || lower.contains("too many requests")
-    {
-        "rate_limited"
     } else if lower.contains("404") && lower.contains("nothing was found") {
         "empty"
     } else if lower.contains("400")

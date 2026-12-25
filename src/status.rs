@@ -82,6 +82,10 @@ pub struct ProviderStatus {
     pub rolling_24h: Rolling24hStats,
     pub last_ok_at: Option<String>,
     pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,7 +205,7 @@ fn is_provider_configured(
                 && resolve_binary("defuddle").is_some()
         }
         "opencli" => resolve_binary("opencli").is_some(),
-        "opencli:weixin" => !profile.is_isolated() && resolve_binary("opencli").is_some(),
+        "opencli:weixin" => profile.allows_opencli_weixin() && resolve_binary("opencli").is_some(),
         "tikhub-wechat" => {
             resolve_binary("mcporter").is_some()
                 && crate::sources::mcporter::mcporter_catalog_has_server(
@@ -329,7 +333,7 @@ pub fn build_status_report(
         let prof_disabled = is_source_disabled_in(&disabled_profile, &pid)
             || (matches!(pid.as_str(), "openalex" | "arxiv")
                 && is_source_disabled_in(&disabled_profile, "academic"))
-            || (pid == "opencli:weixin" && profile.is_isolated());
+            || (pid == "opencli:weixin" && !profile.allows_opencli_weixin());
         let ch_disabled = channels_state.config.is_provider_disabled(&pid);
         let configured = is_provider_configured(&pid, profile, secrets, &bridge_ids, wx_ready, channels_state);
 
@@ -471,6 +475,42 @@ pub fn build_status_report(
             }
         }
 
+        let (auth_mode, detail) = if pid == "github"
+            && !prof_disabled
+            && !ch_disabled
+            && profile.effective_github_public_only()
+        {
+            (
+                Some("unauthenticated_public_only".to_string()),
+                Some(
+                    "unauthenticated public-only REST (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible)"
+                        .to_string(),
+                ),
+            )
+        } else if pid == "opencli:weixin" && profile.is_isolated() {
+            if !prof_disabled && !ch_disabled {
+                (
+                    Some("ephemeral_isolated_opt_in".to_string()),
+                    Some(
+                        "isolated opt-in ephemeral session (weixin search --site-session ephemeral; zero host browser cookies; weixin download excluded)"
+                            .to_string(),
+                    ),
+                )
+            } else if !profile.allows_opencli_weixin() {
+                (
+                    None,
+                    Some(
+                        "hard-blocked in isolated profile (allow_opencli_weixin_in_isolated=false)"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         provider_map.insert(
             pid.clone(),
             ProviderStatus {
@@ -483,6 +523,8 @@ pub fn build_status_report(
                 rolling_24h: rolling,
                 last_ok_at,
                 last_error_code,
+                auth_mode,
+                detail,
             },
         );
     }

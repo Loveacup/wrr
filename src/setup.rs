@@ -216,6 +216,7 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         "github" => (
             vec![
                 "Provide `GITHUB_TOKEN` (or `GH_TOKEN`) via env or SOPS+age bundle for direct authenticated REST mode, OR run `gh auth login`.".into(),
+                "Set `github_public_only: true` for zero-token unauthenticated public-only REST (automatically forced in isolated profiles even if set to `false`; private repos inaccessible; zero `gh` CLI fallback).".into(),
             ],
             vec!["GITHUB_TOKEN".into(), "GH_TOKEN".into()],
         ),
@@ -235,7 +236,7 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
         ),
         "opencli:weixin" => (
             vec![
-                "Tier B public browser adapter (`opencli weixin search --site-session ephemeral -f json`); hard-blocked in isolated profiles.".into(),
+                "Tier B public browser adapter (`opencli weixin search --site-session ephemeral -f json`); hard-blocked in isolated profiles unless `allow_opencli_weixin_in_isolated: true` and not listed in `disabled_sources`.".into(),
                 "`opencli weixin download` is intentionally kept outside WRR.".into(),
             ],
             vec![],

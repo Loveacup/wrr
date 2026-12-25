@@ -2,11 +2,11 @@ use crate::decision::google_decision::{
     build_decisions_request, GoogleNoulQuestion, GOOGLE_DECISIONS_ENDPOINT,
 };
 use crate::profile::{
-    is_source_disabled_in, is_source_family_disabled_in, resolved_disabled_sources,
-    resolve_binary, resolve_orca_binary, resolved_deepseek_anthropic_url,
-    resolved_grok_allow_opencli_fallback, resolved_grok_prefer_opencli, resolved_grok_relay_model,
-    resolved_grok_relay_urls, resolved_local_judge_model, resolved_local_judge_url,
-    resolved_magpie_url, resolved_mcporter_catalog_path, resolved_obsidian_collections,
+    is_source_disabled_in, is_source_family_disabled_in, resolve_binary, resolve_orca_binary,
+    resolved_deepseek_anthropic_url, resolved_grok_allow_opencli_fallback,
+    resolved_grok_prefer_opencli, resolved_grok_relay_model, resolved_grok_relay_urls,
+    resolved_local_judge_model, resolved_local_judge_url, resolved_magpie_url,
+    resolved_mcporter_catalog_path, resolved_obsidian_collections,
     resolved_obsidian_isolation_enabled, resolved_obsidian_vault_roots,
 };
 use crate::remote::{RemoteHubClient, RemoteHubProbeError};
@@ -87,14 +87,22 @@ pub fn load_cached_health_map() -> HashMap<String, HealthStatus> {
 }
 
 pub async fn run_doctor(live: bool) -> Result<DoctorReport> {
+    let profile = crate::profile::load_profile();
     let secrets = if live { SecretStore::new() } else { SecretStore::offline() };
     let hub = RemoteHubClient::from_env_and_profile(secrets.clone());
-    doctor_with_hub(live, secrets, hub).await
+    doctor_with_hub_and_profile(live, secrets, hub, profile).await
 }
 
-pub(crate) async fn run_local_doctor(live: bool) -> Result<DoctorReport> {
-    let secrets = if live { SecretStore::new() } else { SecretStore::offline() };
-    doctor_with_hub(live, secrets.clone(), RemoteHubClient::disabled(secrets)).await
+pub(crate) async fn run_local_doctor_with_profile(
+    live: bool,
+    profile: crate::profile::ProfileConfig,
+) -> Result<DoctorReport> {
+    let secrets = if live {
+        SecretStore::with_profile(profile.clone())
+    } else {
+        SecretStore::offline()
+    };
+    doctor_with_hub_and_profile(live, secrets.clone(), RemoteHubClient::disabled(secrets), profile).await
 }
 
 fn masked_endpoint(raw: &str) -> String {
@@ -103,7 +111,12 @@ fn masked_endpoint(raw: &str) -> String {
         .unwrap_or_else(|| "invalid endpoint".into())
 }
 
-async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient) -> Result<DoctorReport> {
+async fn doctor_with_hub_and_profile(
+    live: bool,
+    secrets: SecretStore,
+    hub: RemoteHubClient,
+    active_profile: crate::profile::ProfileConfig,
+) -> Result<DoctorReport> {
     // Collect local capabilities independently, even when the primary route is remote.
     let remote_hub = RemoteHubClient::disabled(secrets.clone());
     let client = reqwest::Client::builder()
@@ -116,8 +129,13 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap_or_default();
-    let disabled = resolved_disabled_sources();
+    let disabled = crate::profile::normalize_source_ids(active_profile.disabled_sources.clone());
     let d = disabled.as_slice();
+    let effective_isolation = active_profile.is_isolated() || resolved_obsidian_isolation_enabled();
+    let mut effective_profile = active_profile.clone();
+    if effective_isolation && !effective_profile.is_isolated() {
+        effective_profile.disable_remote_fallback = true;
+    }
 
     let (
         jev_h,
@@ -164,11 +182,11 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         gated(d, "bocha", "primary_source", probe_bocha(live, &secrets, &client)),
         gated(d, "obsidian_qmd", "primary_source", probe_obsidian_qmd(live, &remote_hub)),
         gated(d, "linear", "primary_source", probe_linear(live, &secrets, &client, &remote_hub)),
-        gated(d, "github", "primary_source", probe_github(live, &secrets, &client)),
+        gated(d, "github", "primary_source", probe_github(live, &secrets, &client, &effective_profile)),
         gated(d, "academic", "primary_source", probe_academic(live, &client)),
         gated(d, "packages", "primary_source", probe_packages(live, &client)),
         gated(d, "opencli", "primary_source", probe_opencli(live)),
-        gated(d, "opencli:weixin", "primary_source", probe_opencli_weixin()),
+        gated(d, "opencli:weixin", "primary_source", probe_opencli_weixin(&effective_profile)),
         gated(d, "agent_reach", "primary_source", probe_agent_reach(live)),
         gated(d, "sag", "optional_local", probe_sag(live, &secrets, &lan_client)),
         gated(d, "hindsight", "optional_local", probe_hindsight(live, &lan_client)),
@@ -1863,14 +1881,86 @@ pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> Cha
     probe_obsidian_qmd_with_local(live, vault_root, resolve_binary("qmd"), hub).await
 }
 
-pub async fn probe_github_with_base(
+pub async fn probe_github_with_profile(
     live: bool,
     secrets: &SecretStore,
     client: &reqwest::Client,
     api_base: &str,
     gh_bin: Option<PathBuf>,
+    profile: &crate::profile::ProfileConfig,
 ) -> ChannelHealth {
     let base = api_base.trim_end_matches('/');
+    if profile.effective_github_public_only() {
+        if !live {
+            return ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Ok,
+                latency_ms: None,
+                endpoint: Some(base.to_string()),
+                models: vec!["rest-public-only".to_string()],
+                detail: "unauthenticated public-only REST (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible; pass --live to probe)".to_string(),
+            };
+        }
+        let t0 = Instant::now();
+        let url = format!("{}/rate_limit", base);
+        return match client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", GITHUB_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let body: Value = r.json().await.unwrap_or_default();
+                let rem = body
+                    .pointer("/resources/core/remaining")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let lim = body
+                    .pointer("/resources/core/limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "60".to_string());
+                ChannelHealth {
+                    id: "github".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    endpoint: Some(base.to_string()),
+                    models: vec!["rest-public-only".to_string()],
+                    detail: format!(
+                        "unauthenticated public-only REST ok (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible; core_remaining={}/{})",
+                        rem, lim
+                    ),
+                }
+            }
+            Ok(r) if r.status().as_u16() == 403 || r.status().as_u16() == 429 => ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::Degraded,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(base.to_string()),
+                models: vec!["rest-public-only".to_string()],
+                detail: format!(
+                    "unauthenticated public-only REST rate-limited (HTTP {}; zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible)",
+                    r.status().as_u16()
+                ),
+            },
+            _ => ChannelHealth {
+                id: "github".to_string(),
+                category: "primary_source".to_string(),
+                status: HealthStatus::UpstreamError,
+                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                endpoint: Some(base.to_string()),
+                models: vec!["rest-public-only".to_string()],
+                detail: "unauthenticated public-only REST unreachable/error (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible)".to_string(),
+            },
+        };
+    }
+
     let token = secrets.get_github_token().await;
     if let Some(tok) = token {
         if !live {
@@ -2009,13 +2099,31 @@ pub async fn probe_github_with_base(
     }
 }
 
+pub async fn probe_github_with_base(
+    live: bool,
+    secrets: &SecretStore,
+    client: &reqwest::Client,
+    api_base: &str,
+    gh_bin: Option<PathBuf>,
+) -> ChannelHealth {
+    let profile = secrets
+        .profile_override()
+        .unwrap_or_else(crate::profile::load_profile);
+    probe_github_with_profile(live, secrets, client, api_base, gh_bin, &profile).await
+}
+
 async fn probe_github(
     live: bool,
     secrets: &SecretStore,
     client: &reqwest::Client,
+    profile: &crate::profile::ProfileConfig,
 ) -> ChannelHealth {
-    probe_github_with_base(live, secrets, client, DEFAULT_GITHUB_API_BASE, resolve_binary("gh"))
-        .await
+    let gh_bin = if profile.effective_github_public_only() {
+        None
+    } else {
+        resolve_binary("gh")
+    };
+    probe_github_with_profile(live, secrets, client, DEFAULT_GITHUB_API_BASE, gh_bin, profile).await
 }
 
 async fn probe_academic(live: bool, client: &reqwest::Client) -> ChannelHealth {
@@ -2400,8 +2508,15 @@ async fn probe_opencli(live: bool) -> ChannelHealth {
 }
 
 /// Offline readiness check for Tier B `opencli:weixin` (zero browser launch during doctor).
-async fn probe_opencli_weixin() -> ChannelHealth {
-    if resolved_obsidian_isolation_enabled() {
+pub fn probe_opencli_weixin_with_profile(
+    profile: &crate::profile::ProfileConfig,
+    opencli_bin: Option<PathBuf>,
+) -> ChannelHealth {
+    let disabled = crate::profile::normalize_source_ids(profile.disabled_sources.clone());
+    if is_source_disabled_in(&disabled, "opencli:weixin") {
+        return disabled_channel("opencli:weixin", "primary_source");
+    }
+    if !profile.allows_opencli_weixin() {
         return ChannelHealth {
             id: "opencli:weixin".to_string(),
             category: "primary_source".to_string(),
@@ -2409,10 +2524,10 @@ async fn probe_opencli_weixin() -> ChannelHealth {
             latency_ms: None,
             endpoint: Some("opencli weixin search".to_string()),
             models: vec!["tier_b:public_browser".into(), "weixin:search".into()],
-            detail: "Tier B public browser adapter hard-blocked in isolated profile".to_string(),
+            detail: "Tier B public browser adapter hard-blocked in isolated profile (allow_opencli_weixin_in_isolated=false)".to_string(),
         };
     }
-    let Some(bin_path) = resolve_binary("opencli") else {
+    let Some(bin_path) = opencli_bin else {
         return ChannelHealth {
             id: "opencli:weixin".to_string(),
             category: "primary_source".to_string(),
@@ -2423,6 +2538,11 @@ async fn probe_opencli_weixin() -> ChannelHealth {
             detail: "opencli binary not found on PATH (Tier B public browser)".to_string(),
         };
     };
+    let detail = if profile.is_isolated() {
+        "Tier B public browser adapter ready (isolated opt-in; weixin search --site-session ephemeral; zero host browser cookies; zero live browser probe; weixin download excluded)"
+    } else {
+        "Tier B public browser adapter ready (weixin search --site-session ephemeral; zero live browser probe; weixin download excluded)"
+    };
     ChannelHealth {
         id: "opencli:weixin".to_string(),
         category: "primary_source".to_string(),
@@ -2430,8 +2550,12 @@ async fn probe_opencli_weixin() -> ChannelHealth {
         latency_ms: Some(0),
         endpoint: Some(bin_path.to_string_lossy().to_string()),
         models: vec!["tier_b:public_browser".into(), "weixin:search".into()],
-        detail: "Tier B public browser adapter ready (weixin search --site-session ephemeral; zero live browser probe; weixin download excluded)".to_string(),
+        detail: detail.to_string(),
     }
+}
+
+async fn probe_opencli_weixin(profile: &crate::profile::ProfileConfig) -> ChannelHealth {
+    probe_opencli_weixin_with_profile(profile, resolve_binary("opencli"))
 }
 
 /// Offline readiness check for paid `tikhub-wechat` extractor (zero paid probes even under `--live`).

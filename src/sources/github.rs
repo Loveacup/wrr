@@ -1,9 +1,9 @@
 use super::{slice_lines, SourceAdapter};
-use crate::profile::resolve_binary;
+use crate::profile::{resolve_binary, ProfileConfig};
 use crate::secrets::{sanitize_child_env, SecretStore};
 use crate::types::{
-    canonicalize_locator, normalize_partial_timestamp, now_rfc3339, EvidenceItem, EvidenceTier,
-    OpenResponse, ReadDepth,
+    canonicalize_locator, normalize_partial_timestamp, now_rfc3339, strip_sensitive_query,
+    EvidenceItem, EvidenceTier, OpenResponse, ReadDepth,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -23,6 +23,8 @@ pub struct GitHubAdapter {
     client: reqwest::Client,
     api_base: String,
     gh_bin: Option<String>,
+    profile_override: Option<ProfileConfig>,
+    shared_profile: Option<std::sync::Arc<std::sync::RwLock<Option<ProfileConfig>>>>,
 }
 
 impl GitHubAdapter {
@@ -46,7 +48,99 @@ impl GitHubAdapter {
             client,
             api_base: api_base.into().trim_end_matches('/').to_string(),
             gh_bin,
+            profile_override: None,
+            shared_profile: None,
         }
+    }
+
+    pub fn with_profile(mut self, profile: ProfileConfig) -> Self {
+        self.profile_override = Some(profile);
+        self
+    }
+
+    pub(crate) fn with_shared_profile(
+        mut self,
+        shared: std::sync::Arc<std::sync::RwLock<Option<ProfileConfig>>>,
+    ) -> Self {
+        self.shared_profile = Some(shared);
+        self
+    }
+
+    pub fn is_public_only(&self) -> bool {
+        if let Some(ref p) = self.profile_override {
+            p.effective_github_public_only()
+        } else if let Some(p) = self
+            .shared_profile
+            .as_ref()
+            .and_then(|lock| lock.read().ok().and_then(|g| g.clone()))
+        {
+            p.effective_github_public_only()
+        } else if let Some(p) = self.secrets.profile_override() {
+            p.effective_github_public_only()
+        } else {
+            crate::profile::resolved_github_public_only()
+        }
+    }
+
+    fn format_rest_error(
+        path: &str,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &str,
+        public_only: bool,
+    ) -> anyhow::Error {
+        let code = status.as_u16();
+        let hdr = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let remaining = hdr("x-ratelimit-remaining");
+        let retry_after = hdr("retry-after");
+        let body_low = body.to_ascii_lowercase();
+        let is_rate_limited = code == 429
+            || (code == 403
+                && (remaining == Some("0")
+                    || retry_after.is_some()
+                    || body_low.contains("rate limit")));
+        if is_rate_limited {
+            let limit = hdr("x-ratelimit-limit").unwrap_or("unknown");
+            let rem = remaining.unwrap_or("0");
+            let reset = hdr("x-ratelimit-reset").unwrap_or("unknown");
+            let ra = retry_after.unwrap_or("none");
+            if public_only {
+                return anyhow!(
+                    "github_public_rate_limited: GitHub REST rate limit exceeded on {} (status={}, limit={}, remaining={}, reset={}, retry_after={}; public-only mode does not fall back to tokens or gh CLI)",
+                    path, code, limit, rem, reset, ra
+                );
+            }
+            return anyhow!(
+                "GitHub REST rate limit exceeded on {} (HTTP {}, limit={}, remaining={}, reset={}, retry_after={})",
+                path, code, limit, rem, reset, ra
+            );
+        }
+        if public_only
+            && (code == 401
+                || (code == 403 && path.trim_start_matches('/').starts_with("search/code")))
+        {
+            return anyhow!(
+                "github_public_auth_required: endpoint '{}' requires authentication and is unavailable in unauthenticated public-only mode (status={}; zero token / zero gh CLI fallback)",
+                path, code
+            );
+        }
+        anyhow!(
+            "GitHub REST {} returned HTTP {}: {}",
+            path,
+            code,
+            body.chars().take(180).collect::<String>()
+        )
+    }
+
+    fn is_rate_limit_error(err: &anyhow::Error) -> bool {
+        let s = err.to_string();
+        s.contains("github_public_rate_limited") || s.contains("rate limit exceeded")
     }
 
     pub fn is_trending_query(query: &str) -> bool {
@@ -85,16 +179,18 @@ impl GitHubAdapter {
         &self,
         path: &str,
         query_params: &[(&str, String)],
-        token: &str,
+        token: Option<&str>,
     ) -> Result<Value> {
         let url = format!("{}/{}", self.api_base, path.trim_start_matches('/'));
         let mut req = self
             .client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", token))
             .header("Accept", GITHUB_ACCEPT_JSON)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
             .header("User-Agent", GITHUB_USER_AGENT);
+        if let Some(tok) = token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
         if !query_params.is_empty() {
             req = req.query(query_params);
         }
@@ -104,12 +200,14 @@ impl GitHubAdapter {
             .with_context(|| format!("GitHub REST GET {} failed", path))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "GitHub REST {} returned HTTP {}: {}",
+            return Err(Self::format_rest_error(
                 path,
-                status.as_u16(),
-                body.chars().take(180).collect::<String>()
+                status,
+                &headers,
+                &body,
+                token.is_none(),
             ));
         }
         resp.json::<Value>()
@@ -117,26 +215,31 @@ impl GitHubAdapter {
             .with_context(|| format!("invalid JSON from GitHub REST {}", path))
     }
 
-    async fn rest_get_raw(&self, path: &str, token: &str) -> Result<String> {
+    async fn rest_get_raw(&self, path: &str, token: Option<&str>) -> Result<String> {
         let url = format!("{}/{}", self.api_base, path.trim_start_matches('/'));
-        let resp = self
+        let mut req = self
             .client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", token))
             .header("Accept", GITHUB_ACCEPT_RAW)
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .header("User-Agent", GITHUB_USER_AGENT)
+            .header("User-Agent", GITHUB_USER_AGENT);
+        if let Some(tok) = token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("GitHub REST raw GET {} failed", path))?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "GitHub REST raw {} returned HTTP {}: {}",
+            return Err(Self::format_rest_error(
                 path,
-                status.as_u16(),
-                body.chars().take(180).collect::<String>()
+                status,
+                &headers,
+                &body,
+                token.is_none(),
             ));
         }
         resp.text()
@@ -145,26 +248,31 @@ impl GitHubAdapter {
     }
 
     async fn http_get_raw(&self, url: &str) -> Result<String> {
+        let target = if self.is_public_only() {
+            strip_sensitive_query(url)
+        } else {
+            url.to_string()
+        };
         let resp = self
             .client
-            .get(url)
+            .get(&target)
             .header("User-Agent", GITHUB_USER_AGENT)
             .send()
             .await
-            .with_context(|| format!("GitHub raw HTTP GET {} failed", url))?;
+            .with_context(|| format!("GitHub raw HTTP GET {} failed", target))?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(anyhow!(
                 "GitHub raw HTTP {} returned HTTP {}: {}",
-                url,
+                target,
                 status.as_u16(),
                 body.chars().take(180).collect::<String>()
             ));
         }
         resp.text()
             .await
-            .with_context(|| format!("failed to read text from GitHub raw HTTP {}", url))
+            .with_context(|| format!("failed to read text from GitHub raw HTTP {}", target))
     }
 
     fn build_raw_file_response(
@@ -290,8 +398,36 @@ impl GitHubAdapter {
         &self,
         query: &str,
         max_results: usize,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<Vec<EvidenceItem>> {
+        let public_only = token.is_none();
+        let provider_label = if public_only {
+            "github_public_rest"
+        } else {
+            "github_rest"
+        };
+        let auth_mode = if public_only {
+            "unauthenticated_public_only"
+        } else {
+            "authenticated"
+        };
+        let annotate_public_item = |item: &mut EvidenceItem| {
+            if let Some(obj) = item.metadata.as_object_mut() {
+                obj.insert("auth_mode".to_string(), serde_json::json!(auth_mode));
+                if public_only {
+                    obj.insert("code_search_degraded".to_string(), serde_json::json!(true));
+                    obj.insert(
+                        "degraded_endpoints".to_string(),
+                        serde_json::json!(["search/code"]),
+                    );
+                    obj.insert(
+                        "degraded_reason".to_string(),
+                        serde_json::json!("requires_authentication_skipped_in_public_only_mode"),
+                    );
+                }
+            }
+        };
+
         let mut items: Vec<EvidenceItem> = Vec::new();
         let mut any_request_ok = false;
         let mut last_err: Option<anyhow::Error> = None;
@@ -304,11 +440,19 @@ impl GitHubAdapter {
             {
                 Ok(val) => {
                     any_request_ok = true;
-                    if let Some(item) = Self::repo_json_to_evidence(&val, false, "github_rest") {
+                    if let Some(mut item) =
+                        Self::repo_json_to_evidence(&val, false, provider_label)
+                    {
+                        annotate_public_item(&mut item);
                         items.push(item);
                     }
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if Self::is_rate_limit_error(&e) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -351,13 +495,18 @@ impl GitHubAdapter {
                     token,
                 )
                 .await;
+            if let Err(ref e) = trending_val {
+                if Self::is_rate_limit_error(e) {
+                    return Err(trending_val.unwrap_err());
+                }
+            }
             if matches!(
                 &trending_val,
                 Ok(v) if v.get("items").and_then(|x| x.as_array()).map(|a| a.is_empty()).unwrap_or(true)
             ) || trending_val.is_err()
             {
                 let fallback_q = format!("{} pushed:>{}", base_q, pushed_cutoff);
-                if let Ok(v2) = self
+                match self
                     .rest_get_json(
                         "search/repositories",
                         &[
@@ -370,7 +519,9 @@ impl GitHubAdapter {
                     )
                     .await
                 {
-                    trending_val = Ok(v2);
+                    Ok(v2) => trending_val = Ok(v2),
+                    Err(e2) if Self::is_rate_limit_error(&e2) => return Err(e2),
+                    Err(_) => {}
                 }
             }
             match trending_val {
@@ -378,9 +529,10 @@ impl GitHubAdapter {
                     any_request_ok = true;
                     if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                         for r in arr {
-                            if let Some(item) =
-                                Self::repo_json_to_evidence(r, true, "github_rest")
+                            if let Some(mut item) =
+                                Self::repo_json_to_evidence(r, true, provider_label)
                             {
+                                annotate_public_item(&mut item);
                                 if !items.iter().any(|x| x.locator == item.locator) {
                                     items.push(item);
                                 }
@@ -407,9 +559,10 @@ impl GitHubAdapter {
                     any_request_ok = true;
                     if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                         for r in arr {
-                            if let Some(item) =
-                                Self::repo_json_to_evidence(r, false, "github_rest")
+                            if let Some(mut item) =
+                                Self::repo_json_to_evidence(r, false, provider_label)
                             {
+                                annotate_public_item(&mut item);
                                 if !items.iter().any(|x| x.locator == item.locator) {
                                     items.push(item);
                                 }
@@ -417,12 +570,17 @@ impl GitHubAdapter {
                         }
                     }
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if Self::is_rate_limit_error(&e) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
 
-        // 2. Search code via /search/code (authenticated REST unlocks code search)
-        if items.len() < max_results {
+        // 2. Search code via /search/code (authenticated REST only; skipped in public-only mode)
+        if !public_only && items.len() < max_results {
             let rem = (max_results - items.len()).min(2).to_string();
             if let Ok(val) = self
                 .rest_get_json(
@@ -457,7 +615,8 @@ impl GitHubAdapter {
                             ReadDepth::SnippetOnly,
                         );
                         item.metadata = serde_json::json!({
-                            "provider": "github_rest",
+                            "provider": provider_label,
+                            "auth_mode": auth_mode,
                             "kind": "code",
                             "repository": repo_name,
                             "path": path
@@ -477,7 +636,7 @@ impl GitHubAdapter {
                 .join(" ");
             let rem = (max_results - items.len()).min(3).to_string();
             if !issue_query.is_empty() {
-                if let Ok(val) = self
+                match self
                     .rest_get_json(
                         "search/issues",
                         &[("q", issue_query), ("per_page", rem)],
@@ -485,36 +644,47 @@ impl GitHubAdapter {
                     )
                     .await
                 {
-                    any_request_ok = true;
-                    if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
-                        for iss in arr {
-                            let url = iss.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
-                            if url.is_empty() || items.iter().any(|x| x.locator == url) {
-                                continue;
+                    Ok(val) => {
+                        any_request_ok = true;
+                        if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+                            for iss in arr {
+                                let url = iss.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                                if url.is_empty() || items.iter().any(|x| x.locator == url) {
+                                    continue;
+                                }
+                                let title = iss.get("title").and_then(|v| v.as_str()).unwrap_or(url);
+                                let body = iss.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                                let snippet: String = body.chars().take(420).collect();
+                                let mut item = EvidenceItem::new(
+                                    "github",
+                                    url,
+                                    title,
+                                    snippet,
+                                    EvidenceTier::Primary,
+                                    ReadDepth::SnippetOnly,
+                                );
+                                item.published_at = normalize_partial_timestamp(
+                                    iss.get("created_at").and_then(|v| v.as_str()),
+                                );
+                                item.updated_at = normalize_partial_timestamp(
+                                    iss.get("updated_at").and_then(|v| v.as_str()),
+                                );
+                                item.metadata = serde_json::json!({
+                                    "provider": provider_label,
+                                    "kind": "issue",
+                                    "state": iss.get("state")
+                                });
+                                annotate_public_item(&mut item);
+                                items.push(item);
                             }
-                            let title = iss.get("title").and_then(|v| v.as_str()).unwrap_or(url);
-                            let body = iss.get("body").and_then(|v| v.as_str()).unwrap_or("");
-                            let snippet: String = body.chars().take(420).collect();
-                            let mut item = EvidenceItem::new(
-                                "github",
-                                url,
-                                title,
-                                snippet,
-                                EvidenceTier::Primary,
-                                ReadDepth::SnippetOnly,
-                            );
-                            item.published_at = normalize_partial_timestamp(
-                                iss.get("created_at").and_then(|v| v.as_str()),
-                            );
-                            item.updated_at = normalize_partial_timestamp(
-                                iss.get("updated_at").and_then(|v| v.as_str()),
-                            );
-                            item.metadata = serde_json::json!({
-                                "provider": "github_rest",
-                                "kind": "issue",
-                                "state": iss.get("state")
-                            });
-                            items.push(item);
+                        }
+                    }
+                    Err(e) => {
+                        if Self::is_rate_limit_error(&e) {
+                            return Err(e);
+                        }
+                        if last_err.is_none() {
+                            last_err = Some(e);
                         }
                     }
                 }
@@ -530,12 +700,169 @@ impl GitHubAdapter {
         Ok(items)
     }
 
+    async fn open_api_github_via_rest(
+        &self,
+        locator: &str,
+        parsed: &ApiGitHubLocator,
+        line_range: Option<(usize, usize)>,
+        token: Option<&str>,
+    ) -> Result<OpenResponse> {
+        let public_only = token.is_none();
+        let provider_label = if public_only {
+            "github_public_rest"
+        } else {
+            "github_rest"
+        };
+        let auth_mode = if public_only {
+            "unauthenticated_public_only"
+        } else {
+            "authenticated"
+        };
+        let trimmed = parsed.path.trim_matches('/');
+        if public_only && trimmed.starts_with("search/code") {
+            return Err(anyhow!(
+                "github_public_auth_required: endpoint '{}' requires authentication and is unavailable in unauthenticated public-only mode (status=401; zero token / zero gh CLI fallback)",
+                trimmed
+            ));
+        }
+
+        let segs: Vec<&str> = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed.split('/').collect()
+        };
+        let api_path = if parsed.query_pairs.is_empty() {
+            trimmed.to_string()
+        } else {
+            let qs = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(parsed.query_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .finish();
+            format!("{}?{}", trimmed, qs)
+        };
+
+        let (raw_content, title, kind) = if segs.len() == 4
+            && segs[0] == "repos"
+            && segs[3] == "readme"
+        {
+            let raw = self.rest_get_raw(&api_path, token).await?;
+            (
+                raw,
+                format!("{}/{} README", segs[1], segs[2]),
+                "repository_readme",
+            )
+        } else if segs.len() >= 4 && segs[0] == "repos" && segs[3] == "contents" {
+            let raw = self.rest_get_raw(&api_path, token).await?;
+            (
+                raw,
+                format!("{}/{} ({})", segs[1], segs[2], segs[4..].join("/")),
+                "contents",
+            )
+        } else if segs.len() == 3 && segs[0] == "repos" {
+            let meta = self.rest_get_json(trimmed, &[], token).await?;
+            let desc = meta
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let stars = meta
+                .get("stargazers_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let default_branch = meta
+                .get("default_branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("main");
+            let summary = format!(
+                "# {}/{}\nStars: {} | Default Branch: {}\n\n{}",
+                segs[1], segs[2], stars, default_branch, desc
+            );
+            (
+                summary,
+                format!("{}/{}", segs[1], segs[2]),
+                "repository_metadata",
+            )
+        } else if segs.len() == 5
+            && segs[0] == "repos"
+            && matches!(segs[3], "issues" | "pulls")
+        {
+            let val = self.rest_get_json(trimmed, &[], token).await?;
+            let t = val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(locator)
+                .to_string();
+            let body = val.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let state = val
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            (format!("# {}\nState: {}\n\n{}", t, state, body), t, "issue")
+        } else {
+            let qpairs: Vec<(&str, String)> = parsed
+                .query_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            let val = self.rest_get_json(trimmed, &qpairs, token).await?;
+            (
+                serde_json::to_string_pretty(&val).unwrap_or_default(),
+                format!("api.github.com/{}", trimmed),
+                "api_json",
+            )
+        };
+
+        let normalized = raw_content.replace("\r\n", "\n");
+        let (sliced, range, total, depth) = slice_lines(&normalized, line_range, 160);
+        Ok(OpenResponse {
+            locator: locator.to_string(),
+            canonical_key: canonicalize_locator(locator),
+            source: "github".to_string(),
+            title,
+            tier: EvidenceTier::Primary,
+            read_depth: depth,
+            line_range: Some(range),
+            total_lines: total,
+            content: sliced,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: serde_json::json!({
+                "provider": provider_label,
+                "auth_mode": auth_mode,
+                "kind": kind,
+                "api_path": trimmed,
+            }),
+            published_at: None,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+        })
+    }
+
     async fn open_via_rest(
         &self,
         locator: &str,
         line_range: Option<(usize, usize)>,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<OpenResponse> {
+        let public_only = token.is_none();
+        let provider_label = if public_only {
+            "github_public_rest"
+        } else {
+            "github_rest"
+        };
+        let auth_mode = if public_only {
+            "unauthenticated_public_only"
+        } else {
+            "authenticated"
+        };
+
+        if let Some(parsed_api) = parse_api_github_locator(locator) {
+            return self
+                .open_api_github_via_rest(locator, &parsed_api, line_range, token)
+                .await;
+        }
+
         if let Some(parsed) = parse_raw_github_locator(locator) {
             let api_path = format!(
                 "repos/{}/{}/contents/{}?ref={}",
@@ -544,17 +871,45 @@ impl GitHubAdapter {
                 parsed.path.replace(' ', "%20"),
                 parsed.git_ref.replace(' ', "%20")
             );
-            let raw = self.rest_get_raw(&api_path, token).await?;
-            return Ok(Self::build_raw_file_response(
-                locator,
-                &parsed,
-                &raw,
-                line_range,
-                "github_rest",
-            ));
+            match self.rest_get_raw(&api_path, token).await {
+                Ok(raw) => {
+                    let mut resp = Self::build_raw_file_response(
+                        locator,
+                        &parsed,
+                        &raw,
+                        line_range,
+                        provider_label,
+                    );
+                    if let Some(obj) = resp.metadata.as_object_mut() {
+                        obj.insert("auth_mode".to_string(), serde_json::json!(auth_mode));
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    if public_only
+                        && Self::is_rate_limit_error(&e)
+                        && self.api_base == DEFAULT_GITHUB_API_BASE
+                    {
+                        let safe_url = strip_sensitive_query(locator);
+                        let raw = self.http_get_raw(&safe_url).await?;
+                        let mut resp = Self::build_raw_file_response(
+                            &safe_url,
+                            &parsed,
+                            &raw,
+                            line_range,
+                            "raw_http_public",
+                        );
+                        if let Some(obj) = resp.metadata.as_object_mut() {
+                            obj.insert("auth_mode".to_string(), serde_json::json!(auth_mode));
+                        }
+                        return Ok(resp);
+                    }
+                    return Err(e);
+                }
+            }
         }
 
-        let (re_blob, re_issue, re_repo) = github_locator_regexes();
+        let (re_blob, re_tree, re_issue, re_repo) = github_locator_regexes();
 
         if let Some(cap) = re_blob.captures(locator) {
             let (owner, repo, git_ref, path) = (
@@ -588,7 +943,68 @@ impl GitHubAdapter {
                 wikilinks: Vec::new(),
                 backlinks: Vec::new(),
                 extracted_leads: Vec::new(),
-                metadata: serde_json::json!({ "provider": "github_rest", "kind": "blob" }),
+                metadata: serde_json::json!({
+                    "provider": provider_label,
+                    "auth_mode": auth_mode,
+                    "kind": "blob"
+                }),
+                published_at: None,
+                updated_at: None,
+                observed_at: now_rfc3339(),
+            });
+        }
+
+        if let Some(cap) = re_tree.captures(locator) {
+            let owner = &cap[1];
+            let repo = &cap[2];
+            let git_ref = &cap[3];
+            let path = cap.get(4).map(|m| m.as_str().trim_matches('/')).unwrap_or("");
+            let api_path = if path.is_empty() {
+                format!("repos/{}/{}/contents", owner, repo)
+            } else {
+                format!(
+                    "repos/{}/{}/contents/{}",
+                    owner,
+                    repo,
+                    path.replace(' ', "%20")
+                )
+            };
+            let val = self
+                .rest_get_json(&api_path, &[("ref", git_ref.to_string())], token)
+                .await?;
+            let body = if let Some(arr) = val.as_array() {
+                arr.iter()
+                    .map(|entry| {
+                        let kind = entry.get("type").and_then(|v| v.as_str()).unwrap_or("file");
+                        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("- [{}] {}", kind, name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                serde_json::to_string_pretty(&val).unwrap_or_default()
+            };
+            let (sliced, range, total, depth) = slice_lines(&body, line_range, 160);
+            return Ok(OpenResponse {
+                locator: locator.to_string(),
+                canonical_key: canonicalize_locator(locator),
+                source: "github".to_string(),
+                title: format!("{}/{}@{} ({})", owner, repo, git_ref, if path.is_empty() { "/" } else { path }),
+                tier: EvidenceTier::Primary,
+                read_depth: depth,
+                line_range: Some(range),
+                total_lines: total,
+                content: sliced,
+                vault_zone: None,
+                vault_status: None,
+                wikilinks: Vec::new(),
+                backlinks: Vec::new(),
+                extracted_leads: Vec::new(),
+                metadata: serde_json::json!({
+                    "provider": provider_label,
+                    "auth_mode": auth_mode,
+                    "kind": "tree_contents"
+                }),
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
@@ -628,7 +1044,8 @@ impl GitHubAdapter {
                 backlinks: Vec::new(),
                 extracted_leads: Vec::new(),
                 metadata: serde_json::json!({
-                    "provider": "github_rest",
+                    "provider": provider_label,
+                    "auth_mode": auth_mode,
                     "kind": "issue",
                     "state": val.get("state")
                 }),
@@ -644,10 +1061,19 @@ impl GitHubAdapter {
 
         if let Some(cap) = re_repo.captures(locator) {
             let (owner, repo) = (&cap[1], &cap[2]);
-            let repo_meta = self
+            let repo_meta = match self
                 .rest_get_json(&format!("repos/{}/{}", owner, repo), &[], token)
                 .await
-                .ok();
+            {
+                Ok(meta) => Some(meta),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if Self::is_rate_limit_error(&e) || msg.contains("HTTP 404") || msg.contains("status=401") {
+                        return Err(e);
+                    }
+                    None
+                }
+            };
             let readme_res = self
                 .rest_get_raw(&format!("repos/{}/{}/readme", owner, repo), token)
                 .await;
@@ -658,14 +1084,8 @@ impl GitHubAdapter {
                     format!("{}/{} README", owner, repo),
                     "repository_readme",
                 ),
-                Err(_) => {
-                    let meta = repo_meta.as_ref().ok_or_else(|| {
-                        anyhow!(
-                            "failed to fetch repository metadata or README for {}/{}",
-                            owner,
-                            repo
-                        )
-                    })?;
+                Err(readme_err) => {
+                    let meta = repo_meta.as_ref().ok_or(readme_err)?;
                     let desc = meta
                         .get("description")
                         .and_then(|v| v.as_str())
@@ -720,7 +1140,8 @@ impl GitHubAdapter {
                 backlinks: Vec::new(),
                 extracted_leads: Vec::new(),
                 metadata: serde_json::json!({
-                    "provider": "github_rest",
+                    "provider": provider_label,
+                    "auth_mode": auth_mode,
                     "kind": kind,
                     "owner": owner,
                     "repo": repo,
@@ -894,14 +1315,44 @@ pub fn parse_raw_github_locator(locator: &str) -> Option<RawGitHubLocator> {
     })
 }
 
-fn github_locator_regexes() -> (&'static Regex, &'static Regex, &'static Regex) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiGitHubLocator {
+    pub path: String,
+    pub query_pairs: Vec<(String, String)>,
+}
+
+pub fn parse_api_github_locator(locator: &str) -> Option<ApiGitHubLocator> {
+    let parsed = url::Url::parse(locator.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host != "api.github.com" {
+        return None;
+    }
+    let path = parsed.path().trim_start_matches('/').to_string();
+    let query_pairs = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    Some(ApiGitHubLocator { path, query_pairs })
+}
+
+fn github_locator_regexes() -> (&'static Regex, &'static Regex, &'static Regex, &'static Regex) {
     static RE_BLOB: OnceLock<Regex> = OnceLock::new();
+    static RE_TREE: OnceLock<Regex> = OnceLock::new();
     static RE_ISSUE: OnceLock<Regex> = OnceLock::new();
     static RE_REPO: OnceLock<Regex> = OnceLock::new();
 
     let re_blob = RE_BLOB.get_or_init(|| {
         Regex::new(
             r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/]+)/blob/([^/]+)/([^?#]+)(?:\?[^#]*)?(?:#.*)?$",
+        )
+        .unwrap()
+    });
+    let re_tree = RE_TREE.get_or_init(|| {
+        Regex::new(
+            r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/]+)/tree/([^/?#]+)(?:/([^?#]*))?(?:\?[^#]*)?(?:#.*)?$",
         )
         .unwrap()
     });
@@ -912,7 +1363,7 @@ fn github_locator_regexes() -> (&'static Regex, &'static Regex, &'static Regex) 
     let re_repo = RE_REPO.get_or_init(|| {
         Regex::new(r"^(?i:https?://(?:www\.)?github\.com)/([^/]+)/([^/?#]+)/?$").unwrap()
     });
-    (re_blob, re_issue, re_repo)
+    (re_blob, re_tree, re_issue, re_repo)
 }
 
 #[async_trait]
@@ -930,9 +1381,12 @@ impl SourceAdapter for GitHubAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        if self.is_public_only() {
+            return self.search_via_rest(query, max_results, None).await;
+        }
         // Prefer direct authenticated GitHub REST when GITHUB_TOKEN / GH_TOKEN is available in SecretStore
         if let Some(token) = self.secrets.get_github_token().await {
-            match self.search_via_rest(query, max_results, &token).await {
+            match self.search_via_rest(query, max_results, Some(&token)).await {
                 Ok(items) => return Ok(items),
                 Err(rest_err) => {
                     if self.gh_bin.is_none() {
@@ -1043,12 +1497,15 @@ impl SourceAdapter for GitHubAdapter {
         locator: &str,
         line_range: Option<(usize, usize)>,
     ) -> Result<OpenResponse> {
+        if self.is_public_only() {
+            return self.open_via_rest(locator, line_range, None).await;
+        }
         let raw_parsed = parse_raw_github_locator(locator);
 
         // Direct authenticated GitHub REST when token is resolved in SecretStore
         let mut rest_err_saved: Option<anyhow::Error> = None;
         if let Some(token) = self.secrets.get_github_token().await {
-            match self.open_via_rest(locator, line_range, &token).await {
+            match self.open_via_rest(locator, line_range, Some(&token)).await {
                 Ok(opened) => return Ok(opened),
                 Err(rest_err) => {
                     if self.gh_bin.is_none() && raw_parsed.is_none() {
@@ -1112,7 +1569,7 @@ impl SourceAdapter for GitHubAdapter {
             ));
         }
 
-        let (re_blob, re_issue, re_repo) = github_locator_regexes();
+        let (re_blob, _re_tree, re_issue, re_repo) = github_locator_regexes();
 
         if let Some(cap) = re_blob.captures(locator) {
             let (owner, repo, git_ref, path) = (
