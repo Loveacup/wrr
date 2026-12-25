@@ -18,7 +18,9 @@ use wrr::health_ledger::{
     active_limit_notice_for, load_limit_notices, now_epoch_ms, record_outcome_at,
 };
 use wrr::profile::ProfileConfig;
-use wrr::remote::{map_remote_query_response_to_evidence, RemoteHubClient};
+use wrr::remote::{
+    map_remote_query_response_to_evidence, RemoteHubClient, RemoteHubProbeError,
+};
 use wrr::secrets::SecretStore;
 use wrr::serve::{handle_connection, ServeState};
 use wrr::session::SessionLedger;
@@ -657,8 +659,11 @@ fn m12_sticky_taint_monotonic_across_dedup_remote_open_and_cache() {
     );
 }
 
+static WEBXTRACT_COUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn m13_webxtract_wall_zero_bypass_and_published_at_guard() {
+    let _wx_lock = WEBXTRACT_COUNT_LOCK.lock().await;
     // 1. Live vendored webxtract extracts English + Chinese HTML cleanly
     let en_html = format!(
         r#"<html><head><title>Rust Gateway</title><meta name="date" content="January 2012"><meta property="og:updated_time" content="2026-11-11T00:00:00Z"><meta property="article:modified_time" content="2026-11-12T00:00:00Z"></head><body><article><h1>Rust Gateway</h1><p>{}</p></article></body></html>"#,
@@ -1966,4 +1971,361 @@ async fn r2_concerns_partial_overlay_deny_unknown_mixed_order_and_transient_rete
     assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "explicit brave must not be swallowed by group/web");
     assert!(mixed.evidence.iter().any(|e| e.source == "brave"));
     assert!(mixed.evidence.iter().any(|e| e.source == "exa"));
+}
+
+#[tokio::test]
+async fn m14a_remote_open_group_extractor_passthrough_and_server_gates() {
+    let _wx_lock = WEBXTRACT_COUNT_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Capture POST /v1/open payloads from CLI --remote --group extract --extractor webxtract
+    //    and from RemoteHubClient::open_with_options with group/extractor = None.
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let cap_srv = captured.clone();
+    let rec_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rec_addr = rec_listener.local_addr().unwrap();
+    let rec_url = format!("http://{rec_addr}");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = rec_listener.accept().await {
+            let cap_c = cap_srv.clone();
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&bytes[..pos]).to_ascii_lowercase();
+                            content_len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            header_end = Some(pos + 4);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if bytes.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&bytes);
+                let first_line = raw_req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /v1/health") {
+                    json!({"status": "ok", "version": "0.4.0"}).to_string()
+                } else if first_line.starts_with("POST /v1/open") {
+                    if let Some(end) = header_end {
+                        let parsed: Value =
+                            serde_json::from_slice(&bytes[end..]).unwrap_or_default();
+                        cap_c.lock().unwrap().push(parsed);
+                    }
+                    json!({
+                        "locator": "https://example.org/doc",
+                        "canonical_key": "https://example.org/doc",
+                        "source": "http_fetch",
+                        "title": "Captured Open",
+                        "tier": "primary",
+                        "read_depth": "full_text",
+                        "line_range": [1, 1],
+                        "total_lines": 1,
+                        "content": "Captured response body.",
+                        "metadata": {"extractor": "webxtract"},
+                        "observed_at": "2026-12-25T00:00:00Z"
+                    })
+                    .to_string()
+                } else {
+                    json!({"error": "not found"}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cli_cmd = wrr_cli(dir.path(), &json!({}));
+    cli_cmd.env("WRR_SERVE_TOKEN", "tok-rec").args([
+        "open",
+        "https://example.org/doc",
+        "--remote",
+        &rec_url,
+        "--group",
+        "extract",
+        "--extractor",
+        "webxtract",
+        "--json",
+    ]);
+    let cli_out = tokio::process::Command::from(cli_cmd)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["metadata"]["via_remote_hub"], true);
+
+    let none_secrets = SecretStore::from_in_memory(HashMap::from([(
+        "WRR_SERVE_TOKEN".into(),
+        "tok-rec".into(),
+    )]));
+    let none_hub = RemoteHubClient::with_urls(vec![rec_url.clone()], none_secrets);
+    let _ = none_hub
+        .open_with_options("https://example.org/doc", &OpenOptions::default())
+        .await
+        .unwrap();
+
+    let payloads = captured.lock().unwrap().clone();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["group"], "extract");
+    assert_eq!(payloads[0]["extractor"], "webxtract");
+    assert!(payloads[1].get("group").is_none(), "None group must be omitted");
+    assert!(
+        payloads[1].get("extractor").is_none(),
+        "None extractor must be omitted"
+    );
+
+    // 2. Real wrr serve (ServeState) end-to-end auth, disabled extractor, and verification-wall gates
+    let html_page = format!(
+        "<!doctype html><html><head><title>Remote Gate Test</title></head><body><article><h1>Remote Gate Test</h1><p>{}</p></article></body></html>",
+        "Declarative gateway forwarding preserves group and extractor constraints cleanly. ".repeat(10)
+    );
+    let (page_url, _) =
+        mock_response_server("200 OK", "text/html; charset=utf-8", html_page).await;
+    let wall_html = "<html><body><div>环境异常</div><button id=\"js_verify\">验证</button></body></html>";
+    let (wall_url, _) =
+        mock_response_server("200 OK", "text/html; charset=utf-8", wall_html.into()).await;
+
+    let keys_file = dir.path().join("caller-keys.json");
+    fs::write(
+        &keys_file,
+        json!({
+            "keys": [
+                {
+                    "id": "extract-caller",
+                    "token": "tok-extract-ok",
+                    "scopes": ["open"],
+                    "allowed_groups": ["group/extract"],
+                    "allow_paid": false
+                },
+                {
+                    "id": "tech-caller",
+                    "token": "tok-tech-only",
+                    "scopes": ["open"],
+                    "allowed_groups": ["group/tech-code"],
+                    "allow_paid": false
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ch_file = dir.path().join("channels-m14a.json");
+    fs::write(&ch_file, json!({"schema_version": 1}).to_string()).unwrap();
+    let ch = Arc::new(ChannelsManager::from_path(Some(ch_file.clone())));
+    let auth = Arc::new(CallerAuthStore::new(Some("owner-m14a".into()), Some(keys_file.clone())));
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let srv_secrets = SecretStore::from_in_memory(HashMap::new());
+    let srv_reg = SourceRegistry::new_local_only(srv_secrets.clone(), HashMap::new())
+        .with_allow_loopback_http(true);
+    let srv_eng = ResearchEngine::with_components(JudgeMode::Heuristic, srv_secrets, srv_reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone());
+    let srv_addr = spawn_serve(Arc::new(
+        ServeState::with_engine(srv_eng, Some("owner-m14a".into()))
+            .with_channels_and_auth(ch, auth, state_dir),
+    ))
+    .await;
+    let srv_url = format!("http://{srv_addr}");
+
+    let extract_hub = RemoteHubClient::with_urls(
+        vec![srv_url.clone()],
+        SecretStore::from_in_memory(HashMap::from([(
+            "WRR_SERVE_TOKEN".into(),
+            "tok-extract-ok".into(),
+        )])),
+    );
+    let tech_hub = RemoteHubClient::with_urls(
+        vec![srv_url.clone()],
+        SecretStore::from_in_memory(HashMap::from([(
+            "WRR_SERVE_TOKEN".into(),
+            "tok-tech-only".into(),
+        )])),
+    );
+    let ext_opts = OpenOptions {
+        group: Some("extract".into()),
+        extractor: Some("webxtract".into()),
+        ..Default::default()
+    };
+
+    // 2a. Authorized extract-caller succeeds with webxtract
+    let ok_resp = extract_hub
+        .open_with_options(&page_url, &ext_opts)
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.metadata["via_remote_hub"], true);
+    assert_eq!(ok_resp.metadata["extractor"], "webxtract");
+
+    // 2b. Unauthorized group returns 403 and fails closed (may_fallback == false)
+    let err_tech = tech_hub
+        .open_with_options(&page_url, &ext_opts)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_tech.downcast_ref::<RemoteHubProbeError>(),
+            Some(RemoteHubProbeError::AuthFailed(msg)) if msg.contains("403")
+        ),
+        "expected AuthFailed 403, got: {err_tech}"
+    );
+    assert!(!tech_hub.may_fallback(&err_tech));
+
+    let (vault_code, vault_body) = post_json(
+        srv_addr,
+        "/v1/open",
+        Some("tok-extract-ok"),
+        &json!({"locator": "obsidian://secret.md", "group": "vault"}),
+    )
+    .await;
+    assert_eq!(vault_code, 403);
+    assert_eq!(vault_body["error"], "group_not_allowed");
+
+    // 2c. Verification wall pre-gate returns 422 captcha_required with 0 webxtract calls
+    let before_wall = webxtract_call_count();
+    let (wall_code, wall_body) = post_json(
+        srv_addr,
+        "/v1/open",
+        Some("tok-extract-ok"),
+        &json!({"locator": wall_url, "group": "extract", "extractor": "webxtract"}),
+    )
+    .await;
+    assert_eq!(wall_code, 422);
+    assert_eq!(wall_body["status"], "error");
+    assert_eq!(wall_body["code"], "captcha_required");
+    assert_eq!(webxtract_call_count(), before_wall);
+
+    // 2d. Hot-disabled webxtract in channels.json returns 422 fail-closed with 0 webxtract calls
+    fs::write(
+        &ch_file,
+        json!({
+            "schema_version": 1,
+            "providers": [{"id": "webxtract", "disabled": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let before_dis = webxtract_call_count();
+    let err_dis = extract_hub
+        .open_with_options(&page_url, &ext_opts)
+        .await
+        .unwrap_err();
+    assert!(err_dis.to_string().contains("422"), "err={err_dis}");
+    assert!(!extract_hub.may_fallback(&err_dis));
+    assert_eq!(webxtract_call_count(), before_dis);
+
+    // 2e. profile/registry disabled_sources: ["webxtract"] also returns 422 fail-closed with 0 webxtract calls
+    let ch2 = Arc::new(ChannelsManager::builtin_only());
+    let auth2 = Arc::new(CallerAuthStore::new(Some("owner-m14a".into()), Some(keys_file)));
+    let state2 = dir.path().join("state2");
+    fs::create_dir_all(&state2).unwrap();
+    let s2 = SecretStore::from_in_memory(HashMap::new());
+    let r2 = SourceRegistry::new_local_only(s2.clone(), HashMap::new())
+        .with_allow_loopback_http(true)
+        .with_disabled_sources(vec!["webxtract".into()]);
+    let e2 = ResearchEngine::with_components(JudgeMode::Heuristic, s2, r2)
+        .with_cache_dir(dir.path().join("cache2"))
+        .with_state_dir(&state2)
+        .with_channels_manager(ch2.clone());
+    let srv2_addr = spawn_serve(Arc::new(
+        ServeState::with_engine(e2, Some("owner-m14a".into()))
+            .with_channels_and_auth(ch2, auth2, state2),
+    ))
+    .await;
+    let hub2 = RemoteHubClient::with_urls(
+        vec![format!("http://{srv2_addr}")],
+        SecretStore::from_in_memory(HashMap::from([(
+            "WRR_SERVE_TOKEN".into(),
+            "tok-extract-ok".into(),
+        )])),
+    );
+    let before_prof_dis = webxtract_call_count();
+    let err_prof_dis = hub2
+        .open_with_options(&page_url, &ext_opts)
+        .await
+        .unwrap_err();
+    assert!(err_prof_dis.to_string().contains("422"), "err={err_prof_dis}");
+    assert!(!hub2.may_fallback(&err_prof_dis));
+    assert_eq!(webxtract_call_count(), before_prof_dis);
+}
+
+#[test]
+fn m14a_status_isolated_obsidian_qmd_vault_roots_and_env_isolation() {
+    let root = tempfile::tempdir().unwrap();
+    let tenant_vault = root.path().join("tenant-vault");
+    let host_vault = root.path().join("host-vault");
+    fs::create_dir_all(&tenant_vault).unwrap();
+    fs::create_dir_all(&host_vault).unwrap();
+
+    // 1. obsidian_vault_roots non-empty -> configured_untested
+    let out_roots = wrr_cli(root.path(), &json!({"obsidian_vault_roots": [tenant_vault]}))
+        .env("WRR_OBSIDIAN_VAULT", &host_vault)
+        .args(["status", "--group", "vault", "--view", "full", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_roots.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_roots.stderr)
+    );
+    let j_roots: Value = serde_json::from_slice(&out_roots.stdout).unwrap();
+    let obs_roots = j_roots["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "obsidian_qmd")
+        .unwrap();
+    assert_eq!(obs_roots["state"], "configured_untested");
+
+    // 2. Isolated (disable_remote_fallback=true, empty obsidian_vault_roots) -> missing_config
+    //    even when host sets WRR_OBSIDIAN_VAULT
+    let iso_dir = tempfile::tempdir().unwrap();
+    let out_iso = wrr_cli(
+        iso_dir.path(),
+        &json!({
+            "disable_remote_fallback": true,
+            "obsidian_vault_path": null,
+            "obsidian_vault_roots": []
+        }),
+    )
+    .env("WRR_OBSIDIAN_VAULT", &host_vault)
+    .args(["status", "--group", "vault", "--view", "full", "--json"])
+    .output()
+    .unwrap();
+    assert!(
+        out_iso.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_iso.stderr)
+    );
+    let j_iso: Value = serde_json::from_slice(&out_iso.stdout).unwrap();
+    let obs_iso = j_iso["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "obsidian_qmd")
+        .unwrap();
+    assert_eq!(obs_iso["state"], "missing_config");
 }

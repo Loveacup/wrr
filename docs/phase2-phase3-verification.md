@@ -1,8 +1,10 @@
-# WRR Next Phase 2 + Phase 3 Verification Report (`wrr v0.2.0`)
+# WRR Historical Phase 2 + Phase 3 Verification Report
+
+> **Historical Archive Notice (`WRR v0.4.0`)**: This document records the original Phase 2 + Phase 3 milestone checks prior to the v0.4.0 gateway refactor. For the current **`WRR v0.4.0` Pure Information & Permission Gateway** architecture, 7 core CLI commands, `channels.json`, `webxtract@0.0.7`, `caller-keys.json`, and `wrr.status.v1` contract, see [`../README.md`](../README.md) and [`channel-matrix.md`](channel-matrix.md).
 
 - **Date**: 2026-12-08
 - **Repository**: `https://github.com/Loveacup/wrr`
-- **Version**: `0.2.0` (`Cargo.toml` & compiled binary `~/.local/bin/wrr --version` -> `wrr 0.2.0` without any `DYLD_*` env override)
+- **Historical milestone**: Initial M2/M3/M4 verification snapshot (superseded by `WRR v0.4.0`)
 
 ---
 

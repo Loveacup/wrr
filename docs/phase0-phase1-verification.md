@@ -1,8 +1,10 @@
-# WRR Next Phase 0 + Phase 1 验收报告
+# WRR Historical Phase 0 + Phase 1 Verification Report
 
-> **日期**：2026-12-08  
-> **仓库**：`https://github.com/Loveacup/wrr`（实施目录 `<WORKSPACE>`）  
-> **安全核验**：全仓（`src/`、`tests/`、`docs/`）扫描明文密钥与私有拓扑信息命中 **0** 次。
+> **Historical Archive Notice (`WRR v0.4.0`)**: This document records the original Phase 0 + Phase 1 milestone checks. For the current **`WRR v0.4.0` Pure Information & Permission Gateway** architecture, 7 core CLI commands, `channels.json`, `webxtract@0.0.7`, `caller-keys.json`, and `wrr.status.v1` contract, see [`../README.md`](../README.md) and [`channel-matrix.md`](channel-matrix.md).
+
+> **Date**: 2026-12-08  
+> **Repository**: `https://github.com/Loveacup/wrr`（实施目录 `<WORKSPACE>`）  
+> **Security check**: 0 plaintext secrets or private topology entries found in `src/`, `tests/`, or `docs/`.
 
 ---
 

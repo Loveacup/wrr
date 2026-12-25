@@ -1693,6 +1693,15 @@ impl SourceRegistry {
                                 {
                                     return Err(disabled_source_error(&req_low));
                                 }
+                                if ch_state.config.group(&extract_group).is_some()
+                                    && !html_order.iter().any(|e| e == &req_low)
+                                {
+                                    anyhow::bail!(
+                                        "extractor '{}' is not enabled in {}",
+                                        req_low,
+                                        extract_group
+                                    );
+                                }
                                 html_order = vec![req_low];
                             }
                         }

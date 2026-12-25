@@ -185,6 +185,14 @@ impl Default for ProfileConfig {
     }
 }
 
+impl ProfileConfig {
+    /// True when the profile declares isolation (`disable_remote_fallback` or non-empty
+    /// `obsidian_vault_roots`), locking Obsidian scope against inherited host environment variables.
+    pub fn is_isolated(&self) -> bool {
+        profile_locks_obsidian_scope(self)
+    }
+}
+
 /// Cross-platform user home directory resolution (`HOME` on Unix, `USERPROFILE` / `HOMEDRIVE+HOMEPATH` on Windows).
 pub fn user_home_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

@@ -202,12 +202,24 @@ fn is_provider_configured(
         }
         "opencli" => resolve_binary("opencli").is_some(),
         "obsidian_qmd" => {
-            resolve_binary("qmd").is_some()
+            let has_profile_vault = profile
+                .obsidian_vault_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
                 || profile
-                    .obsidian_vault_path
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty())
-                || std::env::var_os("WRR_OBSIDIAN_VAULT").is_some_and(|v| !v.is_empty())
+                    .obsidian_vault_roots
+                    .iter()
+                    .any(|r| !r.trim().is_empty());
+            if profile.is_isolated() {
+                has_profile_vault
+            } else {
+                has_profile_vault
+                    || resolve_binary("qmd").is_some()
+                    || std::env::var_os("WRR_OBSIDIAN_VAULT")
+                        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+                    || std::env::var_os("WRR_OBSIDIAN_VAULT_ROOTS")
+                        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+            }
         }
         "linear" => {
             secrets.has_fast(&["LINEAR_API_KEY"])
@@ -625,5 +637,131 @@ pub fn build_status_report(
         providers: is_full.then_some(providers_out),
         quotas: is_full.then_some(quotas),
         topology: is_full.then_some(topology),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channels::ChannelsManager;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref v) = self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn test_obsidian_qmd_configured_with_non_empty_vault_roots() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let profile = ProfileConfig {
+            obsidian_vault_path: None,
+            obsidian_vault_roots: vec!["/data/vaults/tenant-a".to_string()],
+            ..Default::default()
+        };
+        assert!(profile.is_isolated());
+        let ch_state = ChannelsManager::builtin_only().snapshot();
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+        assert!(is_provider_configured(
+            "obsidian_qmd",
+            &profile,
+            &secrets,
+            &[],
+            false,
+            &ch_state,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = build_status_report(
+            &ch_state,
+            dir.path(),
+            dir.path(),
+            &profile,
+            &secrets,
+            Some("vault"),
+            StatusView::Full,
+        );
+        let obs = report
+            .providers
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "obsidian_qmd")
+            .unwrap();
+        assert_eq!(obs.state, "configured_untested");
+    }
+
+    #[test]
+    fn test_obsidian_qmd_isolated_empty_roots_ignores_host_env_vault() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _g1 = EnvGuard::set("WRR_OBSIDIAN_VAULT", "/tmp/host-vault");
+        let _g2 = EnvGuard::set("WRR_OBSIDIAN_VAULT_ROOTS", "/tmp/host-vault-root");
+        let ch_state = ChannelsManager::builtin_only().snapshot();
+        let secrets = SecretStore::from_in_memory(HashMap::new());
+
+        let isolated = ProfileConfig {
+            disable_remote_fallback: true,
+            obsidian_vault_path: None,
+            obsidian_vault_roots: Vec::new(),
+            ..Default::default()
+        };
+        assert!(isolated.is_isolated());
+        assert!(!is_provider_configured(
+            "obsidian_qmd",
+            &isolated,
+            &secrets,
+            &[],
+            false,
+            &ch_state,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = build_status_report(
+            &ch_state,
+            dir.path(),
+            dir.path(),
+            &isolated,
+            &secrets,
+            Some("vault"),
+            StatusView::Full,
+        );
+        let obs = report
+            .providers
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "obsidian_qmd")
+            .unwrap();
+        assert_eq!(obs.state, "missing_config");
+
+        let non_isolated = ProfileConfig::default();
+        assert!(!non_isolated.is_isolated());
+        assert!(is_provider_configured(
+            "obsidian_qmd",
+            &non_isolated,
+            &secrets,
+            &[],
+            false,
+            &ch_state,
+        ));
     }
 }

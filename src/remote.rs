@@ -498,6 +498,12 @@ impl RemoteHubClient {
         if let Some(ref sid) = opts.source_status_id {
             body_obj.insert("source_status_id".to_string(), json!(sid));
         }
+        if let Some(ref group) = opts.group {
+            body_obj.insert("group".to_string(), json!(group));
+        }
+        if let Some(ref extractor) = opts.extractor {
+            body_obj.insert("extractor".to_string(), json!(extractor));
+        }
         if opts.allow_paid_monid {
             body_obj.insert("allow_paid_monid".to_string(), json!(true));
             body_obj.insert("max_monid_usd".to_string(), json!(opts.max_monid_usd));
