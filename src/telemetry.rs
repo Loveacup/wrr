@@ -52,7 +52,7 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     static RE_SENSITIVE_PARAM: OnceLock<Regex> = OnceLock::new();
 
     let re_url_creds = RE_URL_CREDS.get_or_init(|| {
-        Regex::new(r#"(?i)(https?://)[^\s/:@'"\x22,;)]+:[^\s/@'"\x22,;)]+@"#).unwrap()
+        Regex::new(r#"(?i)(https?://)[^\s/?#@'"\x22,;)]+@"#).unwrap()
     });
     let re_auth_bearer = RE_AUTH_BEARER.get_or_init(|| {
         Regex::new(r"(?i)Authorization\s*:\s*(?:Bearer|Basic|Token)\s+[^\s,;'\x22]+").unwrap()
@@ -132,15 +132,25 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     if low.contains("skipped:breaker_open") {
         return (FaultClass::UpstreamDegraded, "skipped:breaker_open".to_string());
     }
-    if low.contains("429") || low.contains("rate limit") || low.contains("too many requests") {
-        return (FaultClass::UpstreamDegraded, "http_429_rate_limited".to_string());
-    }
     if low.contains("quota_exhausted")
         || low.contains("quota exhausted")
         || low.contains("http 402")
+        || low.contains("status 402")
         || low.contains("http 432")
+        || low.contains("status 432")
+        || low.contains("payment required")
+        || low.contains("credit limit")
+        || low.contains("credits exhausted")
+        || low.contains("usage limit exceeded")
+        || low.contains("monthly quota")
+        || low.contains("insufficient credits")
+        || low.contains("insufficient balance")
+        || (low.contains("432") && low.contains("quota"))
     {
         return (FaultClass::UpstreamDegraded, "quota_exhausted".to_string());
+    }
+    if low.contains("429") || low.contains("rate limit") || low.contains("too many requests") {
+        return (FaultClass::UpstreamDegraded, "http_429_rate_limited".to_string());
     }
     if low.starts_with("bridge ") || low.starts_with("invalid bridge ") {
         return (FaultClass::UpstreamDegraded, "fetch_bridge_error".to_string());

@@ -966,7 +966,7 @@ impl ResearchEngine {
         };
         let explicit_fast = is_explicit_fast_sources(opts.explicit_sources.as_deref());
         let quick = !opts.deep
-            && opts.judge_mode != JudgeMode::Jev
+            && !matches!(opts.judge_mode, JudgeMode::Jev | JudgeMode::Local)
             && (opts.delivery_mode == DeliveryMode::Fast
                 || (opts.delivery_mode == DeliveryMode::Auto
                     && (!opts.tags.is_empty() || explicit_fast)));
@@ -1250,8 +1250,24 @@ impl ResearchEngine {
             || crate::sources::hithink::intent(&opts.question),
             |ids| ids.iter().any(|id| id == "hithink"),
         );
-        let mut all_descriptors = if quick || !opts.tags.is_empty() || !opts.exclude_sources.is_empty() || hub.prefers("composio:*") || opts.explicit_sources.as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| !id.starts_with("composio:") || hub.prefers(id))) {
+        let needs_explicit_composio_resolve = opts.explicit_sources.as_ref().is_some_and(|ids| {
+            ids.iter().any(|raw| {
+                let low = raw.trim().to_ascii_lowercase();
+                low.starts_with("composio:")
+                    && !hub.prefers("composio:*")
+                    && !hub.prefers(&low)
+                    && self.sources.get(&low).is_none()
+            })
+        });
+        let mut all_descriptors = if !needs_explicit_composio_resolve
+            && (quick
+                || !opts.tags.is_empty()
+                || !opts.exclude_sources.is_empty()
+                || hub.prefers("composio:*")
+                || opts.explicit_sources.as_ref().is_some_and(|ids| {
+                    ids.iter().all(|id| !id.starts_with("composio:") || hub.prefers(id))
+                }))
+        {
             self.sources.descriptors()
         } else {
             self.sources.descriptors_resolved().await

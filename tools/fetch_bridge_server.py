@@ -131,6 +131,11 @@ class UpstreamResponseError(BridgeError):
         super().__init__(code, 502, "upstream_error", upstream_status)
 
 
+class UpstreamTransportError(UpstreamResponseError):
+    def __init__(self, code: str = "upstream_transport_error") -> None:
+        super().__init__(code, None)
+
+
 @dataclasses.dataclass(frozen=True)
 class UpstreamResponse:
     status: int
@@ -323,17 +328,16 @@ class DirectHttpsTransport(UpstreamTransport):
         if not infos:
             raise SsrfBlockedError("dns_empty")
         validated_ips: list[str] = []
+        seen_ips: set[str] = set()
         for info in infos:
             try:
                 ip_raw = info[4][0]
             except (IndexError, TypeError) as exc:
                 raise SsrfBlockedError("dns_invalid") from exc
-            validated_ips.append(validate_global_ip(ip_raw))
-        pinned_ip = validated_ips[0]
-
-        remaining = deadline - self._clock()
-        if remaining <= 0.0:
-            raise UpstreamTimeoutError()
+            validated_ip = validate_global_ip(ip_raw)
+            if validated_ip not in seen_ips:
+                seen_ips.add(validated_ip)
+                validated_ips.append(validated_ip)
 
         req_headers: dict[str, str] = {
             "Host": host,
@@ -352,18 +356,59 @@ class DirectHttpsTransport(UpstreamTransport):
             ssl_ctx = ssl.create_default_context()
 
         conn = None
+        last_os_exc: OSError | None = None
+        for pinned_ip in validated_ips:
+            remaining = deadline - self._clock()
+            if remaining <= 0.0:
+                raise UpstreamTimeoutError()
+            attempt_conn = None
+            try:
+                attempt_conn = self._connection_factory(
+                    host,
+                    pinned_ip,
+                    443,
+                    min(remaining, MAX_UPSTREAM_TIMEOUT),
+                    ssl_ctx,
+                )
+                attempt_conn.putrequest("GET", request_target, skip_host=True, skip_accept_encoding=True)
+                for hk, hv in req_headers.items():
+                    attempt_conn.putheader(hk, hv)
+                attempt_conn.endheaders()
+            except BridgeError:
+                if attempt_conn is not None:
+                    try:
+                        attempt_conn.close()
+                    except Exception:
+                        pass
+                raise
+            except OSError as exc:
+                if attempt_conn is not None:
+                    try:
+                        attempt_conn.close()
+                    except Exception:
+                        pass
+                if _is_timeout_exc(exc):
+                    raise UpstreamTimeoutError() from exc
+                last_os_exc = exc
+                continue
+            except Exception as exc:
+                if attempt_conn is not None:
+                    try:
+                        attempt_conn.close()
+                    except Exception:
+                        pass
+                if _is_timeout_exc(exc):
+                    raise UpstreamTimeoutError() from exc
+                raise UpstreamTransportError() from exc
+            conn = attempt_conn
+            break
+
+        if conn is None:
+            if deadline - self._clock() <= 0.0:
+                raise UpstreamTimeoutError() from last_os_exc
+            raise UpstreamTransportError() from last_os_exc
+
         try:
-            conn = self._connection_factory(
-                host,
-                pinned_ip,
-                443,
-                min(remaining, MAX_UPSTREAM_TIMEOUT),
-                ssl_ctx,
-            )
-            conn.putrequest("GET", request_target, skip_host=True, skip_accept_encoding=True)
-            for hk, hv in req_headers.items():
-                conn.putheader(hk, hv)
-            conn.endheaders()
             if getattr(conn, "sock", None) is not None:
                 rem = deadline - self._clock()
                 if rem <= 0.0:
@@ -404,7 +449,7 @@ class DirectHttpsTransport(UpstreamTransport):
         except Exception as exc:
             if _is_timeout_exc(exc):
                 raise UpstreamTimeoutError() from exc
-            raise UpstreamResponseError("upstream_transport_error") from exc
+            raise UpstreamTransportError() from exc
         finally:
             if conn is not None:
                 try:
@@ -524,18 +569,29 @@ def clean_html(value: Any) -> str:
     return parser.get_text()
 
 
+def _strip_surrogates(s: str) -> str:
+    return s.encode("utf-8", errors="ignore").decode("utf-8")
+
+
 def truncate_utf8_bytes(s: str, max_bytes: int) -> str:
     """Truncate string on UTF-8 code-point boundaries to <= max_bytes."""
-    if len(s.encode("utf-8")) <= max_bytes:
-        return s
-    return s.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    encoded = s.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8")
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
 
 
 def validate_output_url(url: Any) -> str | None:
     """Validate an output hit URL against src/sources/bridge.rs rules."""
     if not isinstance(url, str) or not url.startswith("https://"):
         return None
-    if _has_control_or_space(url) or len(url.encode("utf-8")) > MAX_URL_BYTES:
+    if _has_control_or_space(url):
+        return None
+    try:
+        url_bytes = url.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(url_bytes) > MAX_URL_BYTES:
         return None
     try:
         parsed = urlsplit(url)
@@ -915,6 +971,16 @@ def _collect_video_renderers(root: dict[str, Any], limit: int) -> tuple[list[dic
     return items, non_empty_slots, total_slots
 
 
+def _has_nonempty_voucher(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict)):
+        return len(val) > 0
+    return True
+
+
 class BilibiliSearchAdapter(Adapter):
     id = "bridge:bilibili_search"
     cost = "free_capped"
@@ -1026,8 +1092,8 @@ class BilibiliSearchAdapter(Adapter):
 
         if isinstance(payload, dict):
             data_node = payload.get("data")
-            if payload.get("v_voucher") not in (None, False) or (
-                isinstance(data_node, dict) and data_node.get("v_voucher") not in (None, False)
+            if _has_nonempty_voucher(payload.get("v_voucher")) or (
+                isinstance(data_node, dict) and _has_nonempty_voucher(data_node.get("v_voucher"))
             ):
                 raise UpstreamRateLimitedError(200)
             if "code" in payload and payload["code"] != 0:
@@ -1408,7 +1474,14 @@ def build_default_adapters() -> list[Adapter]:
 
 
 def _serialize_search_response(adapter_id: str, items: list[dict[str, str]]) -> bytes:
-    trimmed = list(items)
+    trimmed = [
+        {
+            **item,
+            "title": _strip_surrogates(item["title"]) if isinstance(item.get("title"), str) else item.get("title", ""),
+            "excerpt": _strip_surrogates(item["excerpt"]) if isinstance(item.get("excerpt"), str) else item.get("excerpt", ""),
+        }
+        for item in items
+    ]
     while True:
         encoded = json.dumps(
             {"id": adapter_id, "items": trimmed},
@@ -1982,6 +2055,8 @@ def validate_config_files(manifest_path: Path, profile_path: Path) -> list[str]:
     fb_manifest = fb.get("manifest")
     if not isinstance(fb_manifest, str) or not Path(fb_manifest).is_absolute():
         errors.append("profile.fetch_bridge.manifest: must be absolute path")
+    elif Path(fb_manifest).expanduser().resolve() != Path(manifest_path).expanduser().resolve():
+        errors.append("profile.fetch_bridge.manifest: path does not match --manifest")
 
     disabled_raw = profile_raw.get("disabled_sources", [])
     disabled_list = (
@@ -2033,7 +2108,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--ledger", default=str(default_ledger_path()))
+    parser.add_argument("--ledger", "--freshness-file", dest="ledger", default=str(default_ledger_path()))
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--extra-adapters", default=None)
     parser.add_argument("--print-manifest", action="store_true")

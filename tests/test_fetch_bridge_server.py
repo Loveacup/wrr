@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import http.client
 import importlib.util
@@ -162,6 +163,15 @@ class ManifestAndCliTests(unittest.TestCase):
             with self.subTest(args=bad_args):
                 proc = run_cli(*bad_args, "--print-manifest")
                 self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+
+    def test_freshness_file_cli_alias_sets_ledger_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "custom-freshness.json"
+            parsed = bridge._build_arg_parser().parse_args(["--freshness-file", str(ledger_path)])
+            self.assertEqual(parsed.ledger, str(ledger_path))
+            proc = run_cli("--freshness-file", str(ledger_path), "--print-manifest")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), EXPECTED_DEFAULT_MANIFEST)
 
 
 class _FakeSock:
@@ -558,6 +568,142 @@ class DirectHttpsTransportTests(unittest.TestCase):
         self.assertTrue(wire_text.startswith("GET /v1?q=rust HTTP/1.1\r\n"))
         self.assertIn("\r\nHost: api.example.com\r\n", wire_text)
 
+    def test_dual_stack_ipv6_connect_oserror_falls_back_to_ipv4_and_deduplicates(self) -> None:
+        conns: list[_FakeConnection] = []
+
+        def factory(host, ip, port, timeout, ssl_context):
+            if ":" in ip:
+                c = _FakeConnection(
+                    host,
+                    ip,
+                    port,
+                    timeout,
+                    exc=OSError(errno.ENETUNREACH, "Network is unreachable"),
+                )
+            else:
+                c = _FakeConnection(
+                    host,
+                    ip,
+                    port,
+                    timeout,
+                    response=_FakeHttpResponse(200, b'{"ok":true}', {"Content-Type": "application/json"}),
+                )
+            conns.append(c)
+            return c
+
+        transport = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(
+                [
+                    "2606:2800:220:1:248:1893:25c8:1946",
+                    "2606:2800:220:1:248:1893:25c8:1946",
+                    "93.184.216.34",
+                ]
+            ),
+            connection_factory=factory,
+        )
+        resp = transport.fetch(
+            "https://api.example.com/v1?q=rust",
+            allowed_hosts=frozenset({"api.example.com"}),
+            timeout=2.5,
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.body, b'{"ok":true}')
+        self.assertEqual(
+            [c.resolved_ip for c in conns],
+            ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"],
+        )
+        self.assertTrue(conns[0].closed)
+        self.assertTrue(conns[1].closed)
+
+    def test_no_retry_after_getresponse_entered(self) -> None:
+        conns: list[_FakeConnection] = []
+
+        class _FailGetResponseConn(_FakeConnection):
+            def getresponse(self) -> _FakeHttpResponse:
+                raise OSError("Connection reset by peer")
+
+        def factory(host, ip, port, timeout, ssl_context):
+            c = _FailGetResponseConn(host, ip, port, timeout)
+            conns.append(c)
+            return c
+
+        transport = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]),
+            connection_factory=factory,
+        )
+        with self.assertRaises(bridge.UpstreamTransportError) as ctx:
+            transport.fetch(
+                "https://api.example.com/v1",
+                allowed_hosts=frozenset({"api.example.com"}),
+                timeout=2.5,
+            )
+        self.assertIsInstance(ctx.exception, bridge.UpstreamResponseError)
+        self.assertEqual(ctx.exception.http_status, 502)
+        self.assertEqual(len(conns), 1)
+        self.assertTrue(conns[0].closed)
+
+    def test_all_ips_fail_raises_transport_error_or_timeout_on_deadline(self) -> None:
+        # (a) all global IPs fail with OSError within deadline -> UpstreamTransportError (502)
+        conns_a: list[_FakeConnection] = []
+
+        def factory_a(host, ip, port, timeout, ssl_context):
+            c = _FakeConnection(host, ip, port, timeout, exc=OSError(errno.ECONNREFUSED, "refused"))
+            conns_a.append(c)
+            return c
+
+        transport_a = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]),
+            connection_factory=factory_a,
+        )
+        with self.assertRaises(bridge.UpstreamTransportError) as ctx_a:
+            transport_a.fetch(
+                "https://api.example.com/v1",
+                allowed_hosts=frozenset({"api.example.com"}),
+                timeout=2.5,
+            )
+        self.assertEqual(ctx_a.exception.http_status, 502)
+        self.assertEqual(len(conns_a), 2)
+        self.assertTrue(all(c.closed for c in conns_a))
+
+        # (b) deadline expires after first IP fails -> second IP not tried, UpstreamTimeoutError (504)
+        now = [0.0]
+        conns_b: list[_FakeConnection] = []
+
+        def factory_b(host, ip, port, timeout, ssl_context):
+            now[0] = 3.0
+            c = _FakeConnection(host, ip, port, timeout, exc=OSError(errno.ENETUNREACH, "unreachable"))
+            conns_b.append(c)
+            return c
+
+        transport_b = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]),
+            connection_factory=factory_b,
+            clock=lambda: now[0],
+        )
+        with self.assertRaises(bridge.UpstreamTimeoutError) as ctx_b:
+            transport_b.fetch(
+                "https://api.example.com/v1",
+                allowed_hosts=frozenset({"api.example.com"}),
+                timeout=2.5,
+            )
+        self.assertEqual(ctx_b.exception.http_status, 504)
+        self.assertEqual(len(conns_b), 1)
+        self.assertTrue(conns_b[0].closed)
+
+        # (c) mixed global IPv6 + private IPv4 still rejected upfront with 0 connects
+        connects_c: list[tuple] = []
+        transport_c = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(["2606:2800:220:1:248:1893:25c8:1946", "10.0.0.1"]),
+            connection_factory=lambda *a, **k: connects_c.append(a),
+        )
+        with self.assertRaises(bridge.SsrfBlockedError):
+            transport_c.fetch(
+                "https://api.example.com/v1",
+                allowed_hosts=frozenset({"api.example.com"}),
+                timeout=2.5,
+            )
+        self.assertEqual(connects_c, [])
+
 
 class _MockTransport:
     def __init__(self, handler) -> None:
@@ -940,6 +1086,63 @@ class BilibiliAndYouTubeAdaptersTests(unittest.TestCase):
                         _stop_test_server(srv, th)
                 self.assertEqual(status, expected)
 
+    def test_bilibili_ignores_empty_or_whitespace_v_voucher_and_blocks_nonempty(self) -> None:
+        valid_card = {"bvid": "BV1xx411c7mD", "title": "LLM Intro", "description": "Valid desc"}
+        ok_cases = [
+            ("empty_str", {"code": 0, "v_voucher": "", "data": {"v_voucher": "", "result": [valid_card]}}),
+            ("whitespace", {"code": 0, "v_voucher": "   ", "data": {"v_voucher": "  \t ", "result": [valid_card]}}),
+            ("empty_containers", {"code": 0, "v_voucher": [], "data": {"v_voucher": {}, "result": [valid_card]}}),
+            ("null_and_false", {"code": 0, "v_voucher": None, "data": {"v_voucher": False, "result": [valid_card]}}),
+        ]
+        for label, payload in ok_cases:
+            with self.subTest(ok_case=label):
+                def handler(rec, p=payload):
+                    if "/x/frontend/finger/spi" in rec["url"]:
+                        return bridge.UpstreamResponse(500, {}, b"")
+                    return bridge.UpstreamResponse(
+                        200, {"content-type": "application/json"}, json.dumps(p).encode("utf-8")
+                    )
+
+                transport = _MockTransport(handler)
+                with tempfile.TemporaryDirectory() as tmp:
+                    srv, th = _start_test_server(transport, Path(tmp) / "ledger.json")
+                    try:
+                        status, data = _post_search(
+                            srv.server_address[1],
+                            {"id": "bridge:bilibili_search", "query": "llm", "limit": 2},
+                        )
+                    finally:
+                        _stop_test_server(srv, th)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(data["items"]), 1)
+
+        block_cases = [
+            ("top_str", {"code": 0, "v_voucher": "v_abc", "data": {"result": [valid_card]}}),
+            ("data_str", {"code": 0, "data": {"v_voucher": "v_xyz", "result": [valid_card]}}),
+            ("top_dict", {"code": 0, "v_voucher": {"token": 1}, "data": {"result": [valid_card]}}),
+            ("data_list", {"code": 0, "data": {"v_voucher": ["v"], "result": [valid_card]}}),
+        ]
+        for label, payload in block_cases:
+            with self.subTest(block_case=label):
+                def handler(rec, p=payload):
+                    if "/x/frontend/finger/spi" in rec["url"]:
+                        return bridge.UpstreamResponse(500, {}, b"")
+                    return bridge.UpstreamResponse(
+                        200, {"content-type": "application/json"}, json.dumps(p).encode("utf-8")
+                    )
+
+                transport = _MockTransport(handler)
+                with tempfile.TemporaryDirectory() as tmp:
+                    srv, th = _start_test_server(transport, Path(tmp) / "ledger.json")
+                    try:
+                        status, _ = _post_search(
+                            srv.server_address[1],
+                            {"id": "bridge:bilibili_search", "query": "llm", "limit": 2},
+                        )
+                    finally:
+                        _stop_test_server(srv, th)
+                self.assertEqual(status, 429)
+
     def test_youtube_extracts_yt_initial_data_iteratively_with_fallback_and_no_cookie(self) -> None:
         yt_data = {
             "contents": {
@@ -1098,6 +1301,42 @@ class AntiPoisoningAndExtraAdaptersTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(data["items"]), 1)
         self.assertEqual(data["items"][0]["title"], "Valid")
+
+    def test_lone_utf16_surrogates_sanitized_without_poisoning_siblings(self) -> None:
+        raw_body = (
+            b'{"hits":['
+            b'{"objectID":"10","title":"Lead \\ud83d Title","url":"https://example.org/ok1","story_text":"Body \\udc00 Text"},'
+            b'{"title":"Bad URL Hit","url":"https://example.org/\\ud800","story_text":"drop only me"},'
+            b'{"objectID":"11","title":"Clean Sibling","url":"https://example.org/ok2","story_text":"Clean excerpt"}'
+            b']}'
+        )
+        transport = _MockTransport(
+            lambda r: bridge.UpstreamResponse(200, {"content-type": "application/json"}, raw_body)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            srv, th = _start_test_server(transport, Path(tmp) / "ledger.json")
+            try:
+                status, data = _post_search(
+                    srv.server_address[1],
+                    {"id": "bridge:hn_algolia", "query": "surrogate", "limit": 8},
+                )
+            finally:
+                _stop_test_server(srv, th)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual(data["items"][0]["url"], "https://example.org/ok1")
+        self.assertEqual(data["items"][0]["title"], "Lead  Title")
+        self.assertEqual(data["items"][0]["excerpt"], "Body  Text")
+        self.assertEqual(data["items"][1]["url"], "https://example.org/ok2")
+
+        serialized = bridge._serialize_search_response(
+            "bridge:hn_algolia",
+            [{"url": "https://example.org/1", "title": "A\ud83dB", "excerpt": "C\udc00D"}],
+        )
+        parsed = json.loads(serialized.decode("utf-8"))
+        self.assertEqual(parsed["items"][0]["title"], "AB")
+        self.assertEqual(parsed["items"][0]["excerpt"], "CD")
+        self.assertIsNone(bridge.validate_output_url("https://example.org/\ud800"))
 
     def test_cjk_byte_truncation_and_128k_response_cap(self) -> None:
         cjk_title = "中" * 300  # 900 UTF-8 bytes
@@ -1615,6 +1854,58 @@ class FreshnessLedgerAndConfigValidatorTests(unittest.TestCase):
             bm_proc = run_cli("--validate-config", "--manifest", str(bad_manifest), "--profile", str(good_profile))
             self.assertEqual(bm_proc.returncode, 1)
             self.assertNotIn(secret_canary, bm_proc.stdout + bm_proc.stderr)
+
+            # Different absolute manifest path with identical contents must fail parity check
+            other_manifest = (Path(tmp) / "other_manifest.json").resolve()
+            other_manifest.write_text(json.dumps(EXPECTED_DEFAULT_MANIFEST, indent=2), encoding="utf-8")
+            mismatch_profile = Path(tmp) / "mismatch_manifest_profile.json"
+            mismatch_profile.write_text(
+                json.dumps(
+                    {
+                        "tavily_api_key": secret_canary,
+                        "fetch_bridge": {
+                            "port": 18995,
+                            "manifest": str(other_manifest),
+                            "grants": EXPECTED_DEFAULT_MANIFEST,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mm_proc = run_cli(
+                "--validate-config",
+                "--manifest",
+                str(manifest_path),
+                "--profile",
+                str(mismatch_profile),
+            )
+            self.assertEqual(mm_proc.returncode, 1)
+            self.assertIn("profile.fetch_bridge.manifest: path does not match --manifest", mm_proc.stderr)
+            self.assertNotIn(secret_canary, mm_proc.stdout + mm_proc.stderr)
+
+            # Unnormalized path resolving to the same manifest must pass parity check
+            unnorm_manifest = str(manifest_path.parent / "." / manifest_path.name)
+            unnorm_profile = Path(tmp) / "unnorm_profile.json"
+            unnorm_profile.write_text(
+                json.dumps(
+                    {
+                        "fetch_bridge": {
+                            "port": 18995,
+                            "manifest": unnorm_manifest,
+                            "grants": EXPECTED_DEFAULT_MANIFEST,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            un_proc = run_cli(
+                "--validate-config",
+                "--manifest",
+                str(manifest_path),
+                "--profile",
+                str(unnorm_profile),
+            )
+            self.assertEqual(un_proc.returncode, 0, msg=un_proc.stderr)
 
 
 if __name__ == "__main__":

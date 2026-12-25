@@ -758,6 +758,50 @@ class TestCacheCheckMode(RolloutTestCase):
         self.assertFalse(payload["needs_migration"])
         self.assertEqual(payload["plist_cache_dir"], os.path.normpath(str(home_state)))
         self.assertEqual(payload["profile_cache_dir"], os.path.normpath(str(home_state)))
+        self.assertEqual(payload["legacy_cache_dirs_present"], [])
+
+    def test_detects_legacy_home_cache_with_missing_or_newer_files(self) -> None:
+        self._write_plist_cache(str(self.state_dir))
+        self._write_profile({"cache_dir": str(self.state_dir)})
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        legacy_dir = self.home / ".cache" / "wrr"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        legacy_file = legacy_dir / "runtime.json"
+        legacy_file.write_text("LEGACY_CONTENT", encoding="utf-8")
+        os.utime(legacy_file, ns=(2_000_000_000_000, 2_000_000_000_000))
+
+        # Missing file in target -> exit 1
+        res_missing = self.run_script(self._check_args())
+        self.assertEqual(res_missing.returncode, 1, f"stdout={res_missing.stdout}")
+        p_missing = json.loads(res_missing.stdout)
+        self.assertFalse(p_missing["unified"])
+        self.assertTrue(p_missing["needs_migration"])
+        self.assertEqual(
+            p_missing["legacy_cache_dirs_present"],
+            [os.path.normpath(str(legacy_dir))],
+        )
+
+        # Older file in target -> exit 1
+        target_file = self.state_dir / "runtime.json"
+        target_file.write_text("OLDER_TARGET", encoding="utf-8")
+        os.utime(target_file, ns=(1_000_000_000_000, 1_000_000_000_000))
+        res_older = self.run_script(self._check_args())
+        self.assertEqual(res_older.returncode, 1, f"stdout={res_older.stdout}")
+        p_older = json.loads(res_older.stdout)
+        self.assertFalse(p_older["unified"])
+        self.assertTrue(p_older["needs_migration"])
+
+        # Newer/equal file in target -> exit 0 even though legacy dir still exists
+        os.utime(target_file, ns=(3_000_000_000_000, 3_000_000_000_000))
+        res_ok = self.run_script(self._check_args())
+        self.assertEqual(res_ok.returncode, 0, f"stdout={res_ok.stdout}")
+        p_ok = json.loads(res_ok.stdout)
+        self.assertTrue(p_ok["unified"])
+        self.assertFalse(p_ok["needs_migration"])
+        self.assertEqual(
+            p_ok["legacy_cache_dirs_present"],
+            [os.path.normpath(str(legacy_dir))],
+        )
 
     def test_same_old_dir_not_matching_target_needs_migration(self) -> None:
         old_dir = self.root / "legacy-cache"
@@ -918,6 +962,110 @@ class TestCacheMigrateMode(RolloutTestCase):
         chk_payload = json.loads(chk.stdout)
         self.assertTrue(chk_payload["unified"])
         self.assertFalse(chk_payload["split_brain"])
+        self.assertFalse(chk_payload["needs_migration"])
+
+    def test_migrates_coexisting_profile_and_default_legacy_cache_with_newer_mtime_wins(self) -> None:
+        dir_p = self.root / "profile-old-cache"
+        dir_legacy = self.home / ".cache" / "wrr"
+        dir_p.mkdir(parents=True, exist_ok=True)
+        dir_legacy.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+        t1000 = 1_000_000_000_000
+        t1500 = 1_500_000_000_000
+        t1800 = 1_800_000_000_000
+        t2000 = 2_000_000_000_000
+        t3000 = 3_000_000_000_000
+
+        p_newer_loser = dir_p / "conflict_newer_in_legacy.json"
+        p_newer_loser.write_text("OLD_FROM_PROFILE", encoding="utf-8")
+        os.utime(p_newer_loser, ns=(t1000, t1000))
+
+        l_newer_winner = dir_legacy / "conflict_newer_in_legacy.json"
+        l_newer_winner.write_text("NEW_FROM_LEGACY", encoding="utf-8")
+        os.utime(l_newer_winner, ns=(t2000, t2000))
+
+        p_winner = dir_p / "conflict_older_in_legacy.json"
+        p_winner.write_text("NEW_FROM_PROFILE", encoding="utf-8")
+        os.utime(p_winner, ns=(t3000, t3000))
+
+        l_older_loser = dir_legacy / "conflict_older_in_legacy.json"
+        l_older_loser.write_text("OLD_FROM_LEGACY", encoding="utf-8")
+        os.utime(l_older_loser, ns=(t1500, t1500))
+
+        l_only = dir_legacy / "only_in_legacy.json"
+        l_only.write_text("ONLY_LEGACY_PAYLOAD", encoding="utf-8")
+        os.utime(l_only, ns=(t1800, t1800))
+
+        with self.plist.open("wb") as fh:
+            plistlib.dump(
+                {
+                    "Label": "local.wrr.serve",
+                    "ProgramArguments": [str(self.target_bin), "serve"],
+                    "EnvironmentVariables": {"WRR_CACHE_DIR": str(self.state_dir)},
+                },
+                fh,
+            )
+        self.profile.write_text(json.dumps({"cache_dir": str(dir_p)}) + "\n", encoding="utf-8")
+        os.chmod(self.profile, 0o600)
+
+        res = self.run_script(
+            [
+                "--migrate-cache-dir",
+                "--plist",
+                str(self.plist),
+                "--profile",
+                str(self.profile),
+                "--state-cache-dir",
+                str(self.state_dir),
+                "--backup-dir",
+                str(self.backup_dir),
+            ]
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        summary = json.loads(res.stdout)
+        self.assertGreaterEqual(summary["updated_newer_files"], 1)
+        self.assertGreaterEqual(summary["skipped_existing"], 1)
+
+        for secret in ("OLD_FROM_PROFILE", "NEW_FROM_LEGACY", "NEW_FROM_PROFILE", "OLD_FROM_LEGACY", "ONLY_LEGACY_PAYLOAD"):
+            self.assertNotIn(secret, res.stdout + res.stderr)
+
+        dst1 = self.state_dir / "conflict_newer_in_legacy.json"
+        self.assertEqual(dst1.read_text(encoding="utf-8"), "NEW_FROM_LEGACY")
+        self.assertEqual(dst1.stat().st_mtime_ns, t2000)
+
+        dst2 = self.state_dir / "conflict_older_in_legacy.json"
+        self.assertEqual(dst2.read_text(encoding="utf-8"), "NEW_FROM_PROFILE")
+        self.assertEqual(dst2.stat().st_mtime_ns, t3000)
+
+        dst3 = self.state_dir / "only_in_legacy.json"
+        self.assertEqual(dst3.read_text(encoding="utf-8"), "ONLY_LEGACY_PAYLOAD")
+        self.assertEqual(dst3.stat().st_mtime_ns, t1800)
+
+        overwritten_backups = list((self.backup_dir / "overwritten").glob("*conflict_newer_in_legacy.json"))
+        self.assertEqual(len(overwritten_backups), 1)
+        self.assertEqual(overwritten_backups[0].read_text(encoding="utf-8"), "OLD_FROM_PROFILE")
+        self.assertEqual(stat.S_IMODE(overwritten_backups[0].stat().st_mode), 0o600)
+
+        skipped_backups = list((self.backup_dir / "skipped-older").glob("*conflict_older_in_legacy.json"))
+        self.assertEqual(len(skipped_backups), 1)
+        self.assertEqual(skipped_backups[0].read_text(encoding="utf-8"), "OLD_FROM_LEGACY")
+        self.assertEqual(stat.S_IMODE(skipped_backups[0].stat().st_mode), 0o600)
+
+        chk = self.run_script(
+            [
+                "--check",
+                "--plist",
+                str(self.plist),
+                "--profile",
+                str(self.profile),
+                "--state-cache-dir",
+                str(self.state_dir),
+            ]
+        )
+        self.assertEqual(chk.returncode, 0, f"stdout={chk.stdout}\nstderr={chk.stderr}")
+        chk_payload = json.loads(chk.stdout)
+        self.assertTrue(chk_payload["unified"])
         self.assertFalse(chk_payload["needs_migration"])
 
 

@@ -436,6 +436,7 @@ async fn w11_judge_local_keeps_terminal_judge_and_direct_denied_propagates() {
     let (brave, _) = mock_http(200, json!({"web":{"results":[]}})).await;
     let (bocha, _) = mock_http(200, json!({"data":{"webPages":{"value":[]}}})).await;
     let (llm, llm_calls) = mock_llm_server(json!({
+        "queries": {"tavily": ["aurora"], "exa": ["aurora"]},
         "should_continue": false,
         "sufficient": true,
         "open_gaps": [],
@@ -463,11 +464,11 @@ async fn w11_judge_local_keeps_terminal_judge_and_direct_denied_propagates() {
         })
         .await
         .unwrap();
-    assert_eq!(resp.max_hops, 1);
+    assert_eq!(resp.max_hops, 3);
     assert_eq!(resp.hops_executed, 1);
-    assert_eq!(resp.judgment.planner_used, "heuristic");
+    assert_eq!(resp.judgment.planner_used, "local");
     assert_eq!(resp.judgment.backend_used, "local:mock-planner-judge");
-    assert!(llm_calls.load(Ordering::SeqCst) > 0);
+    assert!(llm_calls.load(Ordering::SeqCst) >= 2);
 
     // 917 check_direct_query rejects invalid direct query env even with multi-source explicit fast path
     let root = tempfile::tempdir().unwrap();
@@ -539,6 +540,187 @@ async fn w11_judge_local_keeps_terminal_judge_and_direct_denied_propagates() {
     assert!(jev_opts.deep && jev_opts.max_hops > 1 && jev_opts.delivery_mode != DeliveryMode::Fast);
 }
 
+#[tokio::test]
+async fn w14a_cold_cache_dynamic_composio_resolves_in_quick_mode_while_builtin_and_regular_skip_discovery() {
+    use wrr::profile::ProfileConfig;
+    use wrr::remote::RemoteHubClient;
+    use wrr::sources::composio::ComposioClient;
+
+    let ca_calls = Arc::new(AtomicUsize::new(0));
+    let ca_calls_srv = ca_calls.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let composio_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let ca = ca_calls_srv.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut req_line = String::new();
+                if stream.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                if len > 0 {
+                    let mut buf = vec![0u8; len];
+                    let _ = stream.read_exact(&mut buf).await;
+                }
+                let (status, body) = if target.starts_with("/connected_accounts") {
+                    ca.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        json!({
+                            "items": [
+                                {"id": "ca_reddit_1", "user_id": "u1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": {"slug": "reddit"}},
+                                {"id": "ca_news_1", "user_id": "u1", "status": "ACTIVE", "created_at": "2026-12-08T01:00:00Z", "toolkit": {"slug": "newsapi_mock"}}
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/REDDIT_SEARCH_ACROSS_SUBREDDITS" {
+                    ("200 OK", json!({"slug": "REDDIT_SEARCH_ACROSS_SUBREDDITS", "version": "20261201_01"}).to_string())
+                } else if target == "/tools/REDDIT_RETRIEVE_POST_COMMENTS" {
+                    ("200 OK", json!({"slug": "REDDIT_RETRIEVE_POST_COMMENTS", "version": "20261201_01"}).to_string())
+                } else if target.starts_with("/tools?toolkit_slug=newsapi_mock") {
+                    (
+                        "200 OK",
+                        json!({
+                            "items": [{
+                                "slug": "NEWSAPI_MOCK_SEARCH_ARTICLES",
+                                "version": "20261201_01",
+                                "description": "Search recent mock news articles",
+                                "input_parameters": {
+                                    "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+                                    "required": ["query"]
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target == "/tools/execute/NEWSAPI_MOCK_SEARCH_ARTICLES" {
+                    (
+                        "200 OK",
+                        json!({
+                            "successful": true,
+                            "data": {
+                                "results": [{
+                                    "title": "Dynamic Composio Hit",
+                                    "url": "https://news.example/dyn-1",
+                                    "snippet": "Cold cache dynamic composio result."
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (exa_url, _) = mock_http(
+        200,
+        json!({"results":[{"url":"https://exa.example/1","title":"Rust","highlights":["Rust guide."]}]}),
+    )
+    .await;
+
+    let cases = [
+        ("regular_exa_github", vec!["exa".into(), "github".into()], 0usize, false),
+        ("builtin_composio_reddit", vec!["exa".into(), "composio:reddit".into()], 0usize, false),
+        ("dynamic_composio_cold", vec!["exa".into(), "composio:newsapi_mock".into()], 1usize, true),
+    ];
+
+    for (label, explicit, expected_ca_calls, expect_dynamic_used) in cases {
+        let cache = tempfile::tempdir().unwrap();
+        ca_calls.store(0, Ordering::SeqCst);
+        let secrets = SecretStore::from_in_memory(HashMap::from([
+            ("EXA_API_KEY".into(), "fixture".into()),
+            ("COMPOSIO_API_KEY".into(), "fixture".into()),
+        ]));
+        let composio = Arc::new(ComposioClient::with_config(
+            secrets.clone(),
+            &composio_base,
+            cache.path().to_path_buf(),
+            ProfileConfig::default(),
+        ));
+        let exa = Arc::new(ExaDirectAdapter::with_api_base(secrets.clone(), &exa_url));
+        let gh_calls = Arc::new(AtomicUsize::new(0));
+        let reddit_calls = Arc::new(AtomicUsize::new(0));
+        let sources = SourceRegistry::with_composio_and_exa(
+            secrets.clone(),
+            HashMap::new(),
+            RemoteHubClient::disabled(secrets.clone()),
+            composio,
+            exa,
+        )
+        .with_adapter(Arc::new(StaticSearchAdapter {
+            id: "github",
+            calls: gh_calls,
+            items: vec![EvidenceItem::new(
+                "github",
+                "https://github.com/rust-lang/rust",
+                "rust",
+                "rust repo",
+                EvidenceTier::Primary,
+                ReadDepth::SnippetOnly,
+            )],
+        }))
+        .with_adapter(Arc::new(StaticSearchAdapter {
+            id: "composio:reddit",
+            calls: reddit_calls,
+            items: vec![EvidenceItem::new(
+                "composio:reddit",
+                "https://www.reddit.com/r/rust/comments/abc/test/",
+                "rust thread",
+                "reddit summary",
+                EvidenceTier::Primary,
+                ReadDepth::SnippetOnly,
+            )],
+        }));
+        let engine = ResearchEngine::with_components(JudgeMode::Auto, secrets, sources)
+            .with_cache_dir(cache.path());
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "rust news".into(),
+                judge_mode: JudgeMode::Auto,
+                delivery_mode: DeliveryMode::Auto,
+                explicit_sources: Some(explicit),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.max_hops, 1, "case={label}");
+        assert_eq!(
+            ca_calls.load(Ordering::SeqCst),
+            expected_ca_calls,
+            "case={label} unexpected connected_accounts call count"
+        );
+        if expect_dynamic_used {
+            assert!(
+                resp.sources_used.iter().any(|s| s == "composio:newsapi_mock"),
+                "case={label} expected composio:newsapi_mock in sources_used={:?} errors={:?}",
+                resp.sources_used,
+                resp.source_errors
+            );
+        }
+    }
+}
+
 // =========================================================================
 // Cycle 2 — W1.1.2 + W1.1.3: quota_exhausted 6h cooldown & admission skip
 // =========================================================================
@@ -588,7 +770,18 @@ fn w11_fault_classification_distinguishes_quota_exhausted_and_rate_limited() {
         "quota_exhausted",
         "quota exhausted",
         "HTTP 402",
+        "status 402",
         "HTTP 432",
+        "status 432",
+        "HTTP 429 quota_exhausted",
+        "HTTP 429 insufficient credits",
+        "payment required",
+        "credit limit",
+        "credits exhausted",
+        "usage limit exceeded",
+        "monthly quota",
+        "insufficient credits",
+        "insufficient balance",
     ] {
         let (fc, rc) = classify_error(msg);
         assert_eq!(fc, FaultClass::UpstreamDegraded, "msg={msg}");
@@ -1058,6 +1251,11 @@ fn main() {
             || std::env::var_os("SOPS_AGE_KEY_FILE").is_some(),
         "expected SOPS_AGE_KEY or SOPS_AGE_KEY_FILE"
     );
+    if let Some(key_file) = std::env::var_os("SOPS_AGE_KEY_FILE") {
+        let kf = key_file.to_string_lossy();
+        assert!(!kf.starts_with('~'), "SOPS_AGE_KEY_FILE must be expanded before spawn: {}", kf);
+        assert!(std::path::Path::new(kf.as_ref()).is_file(), "SOPS_AGE_KEY_FILE missing: {}", kf);
+    }
     if fs::metadata(format!("{bundle}.fail")).is_ok() {
         eprintln!("mock sops decrypt error");
         std::process::exit(1);
@@ -1240,6 +1438,27 @@ fn w12_offline_doctor_degrades_gracefully_for_missing_key_kms_hybrid_and_corrupt
             true,
             true,
         ),
+        (
+            "pgp_present",
+            true,
+            json!({"age": [{"recipient": "age1mock"}], "pgp": [{"fp": "ABC"}]}),
+            false,
+            false,
+        ),
+        (
+            "key_groups_present",
+            true,
+            json!({"age": [{"recipient": "age1mock"}], "key_groups": [{"age": ["age1mock"]}]}),
+            false,
+            false,
+        ),
+        (
+            "shamir_threshold_gt_1",
+            true,
+            json!({"age": [{"recipient": "age1mock"}], "shamir_threshold": 2}),
+            false,
+            false,
+        ),
     ];
 
     for (label, write_key, meta, fail_sops, expect_called) in cases {
@@ -1381,6 +1600,75 @@ async fn w12_isolated_offline_store_blocks_op_and_redacts_overlapping_secrets() 
     assert!(!redacted.contains(&short_secret));
 }
 
+#[test]
+fn w14a_offline_sops_expands_tilde_key_file_and_loads_extra_bundles() {
+    let bins = compile_mock_sops_and_op_bins();
+    let root = tempfile::tempdir().unwrap();
+    let keys_dir = root.path().join("custom_age");
+    fs::create_dir_all(&keys_dir).unwrap();
+    fs::write(
+        keys_dir.join("keys.txt"),
+        "AGE-SECRET-KEY-1MOCKFAKEKEY0000000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+
+    let fake_secret = ["sk", "-mock-extra-bundle-ds-44556677"].concat();
+    let extra_bundle = root.path().join("extra.sops.json");
+    fs::write(
+        &extra_bundle,
+        json!({
+            "DEEPSEEK_API_KEY": "ENC[AES256_GCM,data:mock]",
+            "sops": {
+                "age": [{"recipient": "age1mockrecipient"}],
+                "version": "3.9.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        format!("{}.plain.json", extra_bundle.display()),
+        json!({"DEEPSEEK_API_KEY": fake_secret}).to_string(),
+    )
+    .unwrap();
+
+    let config = root.path().join("profile.json");
+    fs::write(
+        &config,
+        json!({
+            "extra_sops_bundle_paths": [extra_bundle],
+            "op_secret_refs": {"DEEPSEEK_API_KEY": "Vault/item_ds/credential"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wrr"));
+    cmd.env_clear()
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .env("PATH", bins.path())
+        .env("WRR_CACHE_DIR", root.path().join("cache"))
+        .env("WRR_PROFILE_PATH", &config)
+        .env("SOPS_AGE_KEY_FILE", "~/custom_age/keys.txt");
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let out = cmd.args(["doctor", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(&fake_secret), "secret leaked to stdout");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(find_channel_status(&report, "model_search:deepseek"), "ok");
+    assert_eq!(
+        fs::read_to_string(format!("{}.called", extra_bundle.display())).unwrap(),
+        "1"
+    );
+    assert!(!root.path().join("op_called.sentinel").exists());
+}
+
 // =========================================================================
 // Cycle 4 — W1.2.2: Unified error URL redaction & linear-time regex audit
 // =========================================================================
@@ -1439,7 +1727,7 @@ fn w12_sanitize_error_and_feedback_redact_all_params_fragments_and_url_creds() {
     sentinels.push(http_pw.clone());
 
     let raw = format!(
-        "request failed https://alice:{https_pw}@api.example.com/v1?{}#access_token={frag_secret} and http://bob:{http_pw}@other.example.com/path?email=user@example.com {}",
+        "request failed https://alice:{https_pw}@api.example.com/v1?{}#access_token={frag_secret} and http://bob:{http_pw}@other.example.com/path?email=user@example.com and https://tokonly123@t.example.com/a and https://:passonly456@p.example.com/b and https://example.com/@handle {}",
         query_parts.join("&"),
         kv_parts.join(" ")
     );
@@ -1450,7 +1738,13 @@ fn w12_sanitize_error_and_feedback_redact_all_params_fragments_and_url_creds() {
     assert!(out_err.contains("REDACTED"), "out={out_err}");
     assert!(out_err.contains("https://<REDACTED>@api.example.com/v1"), "out={out_err}");
     assert!(out_err.contains("http://<REDACTED>@other.example.com/path"), "out={out_err}");
+    assert!(out_err.contains("https://<REDACTED>@t.example.com/a"), "out={out_err}");
+    assert!(out_err.contains("https://<REDACTED>@p.example.com/b"), "out={out_err}");
+    assert!(out_err.contains("https://example.com/@handle"), "path @handle must survive: {out_err}");
     assert!(out_err.contains("email=user@example.com"), "non-cred @ in query must survive: {out_err}");
+    for s in ["tokonly123", "passonly456"] {
+        assert!(!out_err.contains(s), "sentinel {s} leaked in: {out_err}");
+    }
     for s in &sentinels {
         assert!(!out_err.contains(s), "sentinel {s} leaked in: {out_err}");
     }
@@ -1579,6 +1873,113 @@ async fn w12_source_errors_and_serve_error_json_sanitize_url_secrets() {
     assert!(!err_msg.contains(open_key), "serve leaked open_key: {err_msg}");
     assert!(!err_msg.contains(open_tok), "serve leaked open_tok: {err_msg}");
     assert!(err_msg.contains("REDACTED"), "expected REDACTED in serve error: {err_msg}");
+}
+
+#[tokio::test]
+async fn w14a_serve_error_json_and_captcha_redact_opaque_env_and_cache_secrets() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wrr::profile::ProfileConfig;
+    use wrr::serve::{handle_connection, ServeState};
+    use wrr::sources::web_extract::CaptchaRequiredError;
+    use wrr::types::OpenResponse;
+
+    let opaque_env = "zxq987654321opaqueenv";
+    let tmp = tempfile::tempdir().unwrap();
+    let env_file = tmp.path().join("opaque.env");
+    fs::write(&env_file, format!("OPAQUE_ENV_SECRET={opaque_env}\n")).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.env_file_path = Some(env_file.to_string_lossy().to_string());
+    let secrets = SecretStore::with_profile_isolated(profile);
+    // Do NOT pre-fetch OPAQUE_ENV_SECRET into cache; redact() must cover env_file_map directly.
+
+    struct CaptchaStubAdapter {
+        wall_url: String,
+        wall_reason: String,
+    }
+    #[async_trait]
+    impl SourceAdapter for CaptchaStubAdapter {
+        fn id(&self) -> &str {
+            "obsidian_qmd"
+        }
+        fn display_name(&self) -> &str {
+            "Captcha Stub"
+        }
+        fn dialect_hint(&self) -> &str {
+            "test"
+        }
+        async fn search(&self, _q: &str, _max: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+            Ok(vec![])
+        }
+        async fn open(
+            &self,
+            _locator: &str,
+            _line_range: Option<(usize, usize)>,
+        ) -> anyhow::Result<OpenResponse> {
+            Err(CaptchaRequiredError {
+                wall_kind: "cloudflare".into(),
+                url: self.wall_url.clone(),
+                reason: self.wall_reason.clone(),
+            }
+            .into())
+        }
+    }
+
+    let sources = SourceRegistry::new_local_only(secrets.clone(), HashMap::new()).with_adapter(
+        Arc::new(CaptchaStubAdapter {
+            wall_url: format!("https://example.com/item/{opaque_env}"),
+            wall_reason: format!("challenge embedded {opaque_env}"),
+        }),
+    );
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, sources)
+        .with_cache_dir(tmp.path());
+    let state = Arc::new(ServeState::with_engine(engine, None));
+
+    // 1. /v1/open depth parse error echoes caller value -> opaque .env secret must be redacted
+    let req_body = json!({"locator": "obsidian://note", "depth": opaque_env}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st1 = state.clone();
+    let s1 = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let _ = handle_connection(stream, st1).await;
+        }
+    });
+    let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let raw1 = format!(
+        "POST /v1/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    c1.write_all(raw1.as_bytes()).await.unwrap();
+    let mut resp1 = String::new();
+    c1.read_to_string(&mut resp1).await.unwrap();
+    s1.await.unwrap();
+    let body1 = resp1.split_once("\r\n\r\n").unwrap().1;
+    assert!(!body1.contains(opaque_env), "depth error leaked opaque .env secret: {body1}");
+    assert!(body1.contains("<REDACTED>"), "expected <REDACTED> in depth error: {body1}");
+
+    // 2. /v1/open CaptchaRequiredError JSON string values must redact opaque .env secret
+    let cap_body = json!({"locator": "obsidian://captcha-check"}).to_string();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let st2 = state.clone();
+    let s2 = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener2.accept().await {
+            let _ = handle_connection(stream, st2).await;
+        }
+    });
+    let mut c2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let raw2 = format!(
+        "POST /v1/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cap_body}",
+        cap_body.len()
+    );
+    c2.write_all(raw2.as_bytes()).await.unwrap();
+    let mut resp2 = String::new();
+    c2.read_to_string(&mut resp2).await.unwrap();
+    s2.await.unwrap();
+    let body2 = resp2.split_once("\r\n\r\n").unwrap().1;
+    assert!(!body2.contains(opaque_env), "captcha JSON leaked opaque .env secret: {body2}");
+    assert!(body2.contains("<REDACTED>"), "expected <REDACTED> in captcha JSON: {body2}");
 }
 
 #[test]

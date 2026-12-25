@@ -262,7 +262,7 @@ fi
 
 if [ "$MODE" = "check" ]; then
   "$PYTHON_BIN" -c '
-import json, os, plistlib, sys
+import json, os, plistlib, stat, sys
 
 plist_path, profile_path, target_raw = sys.argv[1:4]
 
@@ -305,15 +305,70 @@ if os.path.exists(profile_path):
         sys.stderr.write("macos_atomic_rollout: failed to parse profile.json\n")
         sys.exit(2)
 
-unified = (plist_dir == target_dir and profile_dir == target_dir)
+def is_within(base_real, candidate_real):
+    try:
+        return os.path.commonpath([base_real, candidate_real]) == base_real
+    except ValueError:
+        return False
+
+def dir_has_missing_or_newer_files(old_dir, dst_dir):
+    old_real = os.path.realpath(old_dir)
+    for root, dirnames, filenames in os.walk(old_dir, followlinks=False):
+        rel_root = os.path.relpath(root, old_dir)
+        dst_root = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+
+        for dname in list(dirnames):
+            src_d = os.path.join(root, dname)
+            if os.path.islink(src_d):
+                if not is_within(old_real, os.path.realpath(src_d)):
+                    continue
+                if not os.path.lexists(os.path.join(dst_root, dname)):
+                    return True
+
+        for fname in filenames:
+            src_f = os.path.join(root, fname)
+            dst_f = os.path.join(dst_root, fname)
+            if os.path.islink(src_f):
+                if not is_within(old_real, os.path.realpath(src_f)):
+                    continue
+                if not os.path.lexists(dst_f):
+                    return True
+                continue
+            src_st = os.lstat(src_f)
+            if not stat.S_ISREG(src_st.st_mode):
+                continue
+            if not os.path.lexists(dst_f):
+                return True
+            dst_st = os.lstat(dst_f)
+            if stat.S_ISREG(dst_st.st_mode) and src_st.st_mtime_ns > dst_st.st_mtime_ns:
+                return True
+    return False
+
+default_legacy_cache = os.path.normpath(os.path.expanduser("~/.cache/wrr"))
+target_real = os.path.realpath(target_dir)
+legacy_cache_dirs_present = []
+seen_reals = {target_real}
+for candidate in (plist_dir, profile_dir, default_legacy_cache):
+    if candidate and os.path.isdir(candidate):
+        cand_real = os.path.realpath(candidate)
+        if cand_real not in seen_reals:
+            seen_reals.add(cand_real)
+            legacy_cache_dirs_present.append(candidate)
+
+config_unified = (plist_dir == target_dir and profile_dir == target_dir)
 split_brain = (plist_dir != profile_dir)
-needs_migration = not unified
+legacy_needs_migration = any(
+    dir_has_missing_or_newer_files(d, target_dir) for d in legacy_cache_dirs_present
+)
+needs_migration = (not config_unified) or legacy_needs_migration
+unified = not needs_migration
 
 print(json.dumps({
     "unified": unified,
     "target_state_cache_dir": target_dir,
     "plist_cache_dir": plist_dir,
     "profile_cache_dir": profile_dir,
+    "legacy_cache_dirs_present": legacy_cache_dirs_present,
     "split_brain": split_brain,
     "needs_migration": needs_migration,
 }, indent=2))
@@ -344,8 +399,9 @@ def is_within(base_real, candidate_real):
     except ValueError:
         return False
 
-def atomic_write_bytes(path, data, mode):
+def atomic_write_bytes(path, data, mode, times_ns=None):
     parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     tmp_path = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
@@ -354,11 +410,32 @@ def atomic_write_bytes(path, data, mode):
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_path, mode)
+        if times_ns is not None:
+            os.utime(tmp_path, ns=times_ns)
         os.replace(tmp_path, path)
     except Exception:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
+
+def write_cold_backup(backup_dir, bucket, source_idx, rel_path, file_path):
+    dest = os.path.join(backup_dir, bucket, f"{source_idx}-{os.path.normpath(rel_path)}")
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    cur = os.path.abspath(parent)
+    base = os.path.abspath(backup_dir)
+    while True:
+        os.chmod(cur, 0o700)
+        if cur == base:
+            break
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    st = os.lstat(file_path)
+    with open(file_path, "rb") as rf:
+        body = rf.read()
+    atomic_write_bytes(dest, body, 0o600, times_ns=(st.st_atime_ns, st.st_mtime_ns))
 
 target_dir = norm(target_raw)
 if target_dir is None:
@@ -411,9 +488,10 @@ env_map = pdata.get("EnvironmentVariables")
 plist_old = norm(env_map.get("WRR_CACHE_DIR")) if isinstance(env_map, dict) else None
 profile_old = norm(jdata.get("cache_dir")) if isinstance(jdata, dict) else None
 
+default_legacy_cache = os.path.normpath(os.path.expanduser("~/.cache/wrr"))
 sources = []
 seen_reals = {target_real}
-for candidate in (plist_old, profile_old):
+for candidate in (plist_old, profile_old, default_legacy_cache):
     if candidate and os.path.isdir(candidate):
         cand_real = os.path.realpath(candidate)
         if cand_real not in seen_reals:
@@ -421,10 +499,11 @@ for candidate in (plist_old, profile_old):
             sources.append(candidate)
 
 copied_files = 0
+updated_newer_files = 0
 skipped_existing = 0
 skipped_symlinks = 0
 
-for old_dir in sources:
+for source_idx, old_dir in enumerate(sources):
     old_real = os.path.realpath(old_dir)
     for root, dirnames, filenames in os.walk(old_dir, followlinks=False):
         rel_root = os.path.relpath(root, old_dir)
@@ -448,6 +527,7 @@ for old_dir in sources:
         for fname in filenames:
             src_f = os.path.join(root, fname)
             dst_f = os.path.join(dst_root, fname)
+            rel_f = fname if rel_root == "." else os.path.join(rel_root, fname)
             if os.path.islink(src_f):
                 if not is_within(old_real, os.path.realpath(src_f)):
                     skipped_symlinks += 1
@@ -462,12 +542,22 @@ for old_dir in sources:
             st = os.lstat(src_f)
             if not stat.S_ISREG(st.st_mode):
                 continue
+            times_ns = (st.st_atime_ns, st.st_mtime_ns)
             if os.path.lexists(dst_f):
-                skipped_existing += 1
+                dst_st = os.lstat(dst_f)
+                if stat.S_ISREG(dst_st.st_mode) and st.st_mtime_ns > dst_st.st_mtime_ns:
+                    write_cold_backup(backup_dir, "overwritten", source_idx, rel_f, dst_f)
+                    with open(src_f, "rb") as rf:
+                        body = rf.read()
+                    atomic_write_bytes(dst_f, body, stat.S_IMODE(st.st_mode), times_ns=times_ns)
+                    updated_newer_files += 1
+                else:
+                    write_cold_backup(backup_dir, "skipped-older", source_idx, rel_f, src_f)
+                    skipped_existing += 1
                 continue
             with open(src_f, "rb") as rf:
                 body = rf.read()
-            atomic_write_bytes(dst_f, body, stat.S_IMODE(st.st_mode))
+            atomic_write_bytes(dst_f, body, stat.S_IMODE(st.st_mode), times_ns=times_ns)
             copied_files += 1
 
 # Atomically update plist preserving unrelated keys, format, and permissions.
@@ -494,6 +584,7 @@ print(json.dumps({
     "profile_updated": profile_updated,
     "migrated_sources": sources,
     "copied_files": copied_files,
+    "updated_newer_files": updated_newer_files,
     "skipped_files": skipped_existing + skipped_symlinks,
     "skipped_existing": skipped_existing,
     "skipped_symlinks": skipped_symlinks,

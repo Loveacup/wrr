@@ -307,10 +307,17 @@ impl SecretStore {
         if !has_age {
             return false;
         }
-        for remote_key in ["kms", "gcp_kms", "azure_kv", "hc_vault"] {
+        for remote_key in ["kms", "gcp_kms", "azure_kv", "hc_vault", "pgp", "key_groups"] {
             match sops.get(remote_key) {
                 None | Some(serde_json::Value::Null) => {}
                 Some(serde_json::Value::Array(arr)) if arr.is_empty() => {}
+                _ => return false,
+            }
+        }
+        if let Some(st) = sops.get("shamir_threshold") {
+            match st {
+                serde_json::Value::Null => {}
+                serde_json::Value::Number(n) if n.as_u64().is_some_and(|v| v <= 1) => {}
                 _ => return false,
             }
         }
@@ -376,7 +383,7 @@ impl SecretStore {
             cmd.env("SOPS_AGE_KEY", v);
         }
         if let Some(v) = env_age_key_file {
-            cmd.env("SOPS_AGE_KEY_FILE", v);
+            cmd.env("SOPS_AGE_KEY_FILE", expand_tilde(v.trim()));
         } else if let Some(ref p) = default_age {
             if p.is_file() {
                 cmd.env("SOPS_AGE_KEY_FILE", p);
@@ -926,11 +933,20 @@ impl SecretStore {
     /// Defense-in-depth redaction so no cached or SOPS-decrypted secret ever leaks into errors or JSON output.
     /// Secrets are deduplicated and replaced longest-first so shorter prefixes leave no trailing fragments.
     pub async fn redact(&self, input: &str) -> String {
+        self.ensure_env_file().await;
         let mut out = input.to_string();
         let mut unique: HashSet<String> = HashSet::new();
         {
             let cache = self.inner.cache.read().await;
             for val in cache.values() {
+                if val.len() >= 8 {
+                    unique.insert(val.clone());
+                }
+            }
+        }
+        {
+            let emap = self.inner.env_file_map.read().await;
+            for val in emap.values() {
                 if val.len() >= 8 {
                     unique.insert(val.clone());
                 }

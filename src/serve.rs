@@ -19,8 +19,32 @@ use tokio::sync::Semaphore;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_CONCURRENT_REQUESTS: usize = 16;
 
-fn error_json(msg: impl AsRef<str>) -> Value {
-    json!({"error": crate::telemetry::sanitize_error_text(msg.as_ref())})
+async fn error_json_redacted(secrets: &SecretStore, msg: impl AsRef<str>) -> Value {
+    let redacted = secrets.redact(msg.as_ref()).await;
+    json!({"error": crate::telemetry::sanitize_error_text(&redacted)})
+}
+
+async fn redact_json_strings(secrets: &SecretStore, root: &mut Value) {
+    let mut stack: Vec<&mut Value> = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(s) => {
+                let redacted = secrets.redact(s).await;
+                *s = crate::telemetry::sanitize_error_text(&redacted);
+            }
+            Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values_mut() {
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Fail-closed bind security gate: non-loopback addresses MUST have a non-empty `WRR_SERVE_TOKEN`.
@@ -216,7 +240,13 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else {
                 (400, "Bad Request")
             };
-            audit.respond(&mut stream, code.0, code.1, &error_json(e.to_string()))
+            audit
+                .respond(
+                    &mut stream,
+                    code.0,
+                    code.1,
+                    &error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                )
                 .await?;
             drop(permit);
             return Ok(());
@@ -283,7 +313,11 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 .any(|kv| kv == "live=1" || kv == "live=true");
             match run_local_doctor(live).await {
                 Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
-                Err(e) => (500, "Internal Server Error", error_json(e.to_string())),
+                Err(e) => (
+                    500,
+                    "Internal Server Error",
+                    error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                ),
             }
         }
         ("POST", "/v1/hithink") => {
@@ -298,7 +332,11 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else if let Ok(payload) = serde_json::from_slice::<Payload>(&req.body) {
                 match bridge::local(state.engine.secrets(), &payload.args).await {
                     Ok(value) => (200, "OK", value),
-                    Err(e) => (400, "Bad Request", error_json(e.to_string())),
+                    Err(e) => (
+                        400,
+                        "Bad Request",
+                        error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                    ),
                 }
             } else {
                 (400, "Bad Request", json!({"error":"invalid hithink payload"}))
@@ -314,7 +352,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 &mut stream,
                                 400,
                                 "Bad Request",
-                                &error_json(e.to_string()),
+                                &error_json_redacted(state.engine.secrets(), e.to_string()).await,
                             )
                             .await?;
                             drop(permit);
@@ -341,9 +379,15 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     Ok(opened) => (200, "OK", serde_json::to_value(&opened).unwrap_or_default()),
                     Err(e) => {
                         if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
-                            (422, "Unprocessable Entity", ce.to_error_json())
+                            let mut val = ce.to_error_json();
+                            redact_json_strings(state.engine.secrets(), &mut val).await;
+                            (422, "Unprocessable Entity", val)
                         } else {
-                            (422, "Unprocessable Entity", error_json(e.to_string()))
+                            (
+                                422,
+                                "Unprocessable Entity",
+                                error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                            )
                         }
                     }
                 }
@@ -351,7 +395,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             Err(e) => (
                 400,
                 "Bad Request",
-                error_json(format!("invalid JSON body: {}", e)),
+                error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
+                    .await,
             ),
         },
         ("POST", "/v1/query" | "/v1/query-direct-v1") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
@@ -399,13 +444,21 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     Err(e) if e.is::<crate::decision::DirectDenied>() =>
                         (403, "Forbidden", json!({"error":"direct_access_denied"})),
                     Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
-                    Err(e) => (500, "Internal Server Error", error_json(e.to_string())),
+                    Err(e) => {
+                        let r1 = eng_ref.secrets().redact(&e.to_string()).await;
+                        (
+                            500,
+                            "Internal Server Error",
+                            error_json_redacted(state.engine.secrets(), r1).await,
+                        )
+                    }
                 } }
             }
             Err(e) => (
                 400,
                 "Bad Request",
-                error_json(format!("invalid JSON body: {}", e)),
+                error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
+                    .await,
             ),
         },
         _ => (404, "Not Found", json!({"error": "endpoint not found"})),
