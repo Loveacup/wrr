@@ -16,7 +16,40 @@ const MAX_SAMPLES_PER_PROVIDER: usize = 256;
 pub const COOLDOWN_429_SECS: u64 = 30;
 pub const COOLDOWN_OPENALEX_429_SECS: u64 = 60;
 pub const COOLDOWN_QUOTA_EXHAUSTED_SECS: u64 = 21_600;
+pub const COOLDOWN_DAILY_LIMITED_SECS: u64 = 43_200;
 pub const CONSECUTIVE_FAIL_THRESHOLD: u32 = 3;
+
+/// Single source of truth for per-provider/quota-group 429 cooldown duration.
+pub fn rate_limit_cooldown_secs(id_or_quota_group: &str) -> u64 {
+    let norm = id_or_quota_group.trim().to_ascii_lowercase();
+    let bare = norm.strip_prefix("@quota:").unwrap_or(&norm);
+    if matches!(bare, "openalex" | "hithink") {
+        COOLDOWN_OPENALEX_429_SECS
+    } else {
+        COOLDOWN_429_SECS
+    }
+}
+
+fn notice_priority(kind: &str) -> u8 {
+    if kind == "quota_exhausted" {
+        2
+    } else {
+        1
+    }
+}
+
+fn upsert_notice(notices: &mut LimitNoticesMap, key: String, incoming: LimitNotice, now_ms: u64) {
+    if let Some(existing) = notices.get(&key) {
+        if existing.is_active(now_ms) {
+            let ep = notice_priority(&existing.kind);
+            let ip = notice_priority(&incoming.kind);
+            if ep > ip || (ep == ip && existing.until_ms > incoming.until_ms) {
+                return;
+            }
+        }
+    }
+    notices.insert(key, incoming);
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -210,21 +243,35 @@ pub fn load_bridge_freshness(state_dir: &Path) -> BTreeMap<String, BridgeFreshne
 }
 
 /// Returns active (unexpired) limit notice for a provider or its isolated quota group.
+/// Prefers `quota_exhausted` over shorter `cooldown_429` notices (tie-break: later `until_ms`).
 pub fn active_limit_notice_for(
     notices: &LimitNoticesMap,
     provider_id: &str,
     quota_group: &str,
     now_ms: u64,
 ) -> Option<LimitNotice> {
-    let qkey = format!("@quota:{}", quota_group);
-    for key in [provider_id, qkey.as_str()] {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let qg = quota_group.trim().to_ascii_lowercase();
+    let qkey = format!("@quota:{}", qg);
+    let mut best: Option<&LimitNotice> = None;
+    for key in [pid.as_str(), qkey.as_str()] {
         if let Some(n) = notices.get(key) {
             if n.is_active(now_ms) {
-                return Some(n.clone());
+                let replace = match best {
+                    None => true,
+                    Some(cur) => {
+                        let np = notice_priority(&n.kind);
+                        let cp = notice_priority(&cur.kind);
+                        np > cp || (np == cp && n.until_ms > cur.until_ms)
+                    }
+                };
+                if replace {
+                    best = Some(n);
+                }
             }
         }
     }
-    None
+    best.cloned()
 }
 
 /// Records a zero-privacy outcome sample and updates passive `limit-notices.json` atomically (`0o600`).
@@ -314,11 +361,7 @@ pub fn record_outcome_at(
                 until: rfc3339_from_ms(until_ms),
             })
         } else if code.contains("429") || code.contains("rate_limit") {
-            let secs = if qg == "openalex" || qg == "hithink" {
-                COOLDOWN_OPENALEX_429_SECS
-            } else {
-                COOLDOWN_429_SECS
-            };
+            let secs = rate_limit_cooldown_secs(&qg);
             let until_ms = now_ms.saturating_add(secs * 1000);
             Some(LimitNotice {
                 kind: "cooldown_429".to_string(),
@@ -341,13 +384,23 @@ pub fn record_outcome_at(
         };
 
         if let Some(n) = notice {
-            rec.limit_notice = Some(n.clone());
-            notices.insert(prov.clone(), n.clone());
+            rec.limit_notice = match rec.limit_notice.take() {
+                Some(existing)
+                    if existing.is_active(now_ms)
+                        && (notice_priority(&existing.kind) > notice_priority(&n.kind)
+                            || (notice_priority(&existing.kind) == notice_priority(&n.kind)
+                                && existing.until_ms > n.until_ms)) =>
+                {
+                    Some(existing)
+                }
+                _ => Some(n.clone()),
+            };
+            upsert_notice(&mut notices, prov.clone(), n.clone(), now_ms);
             if matches!(n.kind.as_str(), "quota_exhausted")
                 || n.reason_code.contains("429")
                 || n.reason_code.contains("rate_limit")
             {
-                notices.insert(qkey, n);
+                upsert_notice(&mut notices, qkey, n, now_ms);
             }
         }
     }

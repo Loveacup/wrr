@@ -293,6 +293,8 @@ pub struct SessionLedger {
     pub explicit_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_restrictions: Vec<String>,
     pub tried_queries: Vec<String>,
     pub read_locators: Vec<String>,
     pub evidence_items: Vec<EvidenceItem>,
@@ -311,6 +313,7 @@ impl SessionLedger {
             question: question.into(),
             explicit_sources: None,
             status: None,
+            session_restrictions: Vec::new(),
             tried_queries: Vec::new(),
             read_locators: Vec::new(),
             evidence_items: Vec::new(),
@@ -342,6 +345,32 @@ impl SessionLedger {
     pub fn session_path_in(cache_dir: &Path, session_id: &str) -> PathBuf {
         let safe_id = Self::sanitize_session_id(session_id);
         cache_dir.join("sessions").join(format!("{}.json", safe_id))
+    }
+
+    pub fn is_restrictions_subset(item_restrictions: &[String], allowed_taint: &[String]) -> bool {
+        item_restrictions
+            .iter()
+            .all(|r| allowed_taint.iter().any(|a| a == r))
+    }
+
+    /// Returns a taint-isolated ledger path when `taint` is non-empty so tainted
+    /// tenants NEVER write to or overwrite the shared untainted `sessions/<id>.json`.
+    pub fn session_path_for_taint_in(
+        cache_dir: &Path,
+        session_id: &str,
+        taint: &[String],
+    ) -> PathBuf {
+        let mut norm = Vec::new();
+        crate::types::merge_restrictions(&mut norm, taint.iter().cloned());
+        if norm.is_empty() {
+            return Self::session_path_in(cache_dir, session_id);
+        }
+        let safe_id = Self::sanitize_session_id(session_id);
+        let taint_hash = &crate::channels::sha256_hex(norm.join("\x1f").as_bytes())[..16];
+        cache_dir
+            .join("sessions")
+            .join(format!("tainted-{}", taint_hash))
+            .join(format!("{}.json", safe_id))
     }
 
     pub fn session_lock_path(session_id: &str) -> PathBuf {
@@ -421,8 +450,12 @@ impl SessionLedger {
         let _guard = acquire_file_lock(&Self::lock_path_for(path))?;
         self.updated_at = now_rfc3339();
         let data = serde_json::to_string_pretty(self)?;
-        atomic_write_bytes(path, data.as_bytes())
-            .with_context(|| format!("failed to write session ledger {}", path.display()))?;
+        let res = if !self.session_restrictions.is_empty() {
+            atomic_write_bytes_mode_0600(path, data.as_bytes())
+        } else {
+            atomic_write_bytes(path, data.as_bytes())
+        };
+        res.with_context(|| format!("failed to write session ledger {}", path.display()))?;
         Ok(())
     }
 

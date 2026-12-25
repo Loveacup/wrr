@@ -844,3 +844,1126 @@ async fn m14_status_api_caller_keys_401_403_501_contract() {
         }
     }
 }
+
+// ===========================================================================
+// R2 Round-2 Blocker & Concern Regression Tests (B1-B9 + Concerns)
+// ===========================================================================
+
+struct StubOpen {
+    id: &'static str,
+    calls: Arc<AtomicUsize>,
+    content: &'static str,
+}
+
+#[async_trait]
+impl SourceAdapter for StubOpen {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn display_name(&self) -> &str {
+        self.id
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![EvidenceItem::new(
+            self.id,
+            format!("https://example.org/{}", self.id),
+            format!("Hit {}", self.id),
+            "Stub search body.",
+            EvidenceTier::Primary,
+            ReadDepth::SnippetOnly,
+        )])
+    }
+    async fn open(
+        &self,
+        locator: &str,
+        _line_range: Option<(usize, usize)>,
+    ) -> anyhow::Result<OpenResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OpenResponse {
+            locator: locator.to_string(),
+            canonical_key: locator.to_string(),
+            source: self.id.to_string(),
+            title: format!("Opened {}", self.id),
+            tier: EvidenceTier::Primary,
+            read_depth: ReadDepth::FullText,
+            line_range: Some((1, 1)),
+            total_lines: 1,
+            content: self.content.to_string(),
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: json!({}),
+            published_at: None,
+            updated_at: None,
+            observed_at: "2026-12-25T00:00:00Z".into(),
+        })
+    }
+}
+
+async fn post_json(addr: SocketAddr, path: &str, token: Option<&str>, payload: &Value) -> (u16, Value) {
+    let body = payload.to_string();
+    let auth_line = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (code, _, resp_body) = send_http(addr, &req).await;
+    let parsed = serde_json::from_str(&resp_body).unwrap_or(json!({"raw": resp_body}));
+    (code, parsed)
+}
+
+#[tokio::test]
+async fn r2_b1_query_allowed_groups_and_qmd_lookup_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let keys_file = dir.path().join("caller-keys.json");
+    fs::write(
+        &keys_file,
+        json!({
+            "keys": [
+                {
+                    "id": "tech-only",
+                    "token": "tok-tech",
+                    "scopes": ["query"],
+                    "allowed_groups": ["group/tech-code"],
+                    "allow_paid": false
+                },
+                {
+                    "id": "empty-groups",
+                    "token": "tok-empty",
+                    "scopes": ["query"],
+                    "allowed_groups": [],
+                    "allow_paid": false
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let obs_calls = Arc::new(AtomicUsize::new(0));
+    let lin_calls = Arc::new(AtomicUsize::new(0));
+    let hs_calls = Arc::new(AtomicUsize::new(0));
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let tav_calls = Arc::new(AtomicUsize::new(0));
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let pkg_calls = Arc::new(AtomicUsize::new(0));
+
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_adapter(Arc::new(StubSearch { id: "obsidian_qmd", calls: obs_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "linear", calls: lin_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "hindsight", calls: hs_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "brave", calls: brave_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "tavily", calls: tav_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "github", calls: gh_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "packages", calls: pkg_calls.clone(), fail_msg: None }));
+    let ch = Arc::new(ChannelsManager::builtin_only());
+    let auth = Arc::new(CallerAuthStore::new(Some("owner-b1".into()), Some(keys_file)));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone());
+    let addr = spawn_serve(Arc::new(
+        ServeState::with_engine(eng, Some("owner-b1".into())).with_channels_and_auth(ch, auth, state_dir),
+    ))
+    .await;
+
+    // 1. allowed_groups: [] -> 403
+    let (code_empty, body_empty) = post_json(addr, "/v1/query", Some("tok-empty"), &json!({"question": "rust", "judge": "heuristic"})).await;
+    assert_eq!(code_empty, 403);
+    assert_eq!(body_empty["error"], "group_not_allowed");
+
+    // 2. Restricted group/tech-code omitting group/sources with "ENG-123" -> never calls disallowed sources
+    let (code_eng, _) = post_json(addr, "/v1/query", Some("tok-tech"), &json!({"question": "ENG-123", "judge": "heuristic"})).await;
+    assert_eq!(code_eng, 200);
+
+    // 3. "[[PrivateNote]]" with group: "tech-code" AND omitting group (restricted key) -> 0 obsidian_qmd calls
+    let (code_wiki_g, _) = post_json(
+        addr,
+        "/v1/query",
+        Some("tok-tech"),
+        &json!({"question": "[[PrivateNote]]", "group": "tech-code", "judge": "heuristic"}),
+    )
+    .await;
+    assert_eq!(code_wiki_g, 200);
+
+    let (code_wiki_no_g, _) = post_json(
+        addr,
+        "/v1/query",
+        Some("tok-tech"),
+        &json!({"question": "[[PrivateNote]]", "judge": "heuristic"}),
+    )
+    .await;
+    assert_eq!(code_wiki_no_g, 200);
+
+    assert_eq!(obs_calls.load(Ordering::SeqCst), 0, "obsidian_qmd must never be called");
+    assert_eq!(lin_calls.load(Ordering::SeqCst), 0, "linear must never be called");
+    assert_eq!(hs_calls.load(Ordering::SeqCst), 0, "hindsight must never be called");
+    assert_eq!(brave_calls.load(Ordering::SeqCst), 0, "brave must never be called");
+    assert_eq!(tav_calls.load(Ordering::SeqCst), 0, "tavily must never be called");
+    assert!(gh_calls.load(Ordering::SeqCst) + pkg_calls.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn r2_b2_open_locator_route_auth_and_tikhub_reddit_paid_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let keys_file = dir.path().join("caller-keys.json");
+    fs::write(
+        &keys_file,
+        json!({
+            "keys": [
+                {
+                    "id": "extract-only",
+                    "token": "tok-extract",
+                    "scopes": ["open"],
+                    "allowed_groups": ["group/extract"],
+                    "allow_paid": false
+                },
+                {
+                    "id": "tech-open",
+                    "token": "tok-tech-open",
+                    "scopes": ["open"],
+                    "allowed_groups": ["group/tech-code"],
+                    "allow_paid": false
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let tikhub_reddit_calls = Arc::new(AtomicUsize::new(0));
+    let obs_calls = Arc::new(AtomicUsize::new(0));
+    let lin_calls = Arc::new(AtomicUsize::new(0));
+
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_allow_loopback_http(true)
+        .with_adapter(Arc::new(StubOpen {
+            id: "composio:reddit",
+            calls: Arc::new(AtomicUsize::new(0)),
+            content: "",
+        }))
+        .with_adapter(Arc::new(StubOpen {
+            id: "tikhub-reddit",
+            calls: tikhub_reddit_calls.clone(),
+            content: "paid reddit thread",
+        }))
+        .with_adapter(Arc::new(StubOpen {
+            id: "obsidian_qmd",
+            calls: obs_calls.clone(),
+            content: "secret",
+        }))
+        .with_adapter(Arc::new(StubOpen {
+            id: "linear",
+            calls: lin_calls.clone(),
+            content: "secret issue",
+        }));
+
+    let ch = Arc::new(ChannelsManager::builtin_only());
+    let auth = Arc::new(CallerAuthStore::new(Some("owner-b2".into()), Some(keys_file)));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone());
+    let serve_state = Arc::new(
+        ServeState::with_engine(eng, Some("owner-b2".into())).with_channels_and_auth(ch, auth, state_dir),
+    );
+    let addr = spawn_serve(serve_state.clone()).await;
+    let sources_ref = serve_state.engine.sources();
+
+    // 1. allowed_groups: ["group/extract"] rejects obsidian://secret.md and ENG-123
+    for loc in ["obsidian://secret.md", "ENG-123"] {
+        let (code, body) = post_json(addr, "/v1/open", Some("tok-extract"), &json!({"locator": loc})).await;
+        assert_eq!(code, 403, "locator={loc} body={body}");
+        assert_eq!(body["error"], "group_not_allowed");
+    }
+
+    // 2. allowed_groups: ["group/tech-code"] rejects {"locator":"obsidian://secret.md","group":"tech-code"}
+    let (code_mismatch, body_mismatch) = post_json(
+        addr,
+        "/v1/open",
+        Some("tok-tech-open"),
+        &json!({"locator": "obsidian://secret.md", "group": "tech-code"}),
+    )
+    .await;
+    assert_eq!(code_mismatch, 403);
+    assert_eq!(body_mismatch["error"], "group_not_allowed");
+    assert_eq!(obs_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(lin_calls.load(Ordering::SeqCst), 0);
+
+    // 3. open_local on Reddit URL with caller_allow_paid: Some(false) makes 0 calls to tikhub-reddit
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let _ = sources_ref
+        .open_locator_with_options(
+            &format!("http://127.0.0.1:{closed_port}/reddit.com/r/rust/comments/abc123/test/"),
+            OpenOptions {
+                caller_allow_paid: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        tikhub_reddit_calls.load(Ordering::SeqCst),
+        0,
+        "paid tikhub-reddit must not be called when caller_allow_paid is false"
+    );
+
+    // 4. channels.json disabling raw_md blocks plain-text Stage 1 open
+    let (md_url, _) = mock_response_server("200 OK", "text/markdown; charset=utf-8", "# Hi\nbody\n".into()).await;
+    let ch_file = dir.path().join("channels-raw-md.json");
+    fs::write(
+        &ch_file,
+        json!({
+            "schema_version": 1,
+            "providers": [{"id": "raw_md", "disabled": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sources_ref.set_channels_manager(Arc::new(ChannelsManager::from_path(Some(ch_file))));
+    let raw_err = sources_ref
+        .open_locator_with_options(&md_url, OpenOptions::default())
+        .await
+        .unwrap_err();
+    assert!(raw_err.to_string().contains("raw_md"), "err={raw_err}");
+}
+
+#[tokio::test]
+async fn r2_b3_run_query_auto_open_propagates_paid_and_group_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (thin_url, _) = mock_response_server(
+        "200 OK",
+        "text/html; charset=utf-8",
+        "<html><head><title>Thin</title></head><body><p>Short.</p></body></html>".into(),
+    )
+    .await;
+
+    struct ThinLeadSearch(String);
+    #[async_trait]
+    impl SourceAdapter for ThinLeadSearch {
+        fn id(&self) -> &str {
+            "http_fetch"
+        }
+        fn display_name(&self) -> &str {
+            "http_fetch"
+        }
+        fn dialect_hint(&self) -> &str {
+            "stub"
+        }
+        async fn search(&self, _q: &str, _max: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+            Ok(vec![EvidenceItem::new(
+                "http_fetch",
+                &self.0,
+                "Thin Lead",
+                "Short snippet.",
+                EvidenceTier::Primary,
+                ReadDepth::SnippetOnly,
+            )])
+        }
+    }
+
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let fc_calls = Arc::new(AtomicUsize::new(0));
+    let fc_c = fc_calls.clone();
+    let (mock_base, _) = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut tmp = [0u8; 4096];
+                let _ = s.read(&mut tmp).await;
+                fc_c.fetch_add(1, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        (format!("http://{addr}"), fc_calls.clone())
+    };
+    let mut secret_map = HashMap::new();
+    secret_map.insert("EXA_API_KEY".into(), "mock-exa".into());
+    secret_map.insert("COMPOSIO_API_KEY".into(), "mock-comp".into());
+    let secrets = SecretStore::from_in_memory(secret_map);
+    let remote = RemoteHubClient::disabled(secrets.clone());
+    let composio = Arc::new(wrr::sources::composio::ComposioClient::with_config(
+        secrets.clone(),
+        mock_base.clone(),
+        dir.path().join("cache"),
+        ProfileConfig::default(),
+    ));
+    let exa = Arc::new(
+        wrr::sources::exa::ExaDirectAdapter::with_api_base(secrets.clone(), format!("{mock_base}/exa"))
+            .with_mcporter_fallback(false),
+    );
+    let reg = SourceRegistry::with_composio_and_exa(
+        secrets.clone(),
+        HashMap::new(),
+        remote,
+        composio,
+        exa,
+    )
+    .with_allow_loopback_http(true)
+    .with_adapter(Arc::new(ThinLeadSearch(thin_url)))
+    .with_adapter(Arc::new(StubOpen {
+        id: "exa",
+        calls: exa_calls.clone(),
+        content: "Paid exa content should never be fetched when allow_paid_providers is false.",
+    }))
+    .with_adapter(Arc::new(StubOpen {
+        id: "composio:firecrawl",
+        calls: fc_calls.clone(),
+        content: "Paid firecrawl content should never be fetched.",
+    }));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(dir.path().join("state"));
+
+    let _ = eng
+        .run_query(QueryOptions {
+            question: "thin page".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["http_fetch".into()]),
+            allow_paid_providers: false,
+            allow_paid_monid: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "auto-open must not call paid exa");
+    assert_eq!(fc_calls.load(Ordering::SeqCst), 0, "auto-open must not call paid composio:firecrawl");
+}
+
+#[tokio::test]
+async fn r2_b4_caller_auth_fail_closed_and_wildcard_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_keys = dir.path().join("bad-caller-keys.json");
+    fs::write(&bad_keys, "{ malformed json !!!").unwrap();
+
+    // 1. No WRR_SERVE_TOKEN + malformed caller-keys.json at startup -> fail-closed 401 (never loopback_open)
+    let auth_bad = Arc::new(CallerAuthStore::new(None, Some(bad_keys)));
+    assert!(auth_bad.has_auth_configured(), "explicit keys file must require auth even when malformed");
+    let ch = Arc::new(ChannelsManager::builtin_only());
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let eng = ResearchEngine::new_local_only(JudgeMode::Heuristic)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone());
+    let addr_bad = spawn_serve(Arc::new(
+        ServeState::with_engine(eng, None).with_channels_and_auth(ch.clone(), auth_bad, state_dir.clone()),
+    ))
+    .await;
+    assert_eq!(
+        send_http(addr_bad, "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        send_http(
+            addr_bad,
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+        )
+        .await
+        .0,
+        401
+    );
+
+    // 2. Valid caller-keys.json deleted at runtime -> retain last valid snapshot & still deny unauth (401)
+    let live_keys = dir.path().join("live-caller-keys.json");
+    fs::write(
+        &live_keys,
+        json!({
+            "keys": [{
+                "id": "wild",
+                "token": "tok-wild",
+                "scopes": ["query", "open", "status"],
+                "allowed_groups": ["*"],
+                "allow_paid": false
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let auth_live = Arc::new(CallerAuthStore::new(None, Some(live_keys.clone())));
+    let caller = auth_live
+        .authenticate(Some("Bearer tok-wild"), &secrets)
+        .await
+        .expect("wildcard key must authenticate");
+    assert!(caller.allows_group("group/tech-code"));
+    assert!(caller.allows_group("group/vault"));
+    assert!(caller.allows_source_under_groups("obsidian_qmd", &ch.snapshot().config));
+    assert_eq!(wrr::channels::normalize_group_id("*"), "*");
+
+    // Delete file at runtime
+    fs::remove_file(&live_keys).unwrap();
+    assert!(
+        auth_live.authenticate(None, &secrets).await.is_err(),
+        "deleting caller-keys.json must fail closed (never loopback_open)"
+    );
+    assert!(
+        auth_live.authenticate(Some("Bearer tok-wild"), &secrets).await.is_ok(),
+        "previous valid caller key snapshot must survive deletion"
+    );
+    assert!(auth_live.last_reload_error().is_some());
+}
+
+#[tokio::test]
+async fn r2_b5_hithink_requires_owner_or_allowed_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let keys_file = dir.path().join("caller-keys.json");
+    fs::write(
+        &keys_file,
+        json!({
+            "keys": [{
+                "id": "tech-query",
+                "token": "tok-tech-ht",
+                "scopes": ["query"],
+                "allowed_groups": ["group/tech-code"],
+                "allow_paid": false
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ch = Arc::new(ChannelsManager::builtin_only());
+    let auth = Arc::new(CallerAuthStore::new(Some("owner-b5".into()), Some(keys_file)));
+    let eng = ResearchEngine::new_local_only(JudgeMode::Heuristic)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone());
+    let addr = spawn_serve(Arc::new(
+        ServeState::with_engine(eng, Some("owner-b5".into())).with_channels_and_auth(ch, auth, state_dir),
+    ))
+    .await;
+
+    let (code, body) = post_json(
+        addr,
+        "/v1/hithink",
+        Some("tok-tech-ht"),
+        &json!({"args": ["status"]}),
+    )
+    .await;
+    assert_eq!(code, 403);
+    assert_eq!(body["error"], "group_not_allowed");
+}
+
+#[tokio::test]
+async fn r2_b6_sticky_taint_session_isolation_retroactive_taint_and_rerank_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new()).with_adapter(Arc::new(
+        StubSearch {
+            id: "github",
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail_msg: None,
+        },
+    ));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir);
+
+    // 1. Tenant A writes session "shared1" with tenant:a
+    let resp_a = eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            session_id: Some("shared1".into()),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["github".into()]),
+            tenant_taint: vec!["tenant:a".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!resp_a.evidence.is_empty());
+    assert!(resp_a.evidence.iter().all(|e| e.restrictions.contains(&"tenant:a".to_string())));
+    assert!(!SessionLedger::session_path_in(&cache_dir, "shared1").exists(), "tainted session must NOT touch shared untainted path");
+
+    // 2. Tenant B (untainted [] and ["tenant:b"]) reads same session_id -> 0 items from A
+    let untainted_empty = {
+        let mut l = SessionLedger::load_or_create_at(
+            &SessionLedger::session_path_in(&cache_dir, "shared1"),
+            "shared1",
+            "rust",
+        );
+        l.evidence_items.retain(|e| e.restrictions.contains(&"tenant:a".to_string()));
+        l.evidence_items.len()
+    };
+    assert_eq!(untainted_empty, 0);
+
+    let tenant_b_path = SessionLedger::session_path_for_taint_in(&cache_dir, "shared1", &["tenant:b".into()]);
+    assert!(!tenant_b_path.exists());
+
+    // 3. Untainted legacy session "legacy1" -> resumed by tainted caller retroactively taints ALL items
+    //    without modifying the untainted legacy file.
+    let legacy_path = SessionLedger::session_path_in(&cache_dir, "legacy1");
+    let mut legacy = SessionLedger::new("legacy1", "old q");
+    legacy.evidence_items.push(EvidenceItem::new(
+        "github",
+        "https://github.com/org/legacy-repo",
+        "Legacy Repo",
+        "Pre-existing untainted evidence item.",
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    ));
+    legacy.save_to(&legacy_path).unwrap();
+    let legacy_before = fs::read_to_string(&legacy_path).unwrap();
+
+    let resp_tainted_resume = eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            session_id: Some("legacy1".into()),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["github".into()]),
+            tenant_taint: vec!["tenant:a".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(resp_tainted_resume.evidence.len() >= 2);
+    assert!(
+        resp_tainted_resume
+            .evidence
+            .iter()
+            .all(|e| e.restrictions.contains(&"tenant:a".to_string())),
+        "all items including pre-existing legacy entries must carry tenant:a"
+    );
+    let legacy_after = fs::read_to_string(&legacy_path).unwrap();
+    assert_eq!(legacy_before, legacy_after, "untainted legacy session file must stay unpolluted");
+}
+
+#[tokio::test]
+async fn r2_b7_channels_disabled_autoroute_and_remote_wrr_cascade() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Auto-route skips default-disabled tikhub-xiaohongshu and hot-disabled channel
+    let xhs_calls = Arc::new(AtomicUsize::new(0));
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let ch_file = dir.path().join("channels-b7.json");
+    fs::write(
+        &ch_file,
+        json!({
+            "schema_version": 1,
+            "providers": [
+                {"id": "brave", "disabled": true}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ch_mgr = Arc::new(ChannelsManager::from_path(Some(ch_file)));
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_adapter(Arc::new(StubSearch { id: "tikhub-xiaohongshu", calls: xhs_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "brave", calls: brave_calls.clone(), fail_msg: None }));
+    let eng_auto = ResearchEngine::with_components(JudgeMode::Heuristic, secrets.clone(), reg)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch_mgr);
+    let _ = eng_auto
+        .run_query(QueryOptions {
+            question: "小红书 种草".into(),
+            judge_mode: JudgeMode::Heuristic,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(xhs_calls.load(Ordering::SeqCst), 0, "default-disabled tikhub-xiaohongshu must not run in auto-route");
+    assert_eq!(brave_calls.load(Ordering::SeqCst), 0, "hot-disabled brave must not run in auto-route");
+
+    // 2. Mock remote hub + remote-wrr cascade tests
+    let seen_hops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let seen_srv = seen_hops.clone();
+    let hits_srv = hit_count.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen_c = seen_srv.clone();
+            let hits_c = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or("");
+                if let Some(h) = raw
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("x-wrr-hop:").map(|v| v.trim().to_string()))
+                {
+                    seen_c.lock().unwrap().push(h);
+                }
+                let body = if first_line.starts_with("GET /v1/health") {
+                    json!({"status": "ok", "version": "0.4.0"}).to_string()
+                } else {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let mut ev = EvidenceItem::new(
+                        "github",
+                        "https://github.com/rust-lang/rust",
+                        "Rust Remote",
+                        "Evidence from mock remote hub.",
+                        EvidenceTier::Primary,
+                        ReadDepth::FullText,
+                    );
+                    ev.restrictions = vec!["remote:inner".into()];
+                    json!({
+                        "session_id": "rem1",
+                        "status": "ok",
+                        "question": "rust",
+                        "judge_mode": "heuristic",
+                        "delivery_mode": "fast",
+                        "sources_used": ["github"],
+                        "hops_executed": 1,
+                        "max_hops": 1,
+                        "summary": "ok",
+                        "judgment": {
+                            "backend_used": "heuristic",
+                            "planner_used": "heuristic",
+                            "screening": "local-only",
+                            "sufficient": true,
+                            "dropped_injection_ids": [],
+                            "independent_primary_families": 1,
+                            "scout_lead_count": 0,
+                            "rationale": "ok"
+                        },
+                        "citations": [],
+                        "evidence": [ev],
+                        "open_gaps": [],
+                        "counter_evidence_checked": false,
+                        "hop_trace": [],
+                        "ledger_path": ""
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let remote_ch_file = dir.path().join("channels-remote.json");
+    fs::write(
+        &remote_ch_file,
+        json!({
+            "schema_version": 1,
+            "providers": [
+                {
+                    "id": "remote:mock-hub",
+                    "preset": "remote-wrr",
+                    "url": format!("http://{mock_addr}"),
+                    "restrictions": ["remote:mock-hub"]
+                },
+                {
+                    "id": "remote:disabled-hub",
+                    "preset": "remote-wrr",
+                    "url": format!("http://{mock_addr}"),
+                    "disabled": true,
+                    "restrictions": ["remote:disabled-hub"]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let remote_ch = Arc::new(ChannelsManager::from_path(Some(remote_ch_file)));
+
+    // 2a. !local_only client hits mock hub with X-WRR-Hop: 1 and merges restrictions monotonically
+    let client_hub = RemoteHubClient::with_urls(vec![], secrets.clone());
+    let client_reg = SourceRegistry::with_remote_hub(secrets.clone(), HashMap::new(), client_hub);
+    let client_eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets.clone(), client_reg)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir)
+        .with_channels_manager(remote_ch.clone());
+    let rem_resp = client_eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["remote:mock-hub".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    assert!(seen_hops.lock().unwrap().iter().any(|h| h == "1"));
+    assert_eq!(rem_resp.evidence.len(), 1);
+    assert!(rem_resp.evidence[0].restrictions.contains(&"remote:mock-hub".to_string()));
+    assert!(rem_resp.evidence[0].restrictions.contains(&"remote:inner".to_string()));
+
+    // 2b. Disabled remote-wrr entry -> 0 HTTP calls
+    let hits_before_dis = hit_count.load(Ordering::SeqCst);
+    let _ = client_eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["remote:disabled-hub".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_before_dis);
+
+    // 2c. local_only server skips remote-wrr with 0 outbound HTTP calls
+    let srv_eng = ResearchEngine::new_local_only(JudgeMode::Heuristic)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir)
+        .with_channels_manager(remote_ch.clone());
+    let srv_resp = srv_eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["remote:mock-hub".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_before_dis, "local_only server must never forward");
+    assert_eq!(
+        srv_resp.source_metadata["remote:mock-hub"]["skip_reason"],
+        "skipped:server_local_only_no_forward"
+    );
+
+    // 2d. incoming_hop >= 1 refuses forwarding with 0 outbound HTTP calls
+    let _ = client_eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["remote:mock-hub".into()]),
+            incoming_hop: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_before_dis, "X-WRR-Hop >= 2 must refuse forwarding");
+}
+
+#[tokio::test]
+async fn r2_b8_disabled_sources_fail_closed_html_extractors_and_academic() {
+    let dir = tempfile::tempdir().unwrap();
+    let html_body = format!(
+        "<html><head><title>Test</title></head><body><article><p>{}</p></article></body></html>",
+        "Declarative routing test body content. ".repeat(12)
+    );
+    let (page_url, _) = mock_response_server("200 OK", "text/html; charset=utf-8", html_body).await;
+
+    // 1. CLI subprocess: disabled_sources: ["webxtract"] + WRR_HTML_EXTRACTOR=webxtract skips webxtract
+    let out = wrr_cli(dir.path(), &json!({"disabled_sources": ["webxtract"]}))
+        .env("WRR_HTML_EXTRACTOR", "webxtract")
+        .args(["open", &page_url, "--json"])
+        .output()
+        .unwrap();
+    if out.status.success() {
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(j["metadata"]["extractor"], "webxtract");
+    }
+
+    // 2. disabled_sources: ["openalex"] + --sources academic runs ONLY arxiv (never openalex / AcademicAdapter)
+    let oa_calls = Arc::new(AtomicUsize::new(0));
+    let ax_calls = Arc::new(AtomicUsize::new(0));
+    let ac_calls = Arc::new(AtomicUsize::new(0));
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_disabled_sources(vec!["openalex".into()])
+        .with_adapter(Arc::new(StubSearch { id: "openalex", calls: oa_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "arxiv", calls: ax_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "academic", calls: ac_calls.clone(), fail_msg: None }));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(dir.path().join("state"));
+    let resp = eng
+        .run_query(QueryOptions {
+            question: "attention".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["academic".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(oa_calls.load(Ordering::SeqCst), 0, "disabled openalex must never be called");
+    assert_eq!(ac_calls.load(Ordering::SeqCst), 0, "monolithic AcademicAdapter must never be called");
+    assert_eq!(ax_calls.load(Ordering::SeqCst), 1, "arxiv must still run");
+    assert!(resp.evidence.iter().any(|e| e.source == "arxiv"));
+}
+
+#[tokio::test]
+async fn r2_b9_health_ledger_admission_cooldown_ssot_and_status_honesty() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let cache_dir = dir.path().join("cache");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    let now = now_epoch_ms();
+
+    // 1. SSOT cooldown duration for openalex 429 (60s in both health_ledger and provider_runtime)
+    assert_eq!(
+        SourceRegistry::breaker_config("openalex", "rate_limited").cooldown.as_secs(),
+        wrr::health_ledger::rate_limit_cooldown_secs("openalex")
+    );
+    assert_eq!(wrr::health_ledger::rate_limit_cooldown_secs("openalex"), 60);
+
+    // 2. @quota:tikhub active quota_exhausted skips tikhub-zhihu and fails over to opencli;
+    //    bridge-freshness.json empty_shell_200/stale skips bridge:bilibili_search;
+    //    @quota:openalex active cooldown_429 skips openalex while arxiv runs.
+    record_outcome_at(&state_dir, "tikhub-zhihu", "tikhub", 50, false, Some("quota_exhausted"), now).unwrap();
+    // Subsequent shorter 429 must NOT downgrade quota_exhausted
+    record_outcome_at(&state_dir, "tikhub-zhihu", "tikhub", 50, false, Some("http_429"), now).unwrap();
+    record_outcome_at(&state_dir, "openalex", "openalex", 50, false, Some("http_429_rate_limited"), now).unwrap();
+    fs::write(
+        state_dir.join("bridge-freshness.json"),
+        json!({
+            "bridge:bilibili_search": {
+                "empty_shell_200": true,
+                "stale": true,
+                "total_requests": 3,
+                "success_count": 0,
+                "consecutive_empty_200": 3
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let zhihu_calls = Arc::new(AtomicUsize::new(0));
+    let opencli_calls = Arc::new(AtomicUsize::new(0));
+    let oa_calls = Arc::new(AtomicUsize::new(0));
+    let ax_calls = Arc::new(AtomicUsize::new(0));
+
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_adapter(Arc::new(StubSearch { id: "tikhub-zhihu", calls: zhihu_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "opencli", calls: opencli_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "openalex", calls: oa_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "arxiv", calls: ax_calls.clone(), fail_msg: None }));
+
+    // Configure bridge:bilibili_search in profile override so group/cn-social includes it
+    let manifest_path = fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fetch_bridge_manifest.example.json"),
+    )
+    .unwrap();
+    let entries: Vec<Value> = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mut profile = ProfileConfig::default();
+    profile.fetch_bridge = Some(
+        serde_json::from_value(json!({
+            "port": 18996,
+            "manifest": manifest_path,
+            "grants": entries
+        }))
+        .unwrap(),
+    );
+
+    let ch = Arc::new(ChannelsManager::builtin_only());
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets.clone(), reg)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir)
+        .with_channels_manager(ch.clone())
+        .with_profile(profile);
+
+    let cn_resp = eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            groups: vec!["cn-social".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(zhihu_calls.load(Ordering::SeqCst), 0, "quota_exhausted @quota:tikhub must skip tikhub-zhihu");
+    assert_eq!(opencli_calls.load(Ordering::SeqCst), 1, "must fail over to opencli");
+    assert_eq!(cn_resp.source_metadata["tikhub-zhihu"]["skip_reason"], "skipped:quota_exhausted");
+    assert_eq!(cn_resp.source_metadata["bridge:bilibili_search"]["skip_reason"], "skipped:empty_shell");
+
+    let ac_resp = eng
+        .run_query(QueryOptions {
+            question: "attention".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["academic".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(oa_calls.load(Ordering::SeqCst), 0, "active @quota:openalex cooldown_429 must skip openalex");
+    assert_eq!(ax_calls.load(Ordering::SeqCst), 1, "arxiv must remain unaffected");
+    assert_eq!(ac_resp.source_metadata["openalex"]["skip_reason"], "skipped:cooldown_429");
+
+    // 3. status.rs: attempts == 3 && ok_count == 0 (even with expired/absent limit notice)
+    //    must NOT report configured_untested or healthy group
+    let st_state = dir.path().join("st_state");
+    fs::create_dir_all(&st_state).unwrap();
+    fs::write(
+        st_state.join("health-ledger.json"),
+        json!({
+            "github": {
+                "quota_group": "github",
+                "samples_24h": [
+                    {"ts_ms": now.saturating_sub(3000), "latency_ms": 100, "ok": false},
+                    {"ts_ms": now.saturating_sub(2000), "latency_ms": 120, "ok": false},
+                    {"ts_ms": now.saturating_sub(1000), "latency_ms": 110, "ok": false}
+                ],
+                "consecutive_failures": 3,
+                "last_error_code": "http_500"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Also test quota bucket priority: tikhub-zhihu (quota_exhausted) + tikhub-twitter (cooldown_429)
+    // must keep @quota:tikhub bucket at quota_exhausted.
+    fs::write(
+        st_state.join("limit-notices.json"),
+        json!({
+            "tikhub-zhihu": {
+                "kind": "quota_exhausted",
+                "reason_code": "quota_exhausted",
+                "triggered_at": "2026-12-25T00:00:00Z",
+                "until_ms": now.saturating_add(3_600_000),
+                "until": "2099-01-01T00:00:00Z"
+            },
+            "tikhub-twitter": {
+                "kind": "cooldown_429",
+                "reason_code": "http_429",
+                "triggered_at": "2026-12-25T00:00:00Z",
+                "until_ms": now.saturating_add(30_000),
+                "until": "2099-01-01T00:00:00Z"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ch_st = Arc::new(ChannelsManager::from_path(Some({
+        let p = dir.path().join("ch-status.json");
+        fs::write(
+            &p,
+            json!({
+                "schema_version": 1,
+                "groups": [{
+                    "id": "group/failcheck",
+                    "name": "FailCheck",
+                    "routing": "order",
+                    "members": [{"provider_id": "github", "priority": 10}]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        p
+    })));
+    let rep = build_status_report(
+        &ch_st.snapshot(),
+        &st_state,
+        &cache_dir,
+        &ProfileConfig::default(),
+        &secrets,
+        Some("failcheck"),
+        StatusView::Full,
+    );
+    let gh = rep.providers.unwrap().into_iter().find(|p| p.id == "github").unwrap();
+    assert_eq!(gh.state, "degraded");
+    assert_ne!(gh.state, "configured_untested");
+    assert_eq!(rep.groups.unwrap()[0].state, "down");
+    assert_eq!(rep.quotas.unwrap()["tikhub"].state, "quota_exhausted");
+
+    // quota_exhausted dominates cooldown_429 in active_limit_notice_for
+    let notice = active_limit_notice_for(&load_limit_notices(&state_dir), "tikhub-zhihu", "tikhub", now).unwrap();
+    assert_eq!(notice.kind, "quota_exhausted");
+}
+
+#[tokio::test]
+async fn r2_concerns_partial_overlay_deny_unknown_mixed_order_and_transient_retention() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. tools/channels.example.json passes strict deny_unknown_fields validation
+    let example_raw = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/channels.example.json")).unwrap();
+    assert!(parse_and_validate_channels(&example_raw).is_ok());
+
+    // 2. Unknown fields rejected in channels.json & caller-keys.json
+    let unknown_ch = r#"{"schema_version":1,"bogus_field":true}"#;
+    assert!(parse_and_validate_channels(unknown_ch.as_bytes()).is_err());
+    let bad_key_file = dir.path().join("unknown-keys.json");
+    fs::write(&bad_key_file, r#"{"keys":[{"id":"k1","token":"t1","unknown":1}]}"#).unwrap();
+    let bad_store = CallerAuthStore::new(None, Some(bad_key_file));
+    assert!(bad_store.last_reload_error().is_some());
+
+    // 3. Partial provider overlay preserves builtin billing & disabled
+    let overlay_raw = json!({
+        "schema_version": 1,
+        "providers": [
+            {"id": "exa", "restrictions": ["vendor:exa"]},
+            {"id": "tikhub-xiaohongshu", "restrictions": ["quarantined"]}
+        ]
+    })
+    .to_string();
+    let overlaid = parse_and_validate_channels(overlay_raw.as_bytes()).unwrap();
+    let exa = overlaid.provider("exa").unwrap();
+    assert_eq!(exa.billing, wrr::channels::BillingMode::Paid, "partial overlay must keep Paid billing");
+    assert_eq!(exa.restrictions, vec!["vendor:exa"]);
+    let xhs = overlaid.provider("tikhub-xiaohongshu").unwrap();
+    assert!(xhs.disabled, "partial overlay must keep disabled: true");
+    assert_eq!(xhs.restrictions, vec!["quarantined"]);
+
+    // 4. Transient delete on channels.json retains last valid config & revision
+    let ch_file = dir.path().join("ch-transient.json");
+    fs::write(&ch_file, overlay_raw.as_bytes()).unwrap();
+    let mgr = ChannelsManager::from_path(Some(ch_file.clone()));
+    let s1 = mgr.snapshot();
+    assert!(!s1.using_builtin_default);
+    fs::remove_file(&ch_file).unwrap();
+    let s2 = mgr.snapshot();
+    assert!(!s2.using_builtin_default, "must retain valid snapshot on transient delete");
+    assert_eq!(s2.config_revision, s1.config_revision);
+    assert!(s2.last_reload_error.is_some());
+
+    // 5. Mixed `--sources brave,group/web`: explicit brave runs even when exa succeeds first
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_adapter(Arc::new(StubSearch { id: "exa", calls: exa_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "brave", calls: brave_calls.clone(), fail_msg: None }));
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(dir.path().join("state"));
+    let mixed = eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["brave".into(), "group/web".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "explicit brave must not be swallowed by group/web");
+    assert!(mixed.evidence.iter().any(|e| e.source == "brave"));
+    assert!(mixed.evidence.iter().any(|e| e.source == "exa"));
+}

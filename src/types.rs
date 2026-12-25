@@ -100,6 +100,10 @@ pub struct OpenOptions {
     pub group: Option<String>,
     pub extractor: Option<String>,
     pub caller_allow_paid: Option<bool>,
+    #[serde(skip)]
+    pub allowed_groups: Option<Vec<String>>,
+    #[serde(skip)]
+    pub tenant_taint: Vec<String>,
 }
 
 impl Default for OpenOptions {
@@ -115,6 +119,8 @@ impl Default for OpenOptions {
             group: None,
             extractor: None,
             caller_allow_paid: None,
+            allowed_groups: None,
+            tenant_taint: Vec::new(),
         }
     }
 }

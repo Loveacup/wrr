@@ -475,6 +475,8 @@ async fn run(cli: Cli) -> Result<()> {
                 group,
                 extractor: Some(extractor),
                 caller_allow_paid: Some(true),
+                allowed_groups: None,
+                tenant_taint: Vec::new(),
             };
             let engine = ResearchEngine::routed(JudgeMode::Heuristic, remote_mode, remote.as_deref())?;
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
@@ -514,10 +516,11 @@ async fn run(cli: Cli) -> Result<()> {
                     report.schema_version, report.version, report.config_revision, report.stale
                 );
                 println!(
-                    "  providers: total={} active_verified={} configured_untested={} cooldown_429={} quota_exhausted={} empty_shell={} disabled={} missing_config={}",
+                    "  providers: total={} active_verified={} configured_untested={} degraded={} cooldown_429={} quota_exhausted={} empty_shell={} disabled={} missing_config={}",
                     report.summary.total_providers,
                     report.summary.active_verified,
                     report.summary.configured_untested,
+                    report.summary.degraded,
                     report.summary.cooldown_429,
                     report.summary.quota_exhausted,
                     report.summary.empty_shell,

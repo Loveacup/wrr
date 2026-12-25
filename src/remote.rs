@@ -122,6 +122,7 @@ async fn decode_response<T: serde::de::DeserializeOwned>(response: reqwest::Resp
 #[derive(Clone)]
 pub struct RemoteHubClient {
     mode: RemoteMode,
+    forced_local_only: Arc<std::sync::atomic::AtomicBool>,
     preferred: Vec<String>,
     fallback: bool,
     hop: u32,
@@ -180,11 +181,22 @@ impl RemoteHubClient {
         Ok(hub)
     }
 
-    pub(crate) fn local_only(&self) -> bool {
+    pub fn force_local_only(&self) {
+        self.forced_local_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn local_only(&self) -> bool {
         self.mode == RemoteMode::LocalOnly
+            || self
+                .forced_local_only
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn prefers(&self, id: &str) -> bool {
+        if self.local_only() {
+            return false;
+        }
         match self.mode {
             RemoteMode::Auto => is_source_disabled_in(&self.preferred, id),
             RemoteMode::PreferRemote | RemoteMode::RemoteOnly => true,
@@ -263,6 +275,8 @@ impl RemoteHubClient {
     pub fn disabled(secrets: SecretStore) -> Self {
         let mut hub = Self::with_urls(Vec::new(), secrets);
         hub.mode = RemoteMode::LocalOnly;
+        hub.forced_local_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         hub
     }
 
@@ -292,6 +306,7 @@ impl RemoteHubClient {
             .unwrap_or_default();
         Self {
             mode: RemoteMode::Auto,
+            forced_local_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             preferred: Vec::new(),
             fallback: true,
             hop: 1,

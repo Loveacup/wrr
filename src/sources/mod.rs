@@ -532,21 +532,29 @@ impl SourceRegistry {
         None
     }
 
-    pub(crate) fn breaker_config(id: &str, fault: &str) -> crate::provider::BreakerConfig {
-        if id == "hithink" && matches!(fault, "daily_limited" | "rate_limited") {
+    pub fn breaker_config(id: &str, fault: &str) -> crate::provider::BreakerConfig {
+        let norm = id.trim().to_ascii_lowercase();
+        let bare = norm.strip_prefix("@quota:").unwrap_or(&norm);
+        if bare == "hithink" && fault == "daily_limited" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
-                cooldown: std::time::Duration::from_secs(if fault == "daily_limited" { 43200 } else { 60 }),
+                cooldown: std::time::Duration::from_secs(
+                    crate::health_ledger::COOLDOWN_DAILY_LIMITED_SECS,
+                ),
             }
         } else if fault == "rate_limited" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
-                cooldown: std::time::Duration::from_secs(30),
+                cooldown: std::time::Duration::from_secs(
+                    crate::health_ledger::rate_limit_cooldown_secs(id),
+                ),
             }
         } else if fault == "quota_exhausted" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
-                cooldown: std::time::Duration::from_secs(21600),
+                cooldown: std::time::Duration::from_secs(
+                    crate::health_ledger::COOLDOWN_QUOTA_EXHAUSTED_SECS,
+                ),
             }
         } else {
             crate::provider::BreakerConfig::default()
@@ -1121,6 +1129,17 @@ impl SourceRegistry {
         let loc = locator.trim();
         // Route classification is intentionally before any l0 redirect or DNS work.
         let id = classify_open_route_id(loc, opts.l0_only)?;
+        let ch_state_gate = self.channels_manager().snapshot();
+        if let Some(ref allowed_groups) = opts.allowed_groups {
+            let has_wildcard = allowed_groups.iter().any(|g| g == "*");
+            if !has_wildcard
+                && !allowed_groups
+                    .iter()
+                    .any(|gid| ch_state_gate.config.group_allows_open_route(gid, &id, loc))
+            {
+                return Err(anyhow!("group_not_allowed"));
+            }
+        }
         self.reject_disabled([&id])?;
         let related_disabled = match id.as_str() {
             "x_public" => ["monid:x", "x_public"].as_slice(),
@@ -1150,6 +1169,7 @@ impl SourceRegistry {
         // Monotonic Sticky Taint propagation on OpenResponse.metadata["restrictions"].
         let ch = self.channels_manager().snapshot();
         let mut labels = crate::profile::resolved_tenant_taint();
+        labels.extend(opts.tenant_taint.clone());
         labels.extend(ch.config.provider_restrictions(&resp.source));
         if let Some(ext) = resp.metadata.get("extractor").and_then(|v| v.as_str()) {
             labels.extend(ch.config.provider_restrictions(ext));
@@ -1246,6 +1266,13 @@ impl SourceRegistry {
             let sanitized_l0 = rec.to_metadata_json(false);
 
             let mut upstream_errors: Vec<String> = Vec::new();
+            let ch_cfg = self.channels_manager().snapshot().config;
+            let extract_group = opts
+                .group
+                .as_deref()
+                .map(crate::channels::normalize_group_id)
+                .unwrap_or_else(|| "group/extract".to_string());
+            let caller_allow_paid = opts.caller_allow_paid.unwrap_or(true);
             if effective_url.contains("github.com/")
                 || effective_url.contains("raw.githubusercontent.com/")
             {
@@ -1259,9 +1286,24 @@ impl SourceRegistry {
                 }
             }
             if academic::AcademicAdapter::is_academic_locator(&effective_url) {
-                if let Some(ac) = self.get("academic") {
-                    if let Ok(res) = ac.open(&effective_url, line_range).await {
-                        return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                let is_arxiv = effective_url.to_ascii_lowercase().contains("arxiv.org");
+                let preferred_id = if is_arxiv { "arxiv" } else { "openalex" };
+                if !ch_cfg.is_provider_disabled(preferred_id) {
+                    if let Some(ac) = self.get(preferred_id) {
+                        if let Ok(res) = ac.open(&effective_url, line_range).await {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                        }
+                    }
+                }
+                if !self.is_disabled("openalex")
+                    && !self.is_disabled("arxiv")
+                    && !ch_cfg.is_provider_disabled("openalex")
+                    && !ch_cfg.is_provider_disabled("arxiv")
+                {
+                    if let Some(ac) = self.get("academic") {
+                        if let Ok(res) = ac.open(&effective_url, line_range).await {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                        }
                     }
                 }
             }
@@ -1269,27 +1311,33 @@ impl SourceRegistry {
             // Vertical social & $0 public extractors
             match rec.source_id.as_str() {
                 "x" => {
-                    if !self.is_disabled("x_public") {
+                    if !self.is_disabled("x_public")
+                        && !ch_cfg.is_group_member_disabled(&extract_group, "x_public")
+                    {
                         match self.x_public.open_x(&rec, &opts).await {
                             Ok(res) => return Ok(res),
                             Err(e) => upstream_errors.push(format!("x_public: {}", e)),
                         }
                     }
-                    if let Some(mx) = self.get("monid:x") {
-                        match mx.open(&effective_url, line_range).await {
-                            Ok(res) => {
-                                return Ok(finalize_http_open_response(
-                                    res,
-                                    &public_locator,
-                                    &sanitized_l0,
-                                ));
+                    if !ch_cfg.is_provider_disabled("monid:x") {
+                        if let Some(mx) = self.get("monid:x") {
+                            match mx.open(&effective_url, line_range).await {
+                                Ok(res) => {
+                                    return Ok(finalize_http_open_response(
+                                        res,
+                                        &public_locator,
+                                        &sanitized_l0,
+                                    ));
+                                }
+                                Err(e) => upstream_errors.push(format!("monid:x: {}", e)),
                             }
-                            Err(e) => upstream_errors.push(format!("monid:x: {}", e)),
                         }
                     }
                 }
                 "bilibili" => {
-                    if !self.is_disabled("bilibili_public") {
+                    if !self.is_disabled("bilibili_public")
+                        && !ch_cfg.is_group_member_disabled(&extract_group, "bilibili_public")
+                    {
                         match self.bilibili_public.open_bilibili(&rec, &opts).await {
                             Ok(res) => return Ok(res),
                             Err(e) => upstream_errors.push(format!("bilibili_public: {}", e)),
@@ -1336,7 +1384,12 @@ impl SourceRegistry {
                             Err(e) => upstream_errors.push(format!("monid:reddit: {}", e)),
                         }
                     }
-                    if composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
+                    if caller_allow_paid
+                        && !self.is_disabled("tikhub-reddit")
+                        && !ch_cfg.is_provider_disabled("tikhub-reddit")
+                        && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-reddit")
+                        && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc)
+                    {
                         if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
                             match tikhub_reddit.open(&reddit_loc, line_range).await {
                                 Ok(res) => {
@@ -1409,16 +1462,22 @@ impl SourceRegistry {
                                 Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
                             }
                         }
-                        if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                            match tikhub_reddit.open(&safe_loc, line_range).await {
-                                Ok(res) => {
-                                    return Ok(finalize_http_open_response(
-                                        res,
-                                        &public_locator,
-                                        &sanitized_l0,
-                                    ));
+                        if caller_allow_paid
+                            && !self.is_disabled("tikhub-reddit")
+                            && !ch_cfg.is_provider_disabled("tikhub-reddit")
+                            && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-reddit")
+                        {
+                            if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
+                                match tikhub_reddit.open(&safe_loc, line_range).await {
+                                    Ok(res) => {
+                                        return Ok(finalize_http_open_response(
+                                            res,
+                                            &public_locator,
+                                            &sanitized_l0,
+                                        ));
+                                    }
+                                    Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
                                 }
-                                Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
                             }
                         }
                     } else if let Some(monid_id) =
@@ -1547,6 +1606,11 @@ impl SourceRegistry {
             return Err(disabled_source_error("http_fetch"));
         }
         let line_range = opts.line_range;
+        let extract_group = opts
+            .group
+            .as_deref()
+            .map(crate::channels::normalize_group_id)
+            .unwrap_or_else(|| "group/extract".to_string());
         let mut http_fallback: Option<OpenResponse> = None;
 
         // Stage 1: Direct HTTP fetch (fast & zero extra quota)
@@ -1560,6 +1624,12 @@ impl SourceRegistry {
                     .to_ascii_lowercase();
 
                 if web_extract::is_plain_text_or_markdown_response(&mime, url, &final_url, &raw) {
+                    let ch_state = self.channels_manager().snapshot();
+                    if self.is_disabled("raw_md")
+                        || ch_state.config.is_group_member_disabled(&extract_group, "raw_md")
+                    {
+                        return Err(disabled_source_error("raw_md"));
+                    }
                     if status.is_success() {
                         let text = raw.replace("\r\n", "\n");
                         if !text.trim().is_empty() {
@@ -1602,7 +1672,10 @@ impl SourceRegistry {
 
                     if status.is_success() {
                         let ch_state = self.channels_manager().snapshot();
-                        let mut html_order = ch_state.config.extract_html_order(&self.disabled_sources);
+                        let mut html_order = ch_state
+                            .config
+                            .extract_html_order_for_group(&extract_group, &self.disabled_sources);
+                        html_order.retain(|e| !web_extract::is_env_extractor_disabled(e));
                         if let Some(ref requested) = opts.extractor {
                             let req_low = requested.trim().to_ascii_lowercase();
                             if !req_low.is_empty() && req_low != "auto" {
@@ -1612,83 +1685,97 @@ impl SourceRegistry {
                                         requested
                                     );
                                 }
-                                if self.is_disabled(&req_low) {
+                                if self.is_disabled(&req_low)
+                                    || ch_state
+                                        .config
+                                        .is_group_member_disabled(&extract_group, &req_low)
+                                    || web_extract::is_env_extractor_disabled(&req_low)
+                                {
                                     return Err(disabled_source_error(&req_low));
                                 }
                                 html_order = vec![req_low];
                             }
                         }
-                        let ext_t0 = std::time::Instant::now();
-                        let doc = web_extract::extract_web_document_with_order(&raw, &final_url, &html_order).await;
-                        let ext_ms = ext_t0.elapsed().as_millis() as u64;
-                        let state_dir = self.effective_state_dir();
-                        let qg = ch_state.config.provider_quota_group(&doc.extractor);
-                        crate::health_ledger::record_outcome(
-                            &state_dir,
-                            &doc.extractor,
-                            &qg,
-                            ext_ms,
-                            !doc.content.trim().is_empty(),
-                            if doc.content.trim().is_empty() {
-                                Some("empty_output")
-                            } else {
-                                None
-                            },
-                        );
-                        let title = if doc.title.trim().is_empty() {
-                            final_url.clone()
-                        } else {
-                            doc.title
-                        };
-                        let text = doc.content;
-                        if text.chars().count() >= 180 {
-                            let (sliced, actual_range, total_lines, depth) =
-                                slice_lines(&text, line_range, 160);
-                            let mut meta = serde_json::json!({
-                                "extractor": doc.extractor,
-                            });
-                            if let Some(ref author) = doc.author {
-                                meta["author"] = serde_json::json!(author);
+                        if !html_order.is_empty() {
+                            let ext_t0 = std::time::Instant::now();
+                            let doc = web_extract::extract_web_document_with_order(
+                                &raw,
+                                &final_url,
+                                &html_order,
+                            )
+                            .await;
+                            let ext_ms = ext_t0.elapsed().as_millis() as u64;
+                            if doc.extractor != "none" {
+                                let state_dir = self.effective_state_dir();
+                                let qg = ch_state.config.provider_quota_group(&doc.extractor);
+                                crate::health_ledger::record_outcome(
+                                    &state_dir,
+                                    &doc.extractor,
+                                    &qg,
+                                    ext_ms,
+                                    !doc.content.trim().is_empty(),
+                                    if doc.content.trim().is_empty() {
+                                        Some("empty_output")
+                                    } else {
+                                        None
+                                    },
+                                );
+                                let title = if doc.title.trim().is_empty() {
+                                    final_url.clone()
+                                } else {
+                                    doc.title
+                                };
+                                let text = doc.content;
+                                if text.chars().count() >= 180 {
+                                    let (sliced, actual_range, total_lines, depth) =
+                                        slice_lines(&text, line_range, 160);
+                                    let mut meta = serde_json::json!({
+                                        "extractor": doc.extractor,
+                                    });
+                                    if let Some(ref author) = doc.author {
+                                        meta["author"] = serde_json::json!(author);
+                                    }
+                                    if let Some(ref mv) = doc.model_version {
+                                        meta["model_version"] = serde_json::json!(mv);
+                                    }
+                                    if let Some(ia) = doc.is_article {
+                                        meta["is_article"] = serde_json::json!(ia);
+                                    }
+                                    if let Some(iac) = doc.is_article_confidence {
+                                        meta["is_article_confidence"] = serde_json::json!(iac);
+                                    }
+                                    if let Some(ref et) = doc.extractor_type {
+                                        meta["extractor_type"] = serde_json::json!(et);
+                                    }
+                                    if let Some(ref pr) = doc.webxtract_published_at_raw {
+                                        meta["webxtract_published_at_raw"] = serde_json::json!(pr);
+                                    }
+                                    let opened = OpenResponse {
+                                        locator: url.to_string(),
+                                        canonical_key: canonicalize_locator(url),
+                                        source: "http_fetch".to_string(),
+                                        title,
+                                        tier: EvidenceTier::Primary,
+                                        read_depth: depth,
+                                        line_range: Some(actual_range),
+                                        total_lines,
+                                        content: sliced,
+                                        vault_zone: None,
+                                        vault_status: None,
+                                        wikilinks: Vec::new(),
+                                        backlinks: Vec::new(),
+                                        extracted_leads: Vec::new(),
+                                        metadata: meta,
+                                        published_at: doc.published_at,
+                                        updated_at: None,
+                                        observed_at: now_rfc3339(),
+                                    };
+                                    if text.chars().count() >= 240 {
+                                        return Ok(opened);
+                                    }
+                                    http_fallback = Some(opened);
+                                }
                             }
-                            if let Some(ref mv) = doc.model_version {
-                                meta["model_version"] = serde_json::json!(mv);
-                            }
-                            if let Some(ia) = doc.is_article {
-                                meta["is_article"] = serde_json::json!(ia);
-                            }
-                            if let Some(iac) = doc.is_article_confidence {
-                                meta["is_article_confidence"] = serde_json::json!(iac);
-                            }
-                            if let Some(ref et) = doc.extractor_type {
-                                meta["extractor_type"] = serde_json::json!(et);
-                            }
-                            if let Some(ref pr) = doc.webxtract_published_at_raw {
-                                meta["webxtract_published_at_raw"] = serde_json::json!(pr);
-                            }
-                            let opened = OpenResponse {
-                                locator: url.to_string(),
-                                canonical_key: canonicalize_locator(url),
-                                source: "http_fetch".to_string(),
-                                title,
-                                tier: EvidenceTier::Primary,
-                                read_depth: depth,
-                                line_range: Some(actual_range),
-                                total_lines,
-                                content: sliced,
-                                vault_zone: None,
-                                vault_status: None,
-                                wikilinks: Vec::new(),
-                                backlinks: Vec::new(),
-                                extracted_leads: Vec::new(),
-                                metadata: meta,
-                                published_at: doc.published_at,
-                                updated_at: None,
-                                observed_at: now_rfc3339(),
-                            };
-                            if text.chars().count() >= 240 {
-                                return Ok(opened);
-                            }
-                            http_fallback = Some(opened);
                         }
                     }
                 }
@@ -1707,7 +1794,7 @@ impl SourceRegistry {
         let mut tinyfish_fallback: Option<OpenResponse> = None;
         if http_fallback.is_none()
             && !self.is_disabled("monid:tinyfish_fetch")
-            && !ch_cfg.is_group_member_disabled("group/extract", "monid:tinyfish_fetch")
+            && !ch_cfg.is_group_member_disabled(&extract_group, "monid:tinyfish_fetch")
             && self.monid.has_api_key().await
         {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
@@ -1748,7 +1835,7 @@ impl SourceRegistry {
 
         // Stage 2: Paid Exa `/contents` (`ExaDirectAdapter::open()`)
         let mut exa_fallback: Option<OpenResponse> = None;
-        if caller_allow_paid && !ch_cfg.is_group_member_disabled("group/extract", "exa") {
+        if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
             if let Some(exa) = self.get("exa") {
                 if let Ok(exa_resp) = exa.open(url, line_range).await {
                     if exa_resp.content.trim().chars().count() >= 180 {
@@ -1770,7 +1857,7 @@ impl SourceRegistry {
         // Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars).
         if caller_allow_paid
             && !self.is_disabled("composio:firecrawl")
-            && !ch_cfg.is_group_member_disabled("group/extract", "composio:firecrawl")
+            && !ch_cfg.is_group_member_disabled(&extract_group, "composio:firecrawl")
         {
             if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
                 if !fc_resp.content.trim().is_empty() {

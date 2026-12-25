@@ -6,9 +6,36 @@ sys.dont_write_bytecode = True
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+
+SENSITIVE_CONTROL_VARS = (
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "OP_CONNECT_TOKEN",
+    "OP_CONNECT_HOST",
+    "OP_ACCOUNT",
+    "OP_BIOMETRIC_UNLOCK_ENABLED",
+    "SOPS_AGE_KEY",
+    "SOPS_AGE_KEY_FILE",
+    "SOPS_AGE_KEY_CMD",
+    "SOPS_AGE_RECIPIENTS",
+    "WRR_SERVE_TOKEN",
+    "WRR_SAG_TOKEN",
+    "HITHINK_FINANCE_API_KEY",
+)
+
+
+def _sanitized_child_env() -> dict[str, str]:
+    blocked = set(SENSITIVE_CONTROL_VARS)
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in blocked
+        and not k.startswith("OP_SESSION_")
+        and not k.upper().startswith("WRR_DIRECT_")
+    }
 
 NPM_LATEST = "https://registry.npmjs.org/webxtract/latest"
 GITHUB_API = "https://api.github.com/repos/taehnkim/webxtract"
@@ -31,6 +58,7 @@ def _github_headers() -> dict[str, str]:
                 timeout=4,
                 stdin=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=_sanitized_child_env(),
             )
             .decode("utf-8")
             .strip()
@@ -58,6 +86,8 @@ def fetch_json(url: str):
 
 def read_manifest(path: Path) -> tuple[str | None, str | None]:
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("manifest root must be a JSON object")
     ver = data.get("version")
     commit = data.get("commit_sha")
     return (
@@ -135,7 +165,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         result["simulated"] = True
     else:
-        local_ver, local_sha = read_manifest(args.manifest)
+        try:
+            local_ver, local_sha = read_manifest(args.manifest)
+        except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            err_result = {
+                "error": "invalid_or_missing_manifest",
+                "detail": type(exc).__name__,
+                "npm": {"local": None, "upstream": None, "update": None},
+                "repo": {"local": None, "upstream": None, "update": None},
+                "exit_code": 2,
+            }
+            stream = sys.stdout if args.check else sys.stderr
+            print(json.dumps(err_result, separators=(",", ":")), file=stream)
+            return 2
         npm_ver = read_value(lambda: fetch_json(NPM_LATEST)["version"], VERSION_RE)
         rel_tag = read_value(
             lambda: fetch_json(f"{GITHUB_API}/releases/latest")["tag_name"],

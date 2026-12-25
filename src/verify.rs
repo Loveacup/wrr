@@ -148,6 +148,7 @@ enum AutoOpenQueue { Scout, Trail, Snippet }
 
 struct AutoOpenPolicy {
     explicit_sources: Option<Vec<String>>,
+    allowed_groups: Option<Vec<String>>,
     local_only: bool,
     internal_only: bool,
     trail_budget: usize,
@@ -160,17 +161,33 @@ impl AutoOpenPolicy {
         ));
         Self {
             explicit_sources: opts.explicit_sources.clone(),
+            allowed_groups: opts.allowed_groups.clone(),
             local_only,
             internal_only,
             trail_budget: 2,
         }
     }
 
-    fn allowed(&mut self, origin: &str, locator: &str, queue: AutoOpenQueue) -> bool {
+    fn allowed(
+        &mut self,
+        origin: &str,
+        locator: &str,
+        queue: AutoOpenQueue,
+        channels_cfg: &crate::channels::ChannelsConfig,
+    ) -> bool {
         let route = match classify_open_route_id(locator, false) {
             Ok(route) => route,
             Err(_) => return false,
         };
+        if let Some(ref ag) = self.allowed_groups {
+            if !ag.iter().any(|g| g == "*")
+                && !ag
+                    .iter()
+                    .any(|gid| channels_cfg.group_allows_open_route(gid, &route, locator))
+            {
+                return false;
+            }
+        }
         if self.local_only && origin == "obsidian_qmd" && locator.starts_with("http") {
             return false;
         }
@@ -349,6 +366,11 @@ pub struct QueryOptions {
     pub tenant_taint: Vec<String>,
     /// Whether paid providers in `channels.json` are permitted (false for unprivileged caller keys).
     pub allow_paid_providers: bool,
+    /// Server-enforced group allowlist (`None` = unrestricted owner; `Some([])` = deny all).
+    /// Callers MUST NOT populate this from untrusted request JSON.
+    pub allowed_groups: Option<Vec<String>>,
+    /// Incoming `X-WRR-Hop` count from HTTP request headers (used to block cascade loops).
+    pub incoming_hop: u32,
 }
 
 /// Returns true when 1..=3 distinct non-empty explicit source IDs are requested
@@ -383,7 +405,9 @@ impl QueryOptions {
     }
 
     fn qmd_lookup(&self) -> bool {
-        if self.explicit_sources.is_some() { return false; }
+        if self.explicit_sources.is_some() || !self.groups.is_empty() {
+            return false;
+        }
         let q = self.question.trim().to_ascii_lowercase();
         resolved_obsidian_isolation_enabled() || q.contains("[[") || q.starts_with("obsidian://")
             || q.ends_with(".md") || q.starts_with("qmd ") || q.starts_with("obsidian ")
@@ -410,8 +434,42 @@ impl Default for QueryOptions {
             groups: Vec::new(),
             tenant_taint: Vec::new(),
             allow_paid_providers: true,
+            allowed_groups: None,
+            incoming_hop: 0,
         }
     }
+}
+
+fn source_allowed_by_groups(
+    id: &str,
+    allowed_groups: Option<&[String]>,
+    channels_cfg: &crate::channels::ChannelsConfig,
+) -> bool {
+    let Some(allowed) = allowed_groups else {
+        return true;
+    };
+    if allowed.iter().any(|g| g == "*") {
+        return true;
+    }
+    if allowed.is_empty() {
+        return false;
+    }
+    let norm_src = id.trim().to_ascii_lowercase();
+    if crate::channels::is_group_spec(&norm_src) {
+        let norm_g = crate::channels::normalize_group_id(&norm_src);
+        return allowed
+            .iter()
+            .any(|g| crate::channels::normalize_group_id(g) == norm_g);
+    }
+    if norm_src == "academic" {
+        return source_allowed_by_groups("openalex", Some(allowed), channels_cfg)
+            || source_allowed_by_groups("arxiv", Some(allowed), channels_cfg);
+    }
+    allowed.iter().any(|gid| {
+        channels_cfg
+            .group(gid)
+            .is_some_and(|grp| grp.members.iter().any(|m| !m.disabled && m.provider_id == norm_src))
+    })
 }
 
 /// Pure marginal-gain early-stop circuit breaker:
@@ -768,6 +826,7 @@ pub struct ResearchEngine {
     router: DecisionRouter,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    profile_override: Option<crate::profile::ProfileConfig>,
 }
 
 impl ResearchEngine {
@@ -810,7 +869,13 @@ impl ResearchEngine {
             router,
             cache_dir: Some(cache_dir),
             state_dir: Some(state_dir),
+            profile_override: None,
         }
+    }
+
+    pub fn with_profile(mut self, profile: crate::profile::ProfileConfig) -> Self {
+        self.profile_override = Some(profile);
+        self
     }
 
     pub fn with_channels_manager(self, mgr: Arc<crate::channels::ChannelsManager>) -> Self {
@@ -834,7 +899,9 @@ impl ResearchEngine {
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         let dir_buf = dir.into();
         self.sources.set_cache_dir(dir_buf.clone());
-        if std::env::var_os("WRR_STATE_DIR").filter(|v| !v.is_empty()).is_none() {
+        if crate::profile::is_test_harness()
+            || std::env::var_os("WRR_STATE_DIR").filter(|v| !v.is_empty()).is_none()
+        {
             self.sources.set_state_dir(dir_buf.clone());
             self.state_dir = Some(dir_buf.clone());
         }
@@ -848,25 +915,85 @@ impl ResearchEngine {
         self
     }
 
-    fn load_session_ledger(&self, session_id: &str, question: &str) -> SessionLedger {
-        match self.cache_dir {
-            Some(ref dir) => {
-                let path = SessionLedger::session_path_in(dir, session_id);
-                SessionLedger::load_or_create_at(&path, session_id, question)
-            }
-            None => SessionLedger::load_or_create(session_id, question),
+    fn load_session_ledger(
+        &self,
+        session_id: &str,
+        question: &str,
+        base_taint: &[String],
+    ) -> SessionLedger {
+        let dir = self
+            .cache_dir
+            .clone()
+            .unwrap_or_else(crate::session::cache_root);
+        let primary_path = SessionLedger::session_path_for_taint_in(&dir, session_id, base_taint);
+        let untainted_path = SessionLedger::session_path_in(&dir, session_id);
+        let mut ledger = if primary_path.is_file() {
+            SessionLedger::load_or_create_at(&primary_path, session_id, question)
+        } else if !base_taint.is_empty() && untainted_path.is_file() {
+            // Read-only seed from untainted legacy session; writes go strictly to tainted namespace.
+            SessionLedger::load_or_create_at(&untainted_path, session_id, question)
+        } else {
+            SessionLedger::new(session_id, question)
+        };
+        if !SessionLedger::is_restrictions_subset(&ledger.session_restrictions, base_taint) {
+            return SessionLedger::new(session_id, question);
         }
+        ledger
+            .evidence_items
+            .retain(|it| SessionLedger::is_restrictions_subset(&it.restrictions, base_taint));
+        if !base_taint.is_empty() {
+            crate::types::merge_restrictions(
+                &mut ledger.session_restrictions,
+                base_taint.iter().cloned(),
+            );
+            for item in &mut ledger.evidence_items {
+                crate::types::merge_restrictions(
+                    &mut item.restrictions,
+                    base_taint.iter().cloned(),
+                );
+            }
+        }
+        ledger
     }
 
-    fn save_session_ledger(&self, ledger: &mut SessionLedger) -> Result<PathBuf> {
-        match self.cache_dir {
-            Some(ref dir) => {
-                let path = SessionLedger::session_path_in(dir, &ledger.session_id);
-                ledger.save_to(&path)?;
-                Ok(path)
+    fn save_session_ledger(
+        &self,
+        ledger: &mut SessionLedger,
+        base_taint: &[String],
+    ) -> Result<PathBuf> {
+        if !base_taint.is_empty() {
+            crate::types::merge_restrictions(
+                &mut ledger.session_restrictions,
+                base_taint.iter().cloned(),
+            );
+            for item in &mut ledger.evidence_items {
+                crate::types::merge_restrictions(
+                    &mut item.restrictions,
+                    base_taint.iter().cloned(),
+                );
             }
-            None => ledger.save(),
         }
+        let mut save_taint = base_taint.to_vec();
+        if save_taint.is_empty() {
+            for item in &ledger.evidence_items {
+                if !item.restrictions.is_empty() {
+                    crate::types::merge_restrictions(&mut save_taint, item.restrictions.clone());
+                }
+            }
+            if !save_taint.is_empty() {
+                crate::types::merge_restrictions(
+                    &mut ledger.session_restrictions,
+                    save_taint.clone(),
+                );
+            }
+        }
+        let dir = self
+            .cache_dir
+            .clone()
+            .unwrap_or_else(crate::session::cache_root);
+        let path = SessionLedger::session_path_for_taint_in(&dir, &ledger.session_id, &save_taint);
+        ledger.save_to(&path)?;
+        Ok(path)
     }
 
     fn record_op(
@@ -925,6 +1052,7 @@ impl ResearchEngine {
         timeout: Duration,
         group: Option<&str>,
         quota_group_label: &str,
+        is_remote_cascade: bool,
     ) -> Result<(Vec<EvidenceItem>, Value)> {
         let id = adapter.id();
         let hub = &self.sources.hub;
@@ -990,7 +1118,7 @@ impl ResearchEngine {
             );
             result
         };
-        if group.is_some() || !hub.prefers(id) {
+        if is_remote_cascade || group.is_some() || !hub.prefers(id) {
             return Ok((local.await?, Value::Null));
         }
         match hub.query_source_evidence(id, query, 4).await {
@@ -1026,19 +1154,24 @@ impl ResearchEngine {
         opts.exclude_sources = crate::profile::normalize_source_ids(opts.exclude_sources);
         anyhow::ensure!(opts.tags.iter().all(|s| !s.trim().is_empty()), "empty tag");
         opts.tags = crate::profile::normalize_source_ids(opts.tags);
-        if opts.qmd_lookup() {
-            opts.explicit_sources = Some(vec!["obsidian_qmd".into()]);
-        }
         let channels_state = self.channels_manager().snapshot();
         let channels_cfg = &channels_state.config;
         let mut base_taint = crate::profile::resolved_tenant_taint();
         crate::types::merge_restrictions(&mut base_taint, opts.tenant_taint.clone());
+        if opts.qmd_lookup()
+            && source_allowed_by_groups("obsidian_qmd", opts.allowed_groups.as_deref(), channels_cfg)
+        {
+            opts.explicit_sources = Some(vec!["obsidian_qmd".into()]);
+        }
 
         // Split explicit sources & --group flags into semantic groups vs direct single sources.
         let mut requested_groups: Vec<String> = Vec::new();
         let mut order_group_plans: Vec<(String, Vec<String>)> = Vec::new();
         let mut remote_wrr_adapters: HashMap<String, Arc<dyn SourceAdapter>> = HashMap::new();
         let mut group_member_to_group: HashMap<String, String> = HashMap::new();
+        let mut direct_explicit_ids: HashSet<String> = HashSet::new();
+        let mut source_metadata = BTreeMap::new();
+        let mut source_errors = BTreeMap::new();
         let has_group_flags = !opts.groups.is_empty();
         for g in &opts.groups {
             let gid = crate::channels::normalize_group_id(g);
@@ -1075,6 +1208,34 @@ impl ResearchEngine {
                 self.sources.reject_disabled(direct)?;
             }
         }
+
+        // Always split `--sources academic` into isolated `openalex` + `arxiv` buckets BEFORE
+        // group expansion or routing, so disabling `openalex` keeps `arxiv` running and never
+        // falls back to monolithic `AcademicAdapter`.
+        if let Some(ref mut direct) = opts.explicit_sources {
+            if let Some(pos) = direct.iter().position(|id| id.eq_ignore_ascii_case("academic")) {
+                direct.remove(pos);
+                let oa_prof_dis = self.sources.is_disabled("openalex");
+                let ax_prof_dis = self.sources.is_disabled("arxiv");
+                if oa_prof_dis && ax_prof_dis {
+                    return Err(crate::sources::disabled_source_error("academic"));
+                }
+                for sub in ["arxiv", "openalex"] {
+                    if !self.sources.is_disabled(sub)
+                        && !channels_cfg.is_provider_disabled(sub)
+                        && !crate::profile::is_source_disabled_in(&opts.exclude_sources, sub)
+                        && source_allowed_by_groups(sub, opts.allowed_groups.as_deref(), channels_cfg)
+                        && !direct.iter().any(|x| x.eq_ignore_ascii_case(sub))
+                    {
+                        direct.insert(pos, sub.to_string());
+                    }
+                }
+            }
+            for d in direct.iter() {
+                direct_explicit_ids.insert(d.trim().to_ascii_lowercase());
+            }
+        }
+
         // Pre-load bridge catalog so group expansion gracefully skips unconfigured bridge members,
         // while direct explicit `--sources bridge:<id>` remains strictly fail-closed.
         let needs_bridge = !requested_groups.is_empty()
@@ -1087,12 +1248,19 @@ impl ResearchEngine {
         {
             Default::default()
         } else {
-            crate::sources::bridge::catalog(&crate::profile::load_profile())?
+            let prof = self
+                .profile_override
+                .clone()
+                .unwrap_or_else(crate::profile::load_profile);
+            crate::sources::bridge::catalog(&prof)?
         };
-        // Reject unknown group IDs and expand group members.
+        // Reject unknown or disallowed group IDs and expand group members.
         if !requested_groups.is_empty() {
             let mut expanded = opts.explicit_sources.take().unwrap_or_default();
             for gid in &requested_groups {
+                if !source_allowed_by_groups(gid, opts.allowed_groups.as_deref(), channels_cfg) {
+                    anyhow::bail!("group_not_allowed");
+                }
                 let grp = channels_cfg
                     .group(gid)
                     .ok_or_else(|| anyhow::anyhow!("unknown routing group '{}'", gid))?;
@@ -1104,6 +1272,9 @@ impl ResearchEngine {
                         || self.sources.is_disabled(pid)
                         || crate::profile::is_source_disabled_in(&opts.exclude_sources, pid)
                     {
+                        continue;
+                    }
+                    if !source_allowed_by_groups(pid, opts.allowed_groups.as_deref(), channels_cfg) {
                         continue;
                     }
                     if pid.starts_with("bridge:") && !bridge.get(pid).is_some_and(|a| a.entry.allowed()) {
@@ -1131,31 +1302,32 @@ impl ResearchEngine {
                 }
             }
             opts.explicit_sources = Some(expanded);
-        } else if let Some(ref mut direct) = opts.explicit_sources {
-            // Backward compatibility: `--sources academic` splits into isolated `openalex` + `arxiv`
-            // cooldown buckets so an OpenAlex 429 never kills arXiv.
-            if let Some(pos) = direct.iter().position(|id| id == "academic") {
-                if !self.sources.is_disabled("openalex") && !self.sources.is_disabled("arxiv") {
-                    direct.remove(pos);
-                    if !crate::profile::is_source_disabled_in(&opts.exclude_sources, "arxiv")
-                        && !direct.iter().any(|x| x == "arxiv")
-                    {
-                        direct.insert(pos, "arxiv".to_string());
-                    }
-                    if !crate::profile::is_source_disabled_in(&opts.exclude_sources, "openalex")
-                        && !direct.iter().any(|x| x == "openalex")
-                    {
-                        direct.insert(pos, "openalex".to_string());
-                    }
-                }
-            }
         }
 
         // Materialize enabled `preset: "remote-wrr"` cascade adapters referenced by explicit/group sources.
+        // Server mode (`hub.local_only() == true`) MUST NEVER instantiate or forward to another hub.
         if let Some(ref explicit) = opts.explicit_sources {
             for pid in explicit {
                 if let Some(pcfg) = channels_cfg.provider(pid) {
                     if pcfg.preset.as_deref() == Some("remote-wrr") {
+                        if pcfg.disabled
+                            || self.sources.is_disabled(&pcfg.id)
+                            || crate::profile::is_source_disabled_in(&opts.exclude_sources, &pcfg.id)
+                            || !source_allowed_by_groups(&pcfg.id, opts.allowed_groups.as_deref(), channels_cfg)
+                        {
+                            continue;
+                        }
+                        if self.sources.hub.local_only() {
+                            source_metadata.insert(
+                                pid.clone(),
+                                json!({
+                                    "status": "skipped:server_local_only_no_forward",
+                                    "skipped": true,
+                                    "skip_reason": "skipped:server_local_only_no_forward"
+                                }),
+                            );
+                            continue;
+                        }
                         if let Some(ref remote_url) = pcfg.url {
                             if resolved_obsidian_isolation_enabled() {
                                 return Err(anyhow::anyhow!(
@@ -1170,6 +1342,7 @@ impl ResearchEngine {
                                     url: remote_url.clone(),
                                     secrets: self.secrets.clone(),
                                     restrictions: pcfg.restrictions.clone(),
+                                    incoming_hop: opts.incoming_hop,
                                 }),
                             );
                         }
@@ -1194,7 +1367,23 @@ impl ResearchEngine {
             }
         }
         let eligible = |id: &str| {
-            if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) { return false; }
+            if !source_allowed_by_groups(id, opts.allowed_groups.as_deref(), channels_cfg) {
+                return false;
+            }
+            if channels_cfg.is_provider_disabled(id) {
+                return false;
+            }
+            if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) {
+                return false;
+            }
+            if id.eq_ignore_ascii_case("academic")
+                && (self.sources.is_disabled("openalex")
+                    || self.sources.is_disabled("arxiv")
+                    || channels_cfg.is_provider_disabled("openalex")
+                    || channels_cfg.is_provider_disabled("arxiv"))
+            {
+                return false;
+            }
             if !opts.allow_paid_providers
                 && channels_cfg.provider_billing(id) == crate::channels::BillingMode::Paid
             {
@@ -1218,12 +1407,10 @@ impl ResearchEngine {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
-        let mut ledger = self.load_session_ledger(&session_id, &opts.question);
+        let mut ledger = self.load_session_ledger(&session_id, &opts.question, &base_taint);
         if ledger.evidence_items.iter().any(|it| !eligible(&it.source) || opts.explicit_sources.as_ref().is_some_and(|ids| !ids.contains(&it.source))) {
             anyhow::bail!("session contains evidence outside current source scope");
         }
-        let mut source_metadata = BTreeMap::new();
-        let mut source_errors = BTreeMap::new();
         let hub = &self.sources.hub;
         let effective_max_hops = if quick { 1 } else { opts.max_hops.clamp(1, 10) };
         let source_timeout = if quick || opts.delivery_mode == DeliveryMode::Fast {
@@ -1251,7 +1438,7 @@ impl ResearchEngine {
                 }));
             }
             let ledger_path = self
-                .save_session_ledger(&mut ledger)?
+                .save_session_ledger(&mut ledger, &base_taint)?
                 .to_string_lossy()
                 .to_string();
             let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
@@ -1395,7 +1582,7 @@ impl ResearchEngine {
                     }));
                 }
                 let ledger_path = self
-                    .save_session_ledger(&mut ledger)?
+                    .save_session_ledger(&mut ledger, &base_taint)?
                     .to_string_lossy()
                     .to_string();
                 let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
@@ -1497,6 +1684,13 @@ impl ResearchEngine {
         all_descriptors.extend(bridge.values().map(|a| SourceDescriptor {
             id: a.entry.id.clone(), display_name: a.entry.id.clone(), dialect_hint: a.dialect_hint().into(),
             is_scout: false, health: crate::types::HealthStatus::Ok,
+        }));
+        all_descriptors.extend(remote_wrr_adapters.values().map(|a| SourceDescriptor {
+            id: a.id().to_string(),
+            display_name: a.display_name().to_string(),
+            dialect_hint: a.dialect_hint().to_string(),
+            is_scout: false,
+            health: crate::types::HealthStatus::Ok,
         }));
         all_descriptors.retain(|d| eligible(&d.id) && (d.id != "hithink" || finance));
         for d in &mut all_descriptors {
@@ -1608,8 +1802,16 @@ impl ResearchEngine {
                                 .any(|d| d.id == "exa" && is_source_healthy(d))
                             {
                                 selected_source_ids.push("exa".to_string());
-                            } else {
+                            } else if all_descriptors
+                                .iter()
+                                .any(|d| d.id == "obsidian_qmd" && is_source_healthy(d))
+                            {
                                 selected_source_ids.push("obsidian_qmd".to_string());
+                            } else if let Some(first) = all_descriptors
+                                .iter()
+                                .find(|d| !d.is_scout && is_source_healthy(d))
+                            {
+                                selected_source_ids.push(first.id.clone());
                             }
                         }
                         enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
@@ -1676,7 +1878,33 @@ impl ResearchEngine {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
+            let now_ms_u64 = now_ms.min(u64::MAX as u128) as u64;
+            let state_dir_admission = self
+                .state_dir
+                .clone()
+                .unwrap_or_else(|| self.sources.effective_state_dir());
+            let limit_notices = crate::health_ledger::load_limit_notices(&state_dir_admission);
+            let bridge_freshness = crate::health_ledger::load_bridge_freshness(&state_dir_admission);
+            let admission_qg = |id: &str| -> String {
+                if let Some(b) = bridge.get(id) {
+                    b.entry.quota_group.clone()
+                } else {
+                    channels_cfg.provider_quota_group(id)
+                }
+            };
+            let bridge_stale_or_empty = |id: &str| -> bool {
+                id.starts_with("bridge:")
+                    && bridge_freshness
+                        .get(id)
+                        .is_some_and(|bf| bf.empty_shell_200 || bf.stale)
+            };
             if opts.explicit_sources.is_none() {
+                selected_source_ids.retain(|id| {
+                    let qg = admission_qg(id);
+                    crate::health_ledger::active_limit_notice_for(&limit_notices, id, &qg, now_ms_u64)
+                        .is_none()
+                        && !bridge_stale_or_empty(id)
+                });
                 order_automatic_sources(
                     &mut selected_source_ids,
                     &all_descriptors,
@@ -1720,13 +1948,70 @@ impl ResearchEngine {
                                 bridge_entry.as_ref(),
                             ),
                         );
+                        continue;
+                    }
+                    let qg = admission_qg(id);
+                    if let Some(notice) =
+                        crate::health_ledger::active_limit_notice_for(&limit_notices, id, &qg, now_ms_u64)
+                    {
+                        let skip_marker = if notice.kind == "quota_exhausted" {
+                            "skipped:quota_exhausted"
+                        } else {
+                            "skipped:cooldown_429"
+                        };
+                        let remaining_ms = notice.until_ms.saturating_sub(now_ms_u64);
+                        source_metadata.insert(
+                            id.clone(),
+                            json!({
+                                "status": skip_marker,
+                                "skipped": true,
+                                "skip_reason": skip_marker,
+                                "blocked_by": format!("@quota:{qg}"),
+                                "last_fault": notice.reason_code,
+                                "cooldown_until": notice.until,
+                                "remaining_cooldown_ms": remaining_ms,
+                            }),
+                        );
+                        continue;
+                    }
+                    if bridge_stale_or_empty(id) {
+                        let bf = bridge_freshness.get(id);
+                        source_metadata.insert(
+                            id.clone(),
+                            json!({
+                                "status": "skipped:empty_shell",
+                                "skipped": true,
+                                "skip_reason": "skipped:empty_shell",
+                                "empty_shell_200": bf.is_some_and(|r| r.empty_shell_200),
+                                "stale": bf.is_some_and(|r| r.stale),
+                            }),
+                        );
                     }
                 }
             }
-            let ready = |id: &str| eligible(id)
-                && !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
-                && !bridge.get(id).is_some_and(|a| self.sources.runtime_snapshot(&a.entry.group_key()).is_breaker_blocking_now(now_ms))
-                && !(matches!(id, "openalex" | "arxiv") && self.sources.runtime_snapshot(&format!("@quota:{id}")).is_breaker_blocking_now(now_ms));
+            let ready = |id: &str| {
+                let qg = admission_qg(id);
+                eligible(id)
+                    && !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
+                    && !bridge.get(id).is_some_and(|a| {
+                        self.sources
+                            .runtime_snapshot(&a.entry.group_key())
+                            .is_breaker_blocking_now(now_ms)
+                    })
+                    && !(matches!(id, "openalex" | "arxiv")
+                        && self
+                            .sources
+                            .runtime_snapshot(&format!("@quota:{id}"))
+                            .is_breaker_blocking_now(now_ms))
+                    && crate::health_ledger::active_limit_notice_for(
+                        &limit_notices,
+                        id,
+                        &qg,
+                        now_ms_u64,
+                    )
+                    .is_none()
+                    && !bridge_stale_or_empty(id)
+            };
             selected_source_ids.retain(|id| ready(id));
             if opts.explicit_sources.is_none() {
                 // Only the registry may nominate a bridge source. Reprobe expired limits first,
@@ -1752,7 +2037,10 @@ impl ResearchEngine {
                 .collect();
             for id in &selected_source_ids {
                 if !selected_descs.iter().any(|d| &d.id == id) {
-                    if let Some(adapter) = explicit_monid_adapters.get(id) {
+                    if let Some(adapter) = explicit_monid_adapters
+                        .get(id)
+                        .or_else(|| remote_wrr_adapters.get(id))
+                    {
                         selected_descs.push(SourceDescriptor {
                             id: id.clone(),
                             display_name: adapter.display_name().to_string(),
@@ -1867,7 +2155,9 @@ impl ResearchEngine {
             let mut search_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
             let mut search_futs = Vec::new();
             for (src_id, qs) in &dialect_queries {
-                if order_member_set.contains(src_id) {
+                if order_member_set.contains(src_id)
+                    && !direct_explicit_ids.contains(&src_id.to_ascii_lowercase())
+                {
                     continue;
                 }
                 if let Some(adapter) = resolve_adapter(src_id) {
@@ -1880,12 +2170,22 @@ impl ResearchEngine {
                     let timeout_dur = source_timeout;
                     let op_cache_dir = self.cache_dir.clone();
                     let (group_key, quota_label) = resolve_quota_key(src_id);
+                    let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
                     search_futs.push(async move {
                         let id = a_clone.id();
                         let mut last_error = None;
                         for (idx, query) in queries.iter().enumerate() {
                             let st0 = Instant::now();
-                            let res = self.search_source(&a_clone, query, timeout_dur, group_key.as_deref(), &quota_label).await;
+                            let res = self
+                                .search_source(
+                                    &a_clone,
+                                    query,
+                                    timeout_dur,
+                                    group_key.as_deref(),
+                                    &quota_label,
+                                    is_remote_cascade,
+                                )
+                                .await;
                             let elapsed = st0.elapsed().as_millis() as u64;
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
@@ -1907,11 +2207,23 @@ impl ResearchEngine {
                     });
                 }
             }
-            search_outputs.extend(futures::future::join_all(search_futs).await);
+            let parallel_outputs = futures::future::join_all(search_futs).await;
+            let mut parallel_ran_got_items: HashMap<String, bool> = HashMap::new();
+            for (src, res) in &parallel_outputs {
+                let got_items = matches!(res, Ok((items, _)) if !items.is_empty());
+                parallel_ran_got_items.insert(src.clone(), got_items);
+            }
+            search_outputs.extend(parallel_outputs);
 
             // Execute `order` groups sequentially with automatic failover to the next ready member.
             for (_gid, members) in &order_group_plans {
                 for src_id in members {
+                    if let Some(&got) = parallel_ran_got_items.get(src_id) {
+                        if got {
+                            break;
+                        }
+                        continue;
+                    }
                     let Some(qs) = dialect_queries.get(src_id) else {
                         continue;
                     };
@@ -1923,9 +2235,17 @@ impl ResearchEngine {
                     };
                     ledger.record_query(query);
                     let (group_key, quota_label) = resolve_quota_key(src_id);
+                    let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
                     let st0 = Instant::now();
                     let res = self
-                        .search_source(&adapter, query, source_timeout, group_key.as_deref(), &quota_label)
+                        .search_source(
+                            &adapter,
+                            query,
+                            source_timeout,
+                            group_key.as_deref(),
+                            &quota_label,
+                            is_remote_cascade,
+                        )
                         .await;
                     let elapsed = st0.elapsed().as_millis() as u64;
                     let got_items = matches!(&res, Ok((items, _)) if !items.is_empty());
@@ -2124,14 +2444,31 @@ impl ResearchEngine {
                 );
                 // The general locator waterfall can cross provider boundaries.
                 opts.tags.is_empty() && opts.exclude_sources.is_empty()
-                    && open_policy.allowed(origin, url, queue)
+                    && open_policy.allowed(origin, url, queue, channels_cfg)
             });
-            let open_futs = permitted.map(|(origin, url)| async move {
-                let res = tokio::time::timeout(
-                    source_timeout,
-                    self.sources.open_locator(&url, Some((1, 80))),
-                ).await;
-                (origin, url, res)
+            let open_allow_paid_monid = opts.allow_paid_monid;
+            let open_max_monid_usd = opts.max_monid_usd;
+            let open_caller_allow_paid = opts.allow_paid_providers;
+            let open_allowed_groups = opts.allowed_groups.clone();
+            let open_tenant_taint = base_taint.clone();
+            let open_futs = permitted.map(|(origin, url)| {
+                let open_opts = crate::types::OpenOptions {
+                    line_range: Some((1, 80)),
+                    allow_paid_monid: open_allow_paid_monid,
+                    max_monid_usd: open_max_monid_usd,
+                    caller_allow_paid: Some(open_caller_allow_paid),
+                    allowed_groups: open_allowed_groups.clone(),
+                    tenant_taint: open_tenant_taint.clone(),
+                    ..Default::default()
+                };
+                async move {
+                    let res = tokio::time::timeout(
+                        source_timeout,
+                        self.sources.open_locator_with_options(&url, open_opts),
+                    )
+                    .await;
+                    (origin, url, res)
+                }
             });
             let opened_results = futures::future::join_all(open_futs).await;
             let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
@@ -2288,14 +2625,19 @@ impl ResearchEngine {
                 let evidence_text = format!("{} {}", item.title, item.best_text());
                 let local_injection = HeuristicJudge::is_prompt_injection(&evidence_text);
                 let key = rerank_cache_key(item);
-                let cached = rerank_cache.get(&key).copied();
+                let cacheable = crate::types::cache_eligible_for_shared(&item.restrictions);
+                let cached = if cacheable {
+                    rerank_cache.get(&key).copied()
+                } else {
+                    None
+                };
                 let judge_score = rerank_scores.get(&item.id).copied();
                 let score = cached.map(|entry| entry.score).or(judge_score).unwrap_or_else(|| deterministic_rerank_score(&opts.question, item));
                 let injection_flagged = local_injection || cached.map(|entry| entry.injection_flagged).unwrap_or(false) || rerank_injections.contains(&item.id);
                 // Cache only untagged scores returned by the actual reranker.
                 // Tainted entries MUST NEVER enter or hit untagged shared cache.
                 if let Some(judge_score) = judge_score {
-                    if crate::types::cache_eligible_for_shared(&item.restrictions) {
+                    if cacheable {
                         rerank_cache.entry(key).or_insert(CachedRerank {
                             score: judge_score,
                             injection_flagged: rerank_injections.contains(&item.id),
@@ -2662,7 +3004,7 @@ impl ResearchEngine {
         let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
         ledger.status = Some(status.clone());
         let ledger_path = self
-            .save_session_ledger(&mut ledger)?
+            .save_session_ledger(&mut ledger, &base_taint)?
             .to_string_lossy()
             .to_string();
 
@@ -2881,12 +3223,13 @@ mod tests {
 }
 
 /// Cascading `preset: "remote-wrr"` provider adapter declared in `channels.json`.
-/// Forwards query to a remote WRR hub and monotonically preserves `restrictions`.
+/// Forwards query to a remote WRR hub with incremented `X-WRR-Hop` and monotonically preserves `restrictions`.
 struct RemoteWrrCascadeAdapter {
     id: String,
     url: String,
     secrets: SecretStore,
     restrictions: Vec<String>,
+    incoming_hop: u32,
 }
 
 #[async_trait::async_trait]
@@ -2907,10 +3250,18 @@ impl SourceAdapter for RemoteWrrCascadeAdapter {
         if resolved_obsidian_isolation_enabled() {
             anyhow::bail!("remote-wrr provider '{}' refused by isolation mode", self.id);
         }
+        let outgoing_hop = self.incoming_hop.saturating_add(1);
+        if outgoing_hop >= 2 {
+            anyhow::bail!(
+                "remote-wrr hop limit exceeded (X-WRR-Hop={})",
+                outgoing_hop
+            );
+        }
         let client = crate::remote::RemoteHubClient::with_urls(
             vec![self.url.clone()],
             self.secrets.clone(),
-        );
+        )
+        .with_incoming_hop(self.incoming_hop);
         let req = crate::remote::RemoteQueryRequest {
             question: query.to_string(),
             context: None,
@@ -2926,6 +3277,16 @@ impl SourceAdapter for RemoteWrrCascadeAdapter {
         let resp = client.query(&req).await?;
         let mut items = resp.evidence;
         for it in &mut items {
+            let remote_source = it.source.clone();
+            if !it.metadata.is_object() {
+                it.metadata = json!({});
+            }
+            if let Some(obj) = it.metadata.as_object_mut() {
+                obj.insert("remote_source".to_string(), json!(remote_source));
+                obj.insert("via_remote_hub".to_string(), json!(true));
+                obj.insert("via_remote_wrr".to_string(), json!(self.id.clone()));
+            }
+            it.source = self.id.clone();
             if !self.restrictions.is_empty() {
                 crate::types::merge_restrictions(&mut it.restrictions, self.restrictions.clone());
             }

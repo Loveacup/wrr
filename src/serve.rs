@@ -2,7 +2,7 @@ use crate::auth::{constant_time_bytes_eq, CallerAuthStore, CallerScope};
 use crate::channels::{normalize_group_id, ChannelsManager};
 use crate::decision::JudgeMode;
 use crate::doctor::run_local_doctor;
-use crate::profile::{load_profile, resolved_caller_keys_file};
+use crate::profile::load_profile;
 use crate::secrets::SecretStore;
 use crate::sources::web_extract::CaptchaRequiredError;
 use crate::status::{build_status_report, StatusView};
@@ -112,18 +112,9 @@ impl ServeState {
     pub fn with_engine(engine: ResearchEngine, token: Option<String>) -> Self {
         let channels = engine.channels_manager();
         let state_dir = engine.sources().effective_state_dir();
-        let engine = if engine.sources().hub.is_configured() {
-            ResearchEngine::new_local_only(engine.judge_mode())
-                .with_channels_manager(channels.clone())
-                .with_state_dir(state_dir.clone())
-        } else {
-            engine
-        };
+        engine.sources().hub.force_local_only();
         let clean_token = token.filter(|t| !t.trim().is_empty());
-        let auth = Arc::new(CallerAuthStore::new(
-            clean_token.clone(),
-            resolved_caller_keys_file(),
-        ));
+        let auth = Arc::new(CallerAuthStore::from_env_and_profile(clean_token.clone()));
         Self {
             engine,
             token: clean_token,
@@ -216,13 +207,18 @@ pub async fn run_serve(bind_str: &str) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {}", addr))?;
+    let state = Arc::new(ServeState::new(token));
+    let auth_label = if state.auth.has_auth_configured() {
+        "bearer_required"
+    } else {
+        "loopback_open"
+    };
     eprintln!(
         "wrr {} listening on http://{} (auth={})",
         env!("CARGO_PKG_VERSION"),
         addr,
-        if token.is_some() { "bearer_required" } else { "loopback_open" }
+        auth_label
     );
-    let state = Arc::new(ServeState::new(token));
     serve_listener(listener, state).await
 }
 
@@ -373,14 +369,17 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         return Ok(());
     }
 
-    if let Some(raw) = req.headers.get("x-wrr-hop") {
+    let incoming_hop: u32 = if let Some(raw) = req.headers.get("x-wrr-hop") {
         let invalid = raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit());
         if invalid || raw.parse::<u64>().unwrap_or(u64::MAX) >= 2 {
             let (code, message) = if invalid { (400, "Bad Request") } else { (508, "Loop Detected") };
             audit.respond(&mut stream, code, message, &json!({"error":"invalid X-WRR-Hop"})).await?;
             return Ok(());
         }
-    }
+        raw.parse::<u32>().unwrap_or(0)
+    } else {
+        0
+    };
 
     let (path, query_str) = req
         .target
@@ -473,6 +472,10 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 (401, "Unauthorized", json!({"error":"WRR_SERVE_TOKEN required"}))
             } else if !caller.has_scope(CallerScope::Query) {
                 (403, "Forbidden", json!({"error":"insufficient_scope","required":"query"}))
+            } else if !caller.is_owner
+                && !caller.allows_source_under_groups("hithink", &state.channels.snapshot().config)
+            {
+                (403, "Forbidden", json!({"error":"group_not_allowed"}))
             } else if state.engine.sources().is_disabled("hithink") || bridge::enabled().is_err() {
                 (403, "Forbidden", json!({"error":"hithink disabled"}))
             } else if let Ok(payload) = serde_json::from_slice::<Payload>(&req.body) {
@@ -498,17 +501,50 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else {
                 match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
                     Ok(payload) => {
-                        let req_group = payload
+                        let ch_state = state.channels.snapshot();
+                        let l0_only = payload.l0_only.unwrap_or(false);
+                        let route_id = match crate::sources::classify_open_route_id(
+                            &payload.locator,
+                            l0_only,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                audit
+                                    .respond(
+                                        &mut stream,
+                                        422,
+                                        "Unprocessable Entity",
+                                        &error_json_redacted(state.engine.secrets(), e.to_string())
+                                            .await,
+                                    )
+                                    .await?;
+                                drop(permit);
+                                return Ok(());
+                            }
+                        };
+                        let explicit_group = payload
                             .group
                             .as_deref()
-                            .map(normalize_group_id)
-                            .unwrap_or_else(|| "group/extract".to_string());
-                        if !caller.allows_group(&req_group) {
-                            (
-                                403,
-                                "Forbidden",
-                                json!({"error": "group_not_allowed", "group": req_group}),
-                            )
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(normalize_group_id);
+                        let target_allowed = caller.allows_open_route(
+                            &route_id,
+                            &payload.locator,
+                            &ch_state.config,
+                        );
+                        let explicit_group_denied = explicit_group.as_ref().is_some_and(|gid| {
+                            !caller.allows_group(gid)
+                                || !ch_state
+                                    .config
+                                    .group_allows_open_route(gid, &route_id, &payload.locator)
+                        });
+                        if !target_allowed || explicit_group_denied {
+                            let mut err = json!({"error": "group_not_allowed"});
+                            if let Some(ref gid) = explicit_group {
+                                err["group"] = json!(gid);
+                            }
+                            (403, "Forbidden", err)
                         } else if !caller.check_paid_allowed(payload.allow_paid_monid.unwrap_or(false)) {
                             (
                                 403,
@@ -535,15 +571,17 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                             };
                             let open_opts = OpenOptions {
                                 line_range: payload.lines,
-                                l0_only: payload.l0_only.unwrap_or(false),
+                                l0_only,
                                 depth: parsed_depth.unwrap_or(OpenDepth::Standard),
                                 layers: payload.layers,
                                 source_status_id: payload.source_status_id,
                                 allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
                                 max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
-                                group: Some(req_group),
+                                group: explicit_group,
                                 extractor: payload.extractor,
                                 caller_allow_paid: Some(caller.allow_paid),
+                                allowed_groups: caller.effective_allowed_groups(),
+                                tenant_taint: caller.tenant_taint.clone(),
                             };
                             match state
                                 .engine
@@ -599,7 +637,19 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 req_groups.push(g.trim().to_string());
                             }
                         }
-                        let group_denied = req_groups.iter().any(|g| !caller.allows_group(g))
+                        let caller_allowed_groups = caller.effective_allowed_groups();
+                        let restricted_pool_empty = caller_allowed_groups.as_ref().is_some_and(|ag| {
+                            !ag.iter().any(|g| g == "*")
+                                && (ag.is_empty()
+                                    || !ag.iter().any(|gid| {
+                                        ch_state
+                                            .config
+                                            .group(gid)
+                                            .is_some_and(|grp| grp.members.iter().any(|m| !m.disabled))
+                                    }))
+                        });
+                        let group_denied = restricted_pool_empty
+                            || req_groups.iter().any(|g| !caller.allows_group(g))
                             || payload.sources.as_ref().is_some_and(|srcs| {
                                 srcs.iter()
                                     .any(|s| !caller.allows_source_under_groups(s, &ch_state.config))
@@ -667,6 +717,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 groups: req_groups,
                                 tenant_taint: caller.tenant_taint.clone(),
                                 allow_paid_providers: caller.allow_paid,
+                                allowed_groups: caller_allowed_groups,
+                                incoming_hop,
                                 ..Default::default()
                             }
                             .with_depth(payload.deep, payload.max_hops);

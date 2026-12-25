@@ -26,6 +26,7 @@ pub enum CallerScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CallerKeyEntry {
     pub id: String,
     #[serde(default)]
@@ -102,18 +103,57 @@ impl AuthenticatedCaller {
         if allowed.iter().any(|g| g == "*") {
             return true;
         }
+        if allowed.is_empty() {
+            return false;
+        }
         let norm_src = source_id.trim().to_ascii_lowercase();
         if norm_src.starts_with("group/") {
             return self.allows_group(&norm_src);
         }
+        if norm_src == "academic" {
+            return self.allows_source_under_groups("openalex", channels)
+                || self.allows_source_under_groups("arxiv", channels);
+        }
         for grp_id in allowed {
             if let Some(grp) = channels.group(grp_id) {
-                if grp.members.iter().any(|m| m.provider_id == norm_src) {
+                if grp
+                    .members
+                    .iter()
+                    .any(|m| !m.disabled && m.provider_id == norm_src)
+                {
                     return true;
                 }
             }
         }
         false
+    }
+
+    pub fn allows_open_route(
+        &self,
+        route_id: &str,
+        locator: &str,
+        channels: &ChannelsConfig,
+    ) -> bool {
+        if self.is_owner {
+            return true;
+        }
+        let Some(ref allowed) = self.allowed_groups else {
+            return true;
+        };
+        if allowed.iter().any(|g| g == "*") {
+            return true;
+        }
+        allowed
+            .iter()
+            .any(|gid| channels.group_allows_open_route(gid, route_id, locator))
+    }
+
+    pub fn effective_allowed_groups(&self) -> Option<Vec<String>> {
+        if self.is_owner {
+            None
+        } else {
+            self.allowed_groups.clone()
+        }
     }
 
     pub fn check_paid_allowed(&self, requested_paid: bool) -> bool {
@@ -122,6 +162,7 @@ impl AuthenticatedCaller {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CallerKeysFile {
     #[serde(default)]
     keys: Vec<CallerKeyEntry>,
@@ -185,18 +226,27 @@ fn parse_caller_keys(raw: &[u8]) -> Result<Vec<CallerKeyEntry>> {
     Ok(out)
 }
 
+const SUBSECOND_AUTH_REHASH_WINDOW: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 struct AuthSnapshot {
     entries: Vec<CallerKeyEntry>,
     content_sha256: String,
+    last_seen_sha256: String,
     last_mtime: Option<SystemTime>,
     last_len: u64,
-    last_checked: Instant,
+    #[cfg(unix)]
+    last_ino: Option<u64>,
+    last_change_at: Instant,
+    ever_loaded_valid: bool,
+    file_ever_observed: bool,
+    last_reload_error: Option<String>,
 }
 
 pub struct CallerAuthStore {
     owner_token: Option<String>,
     keys_path: Option<PathBuf>,
+    keys_explicit: bool,
     state: RwLock<AuthSnapshot>,
 }
 
@@ -220,76 +270,192 @@ pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
 }
 
 impl CallerAuthStore {
-    pub fn new(owner_token: Option<String>, keys_path: Option<PathBuf>) -> Self {
+    fn build(owner_token: Option<String>, keys_path: Option<PathBuf>, keys_explicit: bool) -> Self {
         let store = Self {
             owner_token: owner_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             keys_path,
+            keys_explicit,
             state: RwLock::new(AuthSnapshot {
                 entries: Vec::new(),
                 content_sha256: String::new(),
+                last_seen_sha256: String::new(),
                 last_mtime: None,
                 last_len: 0,
-                last_checked: Instant::now() - Duration::from_secs(10),
+                #[cfg(unix)]
+                last_ino: None,
+                last_change_at: Instant::now() - Duration::from_secs(10),
+                ever_loaded_valid: false,
+                file_ever_observed: false,
+                last_reload_error: None,
             }),
         };
         store.refresh_if_needed();
         store
     }
 
+    pub fn new(owner_token: Option<String>, keys_path: Option<PathBuf>) -> Self {
+        let keys_explicit = keys_path.is_some();
+        Self::build(owner_token, keys_path, keys_explicit)
+    }
+
     pub fn from_env_and_profile(owner_token: Option<String>) -> Self {
-        Self::new(owner_token, crate::profile::resolved_caller_keys_file())
+        let (path, explicit) = crate::profile::resolved_caller_keys_source();
+        Self::build(owner_token, path, explicit)
     }
 
     pub fn has_auth_configured(&self) -> bool {
         self.refresh_if_needed();
-        self.owner_token.is_some() || !self.state.read().expect("auth lock").entries.is_empty()
+        let g = self.state.read().expect("auth lock");
+        self.owner_token.is_some()
+            || self.keys_explicit
+            || g.ever_loaded_valid
+            || g.file_ever_observed
+            || !g.entries.is_empty()
     }
 
     pub fn has_owner_token(&self) -> bool {
         self.owner_token.is_some()
     }
 
+    pub fn last_reload_error(&self) -> Option<String> {
+        self.state.read().expect("auth lock").last_reload_error.clone()
+    }
+
     fn refresh_if_needed(&self) {
         let Some(ref path) = self.keys_path else {
             return;
         };
-        let Ok(meta) = std::fs::metadata(path) else {
-            let mut g = self.state.write().expect("auth lock");
-            g.entries.clear();
-            g.content_sha256.clear();
-            g.last_mtime = None;
-            g.last_len = 0;
-            return;
-        };
-        if !meta.is_file() {
-            return;
-        }
-        let mtime = meta.modified().ok();
-        let len = meta.len();
-        let should_read = {
+        let meta_res = std::fs::metadata(path);
+        let (mtime, len, ino, stat_changed, existing_seen_hash, ever_valid) = {
             let g = self.state.read().expect("auth lock");
-            g.last_mtime != mtime
-                || g.last_len != len
-                || g.last_checked.elapsed() <= Duration::from_secs(2)
+            match meta_res {
+                Ok(ref meta) if meta.is_file() => {
+                    let mtime = meta.modified().ok();
+                    let len = meta.len();
+                    #[cfg(unix)]
+                    let ino = {
+                        use std::os::unix::fs::MetadataExt;
+                        Some(meta.ino())
+                    };
+                    #[cfg(not(unix))]
+                    let ino: Option<u64> = None;
+                    #[cfg(unix)]
+                    let ino_changed = g.last_ino != ino;
+                    #[cfg(not(unix))]
+                    let ino_changed = false;
+                    let stat_changed =
+                        g.last_mtime != mtime || g.last_len != len || ino_changed || !g.file_ever_observed;
+                    let mtime_recent = mtime
+                        .and_then(|m| SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age <= SUBSECOND_AUTH_REHASH_WINDOW);
+                    let within_subsecond =
+                        g.last_change_at.elapsed() <= SUBSECOND_AUTH_REHASH_WINDOW || mtime_recent;
+                    if !stat_changed && !within_subsecond {
+                        return;
+                    }
+                    (
+                        mtime,
+                        len,
+                        ino,
+                        stat_changed,
+                        g.last_seen_sha256.clone(),
+                        g.ever_loaded_valid,
+                    )
+                }
+                Ok(_) => {
+                    drop(g);
+                    let mut w = self.state.write().expect("auth lock");
+                    // Fail-closed: NEVER clear valid entries on non-file replacement.
+                    w.file_ever_observed = true;
+                    w.last_mtime = None;
+                    w.last_len = 0;
+                    #[cfg(unix)]
+                    {
+                        w.last_ino = None;
+                    }
+                    w.last_reload_error = Some(crate::telemetry::sanitize_error_text(
+                        "caller-keys file unavailable: path is not a regular file",
+                    ));
+                    w.last_change_at = Instant::now();
+                    return;
+                }
+                Err(ref e) => {
+                    let is_not_found = e.kind() == std::io::ErrorKind::NotFound;
+                    if !self.keys_explicit && !g.ever_loaded_valid && !g.file_ever_observed && is_not_found
+                    {
+                        return;
+                    }
+                    let msg = format!("caller-keys file unavailable: {}", e);
+                    drop(g);
+                    let mut w = self.state.write().expect("auth lock");
+                    // Fail-closed: keep previous valid entries intact; never revert to loopback_open.
+                    if !is_not_found {
+                        w.file_ever_observed = true;
+                    }
+                    w.last_mtime = None;
+                    w.last_len = 0;
+                    #[cfg(unix)]
+                    {
+                        w.last_ino = None;
+                    }
+                    w.last_reload_error = Some(crate::telemetry::sanitize_error_text(&msg));
+                    w.last_change_at = Instant::now();
+                    return;
+                }
+            }
         };
-        if !should_read {
-            return;
-        }
-        let Ok(raw) = std::fs::read(path) else {
-            return;
+
+        let raw = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let mut g = self.state.write().expect("auth lock");
+                g.file_ever_observed = true;
+                g.last_mtime = None;
+                g.last_len = 0;
+                #[cfg(unix)]
+                {
+                    g.last_ino = None;
+                }
+                g.last_reload_error = Some(crate::telemetry::sanitize_error_text(&format!(
+                    "failed to read caller-keys file: {}",
+                    e
+                )));
+                g.last_change_at = Instant::now();
+                return;
+            }
         };
         let hash = sha256_hex(&raw);
-        let mut g = self.state.write().expect("auth lock");
-        g.last_checked = Instant::now();
-        g.last_mtime = mtime;
-        g.last_len = len;
-        if hash == g.content_sha256 {
+        if !stat_changed && ever_valid && hash == existing_seen_hash {
             return;
         }
-        // Fail-safe: keep previous valid entries if the file is malformed.
-        if let Ok(entries) = parse_caller_keys(&raw) {
-            g.entries = entries;
-            g.content_sha256 = hash;
+        let mut g = self.state.write().expect("auth lock");
+        g.file_ever_observed = true;
+        g.last_mtime = mtime;
+        g.last_len = len;
+        #[cfg(unix)]
+        {
+            g.last_ino = ino;
+        }
+        if hash == g.content_sha256 && g.ever_loaded_valid {
+            g.last_seen_sha256 = hash;
+            g.last_reload_error = None;
+            return;
+        }
+        // Fail-safe & fail-closed: keep previous valid entries if the file is malformed.
+        match parse_caller_keys(&raw) {
+            Ok(entries) => {
+                g.entries = entries;
+                g.content_sha256 = hash.clone();
+                g.last_seen_sha256 = hash;
+                g.ever_loaded_valid = true;
+                g.last_reload_error = None;
+                g.last_change_at = Instant::now();
+            }
+            Err(err) => {
+                g.last_seen_sha256 = hash;
+                g.last_reload_error = Some(crate::telemetry::sanitize_error_text(&err.to_string()));
+                g.last_change_at = Instant::now();
+            }
         }
     }
 
@@ -301,9 +467,16 @@ impl CallerAuthStore {
         secrets: &SecretStore,
     ) -> std::result::Result<AuthenticatedCaller, ()> {
         self.refresh_if_needed();
-        let entries = self.state.read().expect("auth lock").entries.clone();
-        let has_any = self.owner_token.is_some() || !entries.is_empty();
-        if !has_any {
+        let (entries, auth_required) = {
+            let g = self.state.read().expect("auth lock");
+            let required = self.owner_token.is_some()
+                || self.keys_explicit
+                || g.ever_loaded_valid
+                || g.file_ever_observed
+                || !g.entries.is_empty();
+            (g.entries.clone(), required)
+        };
+        if !auth_required {
             return Ok(AuthenticatedCaller::loopback_open());
         }
 

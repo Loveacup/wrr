@@ -220,6 +220,7 @@ async fn q13_failed_probe_restarts_persisted_cooldown() {
     ] {
         let cache = tempfile::tempdir().unwrap();
         let file = cache.path().join("provider_runtime.json");
+        let notices_file = cache.path().join("limit-notices.json");
         let (tavily, calls) = endpoint(status, json!({})).await;
         let fresh = || engine(cache.path(), &tavily, &exa, JudgeMode::Heuristic);
         let opts = QueryOptions {
@@ -272,6 +273,15 @@ async fn q13_failed_probe_restarts_persisted_cooldown() {
             runtime.consecutive_failures = 1;
         }
         save(&map);
+        // Keep the dual-track health ledger's persisted clock aligned with the simulated expiry.
+        if let Ok(raw_n) = std::fs::read(&notices_file) {
+            if let Ok(mut notices) = serde_json::from_slice::<wrr::health_ledger::LimitNoticesMap>(&raw_n) {
+                for n in notices.values_mut() {
+                    n.until_ms = expiry as u64;
+                }
+                std::fs::write(&notices_file, serde_json::to_vec(&notices).unwrap()).unwrap();
+            }
+        }
         let third = fresh().run_query(opts.clone()).await.unwrap();
         assert!(third.source_errors.contains_key("tavily"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);

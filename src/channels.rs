@@ -84,6 +84,7 @@ impl Default for BillingMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub id: String,
     #[serde(default)]
@@ -120,6 +121,7 @@ impl ProviderConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupMemberConfig {
     pub provider_id: String,
     #[serde(default = "default_priority")]
@@ -135,6 +137,7 @@ fn default_priority() -> i32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupConfig {
     pub id: String,
     #[serde(default)]
@@ -153,6 +156,7 @@ impl GroupConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelsConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -166,6 +170,43 @@ pub struct ChannelsConfig {
     pub groups: Vec<GroupConfig>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProviderOverlay {
+    id: String,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    billing: Option<BillingMode>,
+    #[serde(default)]
+    quota_group: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    disabled_reason: Option<String>,
+    #[serde(default)]
+    restrictions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChannelsFile {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    default_paid_locked: Option<bool>,
+    #[serde(default)]
+    replace_defaults: bool,
+    #[serde(default)]
+    providers: Vec<RawProviderOverlay>,
+    #[serde(default)]
+    groups: Vec<GroupConfig>,
+}
+
 fn default_schema_version() -> u32 {
     1
 }
@@ -176,6 +217,9 @@ fn default_true() -> bool {
 
 pub fn normalize_group_id(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "*" {
+        return "*".to_string();
+    }
     let stripped = trimmed.strip_prefix("group/").unwrap_or(&trimmed);
     format!("group/{}", stripped)
 }
@@ -432,7 +476,7 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
     ensure!(val.is_object(), "channels.json root must be a JSON object");
     scan_for_plaintext_secrets(&val, "$")?;
 
-    let mut incoming: ChannelsConfig = serde_json::from_value(val)
+    let incoming: RawChannelsFile = serde_json::from_value(val)
         .context("channels.json failed schema validation")?;
     ensure!(
         incoming.schema_version == 1,
@@ -440,20 +484,7 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
         incoming.schema_version
     );
 
-    let mut seen_providers = BTreeSet::new();
-    for prov in &mut incoming.providers {
-        prov.id = prov.id.trim().to_ascii_lowercase();
-        ensure!(!prov.id.is_empty(), "provider id must not be empty");
-        ensure!(
-            !prov.id.chars().any(char::is_whitespace),
-            "provider id '{}' must not contain whitespace",
-            prov.id
-        );
-        ensure!(
-            seen_providers.insert(prov.id.clone()),
-            "duplicate provider id '{}'",
-            prov.id
-        );
+    let validate_provider = |prov: &mut ProviderConfig| -> Result<()> {
         prov.restrictions = normalize_source_ids(std::mem::take(&mut prov.restrictions));
         prov.restrictions.sort();
         prov.restrictions.dedup();
@@ -468,14 +499,34 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
                 prov.url = Some(validate_remote_wrr_url(u)?);
             }
         }
+        Ok(())
+    };
+
+    let mut seen_providers = BTreeSet::new();
+    let mut overlays = Vec::with_capacity(incoming.providers.len());
+    for mut overlay in incoming.providers {
+        overlay.id = overlay.id.trim().to_ascii_lowercase();
+        ensure!(!overlay.id.is_empty(), "provider id must not be empty");
+        ensure!(
+            !overlay.id.chars().any(char::is_whitespace),
+            "provider id '{}' must not contain whitespace",
+            overlay.id
+        );
+        ensure!(
+            seen_providers.insert(overlay.id.clone()),
+            "duplicate provider id '{}'",
+            overlay.id
+        );
+        overlays.push(overlay);
     }
 
+    let mut groups = incoming.groups;
     let mut seen_groups = BTreeSet::new();
-    for grp in &mut incoming.groups {
+    for grp in &mut groups {
         grp.id = normalize_group_id(&grp.id);
         ensure!(
-            grp.id.len() > "group/".len(),
-            "group id must not be empty"
+            grp.id != "*" && grp.id.starts_with("group/") && grp.id.len() > "group/".len(),
+            "group id must not be empty or wildcard"
         );
         ensure!(
             seen_groups.insert(grp.id.clone()),
@@ -504,18 +555,79 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
     }
 
     if incoming.replace_defaults {
-        return Ok(incoming);
+        let mut providers = Vec::with_capacity(overlays.len());
+        for overlay in overlays {
+            let mut prov = ProviderConfig {
+                id: overlay.id,
+                preset: overlay.preset,
+                kind: overlay.kind.unwrap_or_else(default_provider_kind),
+                billing: overlay.billing.unwrap_or_default(),
+                quota_group: overlay.quota_group,
+                url: overlay.url,
+                disabled: overlay.disabled.unwrap_or(false),
+                disabled_reason: overlay.disabled_reason,
+                restrictions: overlay.restrictions.unwrap_or_default(),
+            };
+            validate_provider(&mut prov)?;
+            providers.push(prov);
+        }
+        return Ok(ChannelsConfig {
+            schema_version: incoming.schema_version,
+            default_paid_locked: incoming.default_paid_locked.unwrap_or(true),
+            replace_defaults: true,
+            providers,
+            groups,
+        });
     }
 
-    // Overlay onto built-in defaults by ID so minimal user overrides work cleanly.
+    // Partial overlay onto built-in defaults by ID so overriding e.g. `restrictions`
+    // preserves built-in `billing`, `disabled`, `disabled_reason`, `quota_group`, and `kind`.
     let mut base = builtin_default_channels();
-    base.default_paid_locked = incoming.default_paid_locked;
+    if let Some(locked) = incoming.default_paid_locked {
+        base.default_paid_locked = locked;
+    }
     let mut prov_map: BTreeMap<String, ProviderConfig> = base
         .providers
         .into_iter()
         .map(|it| (it.id.clone(), it))
         .collect();
-    for prov in incoming.providers {
+    for overlay in overlays {
+        let mut prov = prov_map.remove(&overlay.id).unwrap_or_else(|| ProviderConfig {
+            id: overlay.id.clone(),
+            preset: None,
+            kind: default_provider_kind(),
+            billing: BillingMode::default(),
+            quota_group: None,
+            url: None,
+            disabled: false,
+            disabled_reason: None,
+            restrictions: Vec::new(),
+        });
+        if overlay.preset.is_some() {
+            prov.preset = overlay.preset;
+        }
+        if let Some(kind) = overlay.kind {
+            prov.kind = kind;
+        }
+        if let Some(billing) = overlay.billing {
+            prov.billing = billing;
+        }
+        if overlay.quota_group.is_some() {
+            prov.quota_group = overlay.quota_group;
+        }
+        if overlay.url.is_some() {
+            prov.url = overlay.url;
+        }
+        if let Some(disabled) = overlay.disabled {
+            prov.disabled = disabled;
+        }
+        if overlay.disabled_reason.is_some() {
+            prov.disabled_reason = overlay.disabled_reason;
+        }
+        if let Some(restrictions) = overlay.restrictions {
+            prov.restrictions = restrictions;
+        }
+        validate_provider(&mut prov)?;
         prov_map.insert(prov.id.clone(), prov);
     }
     let mut group_order: Vec<String> = base.groups.iter().map(|g| g.id.clone()).collect();
@@ -524,7 +636,7 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
         .into_iter()
         .map(|g| (g.id.clone(), g))
         .collect();
-    for grp in incoming.groups {
+    for grp in groups {
         if !group_map.contains_key(&grp.id) {
             group_order.push(grp.id.clone());
         }
@@ -603,11 +715,16 @@ impl ChannelsConfig {
             .is_some_and(|m| m.disabled)
     }
 
-    /// Returns enabled HTML extractors from `group/extract` in configured priority order.
-    pub fn extract_html_order(&self, profile_disabled: &[String]) -> Vec<String> {
+    /// Returns enabled HTML extractors from `group_id` in configured priority order.
+    pub fn extract_html_order_for_group(
+        &self,
+        group_id: &str,
+        profile_disabled: &[String],
+    ) -> Vec<String> {
         let candidates = ["webxtract", "defuddle", "html_parser"];
         let mut out = Vec::new();
-        if let Some(grp) = self.group("group/extract") {
+        let norm_gid = normalize_group_id(group_id);
+        if let Some(grp) = self.group(&norm_gid) {
             for mem in grp.sorted_members() {
                 if !candidates.contains(&mem.provider_id.as_str()) {
                     continue;
@@ -630,6 +747,58 @@ impl ChannelsConfig {
             }
         }
         out
+    }
+
+    /// Returns enabled HTML extractors from `group/extract` in configured priority order.
+    pub fn extract_html_order(&self, profile_disabled: &[String]) -> Vec<String> {
+        self.extract_html_order_for_group("group/extract", profile_disabled)
+    }
+
+    /// Checks whether `group_id` authorizes opening an item classified as `route_id`.
+    pub fn group_allows_open_route(&self, group_id: &str, route_id: &str, locator: &str) -> bool {
+        let gid = normalize_group_id(group_id);
+        let rid = route_id.trim().to_ascii_lowercase();
+        if gid == "*" {
+            return true;
+        }
+        let Some(grp) = self.group(&gid) else {
+            return false;
+        };
+        match rid.as_str() {
+            "http_fetch" | "l0_normalize" | "raw_md" => {
+                gid == "group/extract"
+                    || grp.members.iter().any(|m| {
+                        !m.disabled
+                            && matches!(
+                                m.provider_id.as_str(),
+                                "raw_md" | "webxtract" | "defuddle" | "html_parser" | "http_fetch"
+                            )
+                    })
+            }
+            "academic" => {
+                if locator.to_ascii_lowercase().contains("arxiv") {
+                    grp.members
+                        .iter()
+                        .any(|m| !m.disabled && matches!(m.provider_id.as_str(), "arxiv" | "academic"))
+                } else {
+                    grp.members.iter().any(|m| {
+                        !m.disabled
+                            && matches!(m.provider_id.as_str(), "openalex" | "arxiv" | "academic")
+                    })
+                }
+            }
+            s if s.starts_with("monid:") => {
+                let mut parts = s.splitn(3, ':');
+                let base_provider = match (parts.next(), parts.next()) {
+                    (Some("monid"), Some(p)) if !p.is_empty() => format!("monid:{p}"),
+                    _ => s.to_string(),
+                };
+                grp.members.iter().any(|m| {
+                    !m.disabled && (m.provider_id == s || m.provider_id == base_provider)
+                })
+            }
+            other => grp.members.iter().any(|m| !m.disabled && m.provider_id == other),
+        }
     }
 
     /// Returns enabled `preset: "remote-wrr"` entries `(id, url)`.
@@ -676,8 +845,9 @@ pub struct ChannelsState {
     pub using_builtin_default: bool,
     pub loaded_at_rfc3339: String,
     pub last_reload_error: Option<String>,
+    last_seen_sha256: String,
     last_stamp: Option<FileStamp>,
-    last_checked: Instant,
+    last_change_at: Instant,
 }
 
 impl ChannelsState {
@@ -695,8 +865,9 @@ impl ChannelsState {
             using_builtin_default: true,
             loaded_at_rfc3339: now_rfc3339(),
             last_reload_error: None,
+            last_seen_sha256: String::new(),
             last_stamp: None,
-            last_checked: Instant::now(),
+            last_change_at: Instant::now() - SUBSECOND_REHASH_WINDOW - Duration::from_secs(1),
         }
     }
 }
@@ -743,56 +914,91 @@ impl ChannelsManager {
         };
 
         let meta_res = std::fs::metadata(path);
-        let (needs_read, current_stamp) = {
+        let (stat_changed, was_builtin, existing_seen_hash, current_stamp) = {
             let guard = self.inner.read().expect("channels lock");
             match meta_res {
                 Ok(ref meta) if meta.is_file() => {
                     let stamp = FileStamp::from_meta(meta);
                     let stat_changed = guard.last_stamp.as_ref() != Some(&stamp);
-                    let within_subsecond = guard.last_checked.elapsed() <= SUBSECOND_REHASH_WINDOW;
-                    let had_error = guard.last_reload_error.is_some();
-                    let was_builtin = guard.using_builtin_default;
+                    let mtime_recent = stamp
+                        .mtime
+                        .and_then(|m| SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age <= SUBSECOND_REHASH_WINDOW);
+                    let within_subsecond =
+                        guard.last_change_at.elapsed() <= SUBSECOND_REHASH_WINDOW || mtime_recent;
+                    let needs_read = stat_changed || within_subsecond || guard.using_builtin_default;
+                    if !needs_read {
+                        return guard.clone();
+                    }
                     (
-                        stat_changed || within_subsecond || had_error || was_builtin,
+                        stat_changed,
+                        guard.using_builtin_default,
+                        guard.last_seen_sha256.clone(),
                         Some(stamp),
                     )
                 }
-                _ => {
-                    if !guard.using_builtin_default {
-                        (true, None)
-                    } else {
-                        return guard.clone();
+                Ok(_) => {
+                    drop(guard);
+                    let mut w = self.inner.write().expect("channels lock");
+                    w.last_reload_error = Some(crate::telemetry::sanitize_error_text(
+                        "channels file unavailable: path is not a regular file",
+                    ));
+                    w.last_stamp = None;
+                    w.last_change_at = Instant::now();
+                    return w.clone();
+                }
+                Err(ref e) => {
+                    let is_not_found = e.kind() == std::io::ErrorKind::NotFound;
+                    if guard.using_builtin_default && is_not_found {
+                        if guard.last_reload_error.is_none() {
+                            return guard.clone();
+                        }
+                        drop(guard);
+                        let mut w = self.inner.write().expect("channels lock");
+                        w.last_reload_error = None;
+                        w.last_stamp = None;
+                        return w.clone();
                     }
+                    let msg = format!("channels file unavailable: {}", e);
+                    drop(guard);
+                    let mut w = self.inner.write().expect("channels lock");
+                    // Retain previous valid config & revision on transient stat/delete errors.
+                    w.last_reload_error = Some(crate::telemetry::sanitize_error_text(&msg));
+                    w.last_stamp = None;
+                    w.last_change_at = Instant::now();
+                    return w.clone();
                 }
             }
         };
 
-        if !needs_read {
-            return self.inner.read().expect("channels lock").clone();
-        }
-
-        let mut guard = self.inner.write().expect("channels lock");
         let Some(stamp) = current_stamp else {
-            let next_seq = guard.seq.saturating_add(1);
-            *guard = ChannelsState::builtin(Some(path.clone()), next_seq);
-            return guard.clone();
+            return self.inner.read().expect("channels lock").clone();
         };
 
-        guard.last_checked = Instant::now();
         let raw = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) => {
+                let mut guard = self.inner.write().expect("channels lock");
+                // Retain previous valid config & revision on read error.
                 guard.last_reload_error = Some(crate::telemetry::sanitize_error_text(&format!(
                     "failed to read channels file: {}",
                     e
                 )));
-                guard.last_stamp = Some(stamp);
+                guard.last_stamp = None;
+                guard.last_change_at = Instant::now();
                 return guard.clone();
             }
         };
         let hash = sha256_hex(&raw);
+        if !stat_changed && !was_builtin && hash == existing_seen_hash {
+            // Pure read-path fast return: avoid taking write lock or extending sub-second window.
+            return self.inner.read().expect("channels lock").clone();
+        }
+
+        let mut guard = self.inner.write().expect("channels lock");
         if hash == guard.content_sha256 && !guard.using_builtin_default {
             guard.last_stamp = Some(stamp);
+            guard.last_seen_sha256 = hash;
             guard.last_reload_error = None;
             return guard.clone();
         }
@@ -804,20 +1010,23 @@ impl ChannelsManager {
                 *guard = ChannelsState {
                     config: cfg,
                     seq: next_seq,
-                    content_sha256: hash,
+                    content_sha256: hash.clone(),
                     config_revision: rev,
                     source_path: Some(path.clone()),
                     using_builtin_default: false,
                     loaded_at_rfc3339: now_rfc3339(),
                     last_reload_error: None,
+                    last_seen_sha256: hash,
                     last_stamp: Some(stamp),
-                    last_checked: Instant::now(),
+                    last_change_at: Instant::now(),
                 };
             }
             Err(err) => {
                 // Fail-safe: keep previous valid config, seq, content_sha256, and config_revision.
                 guard.last_reload_error = Some(crate::telemetry::sanitize_error_text(&err.to_string()));
                 guard.last_stamp = Some(stamp);
+                guard.last_seen_sha256 = hash;
+                guard.last_change_at = Instant::now();
             }
         }
         guard.clone()

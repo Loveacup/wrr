@@ -682,18 +682,25 @@ pub fn resolved_channels_file() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".config").join("wrr").join("channels.json"))
 }
 
-pub fn resolved_caller_keys_file() -> Option<PathBuf> {
+pub fn resolved_caller_keys_source() -> (Option<PathBuf>, bool) {
     if let Some(v) = non_empty_env("WRR_CALLER_KEYS_FILE") {
-        return Some(expand_tilde(&v));
+        return (Some(expand_tilde(&v)), true);
     }
     let profile = load_profile();
     if let Some(p) = clean_opt(profile.caller_keys_file) {
-        return Some(expand_tilde(&p));
+        return (Some(expand_tilde(&p)), true);
     }
     if is_test_harness() {
-        return None;
+        return (None, false);
     }
-    user_home_dir().map(|h| h.join(".config").join("wrr").join("caller-keys.json"))
+    (
+        user_home_dir().map(|h| h.join(".config").join("wrr").join("caller-keys.json")),
+        false,
+    )
+}
+
+pub fn resolved_caller_keys_file() -> Option<PathBuf> {
+    resolved_caller_keys_source().0
 }
 
 pub fn resolved_state_dir() -> PathBuf {

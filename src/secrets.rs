@@ -40,6 +40,21 @@ pub fn sanitize_child_env(cmd: &mut Command) {
     }
 }
 
+/// Keep dedicated credentials and routing controls out of `std::process::Command` tool environments.
+pub fn sanitize_std_child_env(cmd: &mut std::process::Command) {
+    for var in SENSITIVE_CONTROL_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars_os() {
+        let name = k.as_encoded_bytes();
+        if name.starts_with(b"OP_SESSION_")
+            || name.get(..b"WRR_DIRECT_".len()).is_some_and(|p| p.eq_ignore_ascii_case(b"WRR_DIRECT_"))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
 /// Zero-disk in-memory secret resolver:
 ///   1. Process environment variables
 ///   2. Optional `.env` file configured via `WRR_ENV_FILE` or `profile.json` (`env_file_path`)

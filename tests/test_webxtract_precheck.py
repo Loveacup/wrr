@@ -134,6 +134,80 @@ class TestWebxtractVendorAndPrecheck(unittest.TestCase):
         self.assertTrue(mod.precedence("0.0.10") > mod.precedence("0.0.7"))
         self.assertTrue(mod.precedence("0.0.7") > mod.precedence("0.0.7-alpha.1"))
 
+    def test_precheck_missing_and_malformed_manifest_returns_nonzero_json(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.json"
+            p_missing = subprocess.run(
+                [sys.executable, "-B", str(PRECHECK_SCRIPT), "--check", "--manifest", str(missing)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_missing.returncode, 2)
+            d_missing = json.loads(p_missing.stdout)
+            self.assertEqual(d_missing["error"], "invalid_or_missing_manifest")
+            self.assertEqual(d_missing["exit_code"], 2)
+
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{not valid json", encoding="utf-8")
+            p_bad = subprocess.run(
+                [sys.executable, "-B", str(PRECHECK_SCRIPT), "--check", "--manifest", str(bad)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_bad.returncode, 2)
+            d_bad = json.loads(p_bad.stdout)
+            self.assertEqual(d_bad["error"], "invalid_or_missing_manifest")
+
+            arr = Path(tmp) / "array.json"
+            arr.write_text("[1, 2, 3]", encoding="utf-8")
+            p_arr = subprocess.run(
+                [sys.executable, "-B", str(PRECHECK_SCRIPT), "--check", "--manifest", str(arr)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_arr.returncode, 2)
+            d_arr = json.loads(p_arr.stdout)
+            self.assertEqual(d_arr["error"], "invalid_or_missing_manifest")
+
+    def test_precheck_sanitized_child_env_strips_sensitive_vars(self) -> None:
+        import os
+
+        mod = _load_precheck()
+        injected = {
+            "OP_SERVICE_ACCOUNT_TOKEN": "op-dummy-val",
+            "OP_SESSION_work": "sess-dummy-val",
+            "SOPS_AGE_KEY": "age-dummy-val",
+            "WRR_SERVE_TOKEN": "serve-dummy-val",
+            "WRR_DIRECT_HUB_KEY": "direct-dummy-val",
+            "HITHINK_FINANCE_API_KEY": "hithink-dummy-val",
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+        }
+        old = {k: os.environ.get(k) for k in injected}
+        try:
+            os.environ.update(injected)
+            clean = mod._sanitized_child_env()
+            for k in (
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                "OP_SESSION_work",
+                "SOPS_AGE_KEY",
+                "WRR_SERVE_TOKEN",
+                "WRR_DIRECT_HUB_KEY",
+                "HITHINK_FINANCE_API_KEY",
+            ):
+                self.assertNotIn(k, clean)
+            self.assertIn("PATH", clean)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1534,20 +1534,33 @@ fn parse_node_major(version_stdout: &str) -> Option<u32> {
 }
 
 pub fn check_node_version_ge_20(node_bin: &Path) -> Option<String> {
+    static NODE_VERSION_CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>,
+    > = OnceLock::new();
+    let cache = NODE_VERSION_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(cached) = g.get(node_bin) {
+            return cached.clone();
+        }
+    }
     let mut cmd = std::process::Command::new(node_bin);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    for var in ["OP_SERVICE_ACCOUNT_TOKEN", "SOPS_AGE_KEY", "WRR_SERVE_TOKEN"] {
-        cmd.env_remove(var);
+    crate::secrets::sanitize_std_child_env(&mut cmd);
+    let probed = cmd
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (parse_node_major(&ver)? >= 20).then_some(ver)
+        });
+    if let Ok(mut g) = cache.lock() {
+        g.insert(node_bin.to_path_buf(), probed.clone());
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (parse_node_major(&ver)? >= 20).then_some(ver)
+    probed
 }
 
 /// Returns `(ready, version, detail)` for `doctor` and `status` (`open_extractor`).
@@ -1597,25 +1610,60 @@ pub fn webxtract_readiness() -> (bool, Option<String>, String) {
     )
 }
 
-/// Detects month-only / partial date text such as `"January 2012"` or `"Jan 2012"` so
+/// Detects month-only / partial date text such as `"January 2012"`, `"January, 2012"`, or `"Jan 2012"` so
 /// `webxtract`'s synthetic `2012-01-01` completion never pollutes WRR `published_at`.
 fn is_month_only_raw_date(raw: &str) -> bool {
     static RE_MONTH_ONLY: OnceLock<Regex> = OnceLock::new();
     let re = RE_MONTH_ONLY.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?|(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])|(?:19|20)\d{2}年(?:0?[1-9]|1[0-2])月?|(?:19|20)\d{2})$",
+            r"(?i)^(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(?:19|20)\d{2}|(?:19|20)\d{2},?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?|(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])|(?:19|20)\d{2}年(?:0?[1-9]|1[0-2])月?|(?:19|20)\d{2})$",
         )
         .unwrap()
     });
     re.is_match(raw.trim())
 }
 
+fn insert_modified_ts(set: &mut HashSet<String>, raw: &str) {
+    let v = raw.trim();
+    if v.is_empty() {
+        return;
+    }
+    set.insert(v.to_string());
+    if let Some(day) = v.get(..10) {
+        set.insert(day.to_string());
+    }
+    if let Some(norm) = crate::types::normalize_partial_timestamp(Some(v)) {
+        set.insert(norm);
+    }
+}
+
 fn html_modified_timestamps(html: &str) -> HashSet<String> {
-    static RE_MOD_META: OnceLock<Regex> = OnceLock::new();
+    static RE_MOD_META_FWD: OnceLock<Regex> = OnceLock::new();
+    static RE_MOD_META_REV: OnceLock<Regex> = OnceLock::new();
+    static RE_ITEMPROP_FWD: OnceLock<Regex> = OnceLock::new();
+    static RE_ITEMPROP_REV: OnceLock<Regex> = OnceLock::new();
     static RE_JSON_MOD: OnceLock<Regex> = OnceLock::new();
-    let re_meta = RE_MOD_META.get_or_init(|| {
+    let re_meta_fwd = RE_MOD_META_FWD.get_or_init(|| {
         Regex::new(
-            r#"(?is)<meta[^>]+(?:property|name)\s*=\s*["'](?:og:updated_time|article:modified_time|dateModified)["'][^>]+content\s*=\s*["']([^"']+)["']"#,
+            r#"(?is)<meta[^>]+(?:property|name|itemprop)\s*=\s*["'](?:og:updated_time|og:modified_time|article:modified_time|dateModified)["'][^>]+content\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap()
+    });
+    let re_meta_rev = RE_MOD_META_REV.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name|itemprop)\s*=\s*["'](?:og:updated_time|og:modified_time|article:modified_time|dateModified)["']"#,
+        )
+        .unwrap()
+    });
+    let re_ip_fwd = RE_ITEMPROP_FWD.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<[a-z0-9]+[^>]+itemprop\s*=\s*["']dateModified["'][^>]+(?:datetime|content)\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap()
+    });
+    let re_ip_rev = RE_ITEMPROP_REV.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<[a-z0-9]+[^>]+(?:datetime|content)\s*=\s*["']([^"']+)["'][^>]+itemprop\s*=\s*["']dateModified["']"#,
         )
         .unwrap()
     });
@@ -1623,27 +1671,10 @@ fn html_modified_timestamps(html: &str) -> HashSet<String> {
         Regex::new(r#"(?i)"dateModified"\s*:\s*"([^"]+)""#).unwrap()
     });
     let mut set = HashSet::new();
-    for cap in re_meta.captures_iter(html) {
-        if let Some(m) = cap.get(1) {
-            let v = m.as_str().trim();
-            set.insert(v.to_string());
-            if let Some(day) = v.get(..10) {
-                set.insert(day.to_string());
-            }
-            if let Some(norm) = crate::types::normalize_partial_timestamp(Some(v)) {
-                set.insert(norm);
-            }
-        }
-    }
-    for cap in re_json.captures_iter(html) {
-        if let Some(m) = cap.get(1) {
-            let v = m.as_str().trim();
-            set.insert(v.to_string());
-            if let Some(day) = v.get(..10) {
-                set.insert(day.to_string());
-            }
-            if let Some(norm) = crate::types::normalize_partial_timestamp(Some(v)) {
-                set.insert(norm);
+    for re in [re_meta_fwd, re_meta_rev, re_ip_fwd, re_ip_rev, re_json] {
+        for cap in re.captures_iter(html) {
+            if let Some(m) = cap.get(1) {
+                insert_modified_ts(&mut set, m.as_str());
             }
         }
     }
@@ -1832,31 +1863,73 @@ pub async fn try_defuddle_markdown(html: &str) -> Option<String> {
     try_defuddle_with_binary_and_timeout(html, &bin, Duration::from_secs(15)).await
 }
 
+pub fn is_env_extractor_disabled(engine: &str) -> bool {
+    let var = match engine.trim().to_ascii_lowercase().as_str() {
+        "webxtract" => "WRR_DISABLE_WEBXTRACT",
+        "defuddle" => "WRR_DISABLE_DEFUDDLE",
+        "html_parser" => "WRR_DISABLE_HTML_PARSER",
+        _ => return false,
+    };
+    std::env::var(var)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+}
+
+fn empty_disabled_web_doc() -> ExtractedWebDoc {
+    ExtractedWebDoc {
+        title: String::new(),
+        content: String::new(),
+        author: None,
+        published_at: None,
+        extractor: "none".to_string(),
+        model_version: None,
+        is_article: None,
+        is_article_confidence: None,
+        extractor_type: None,
+        webxtract_published_at_raw: None,
+    }
+}
+
 /// Extracts a web document using an ordered Stage 1 extractor chain
 /// (default: `webxtract -> defuddle -> html_parser`, driven by live `group/extract` config).
+/// Never bypasses `profile.disabled_sources` or `WRR_DISABLE_*`; empty effective order fails closed.
 /// Never discards content when `is_article == false`; strictly protects WRR `published_at`.
 pub async fn extract_web_document_with_order(
     html: &str,
     url: &str,
     order: &[String],
 ) -> ExtractedWebDoc {
-    let mut doc = parse_html_document(html, url);
+    let disabled_profile = crate::profile::resolved_disabled_sources();
+    let allowed_order: Vec<String> = order
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "webxtract" | "defuddle" | "html_parser"))
+        .filter(|s| !crate::profile::is_source_disabled_in(&disabled_profile, s))
+        .filter(|s| !is_env_extractor_disabled(s))
+        .collect();
+
     let env_override = std::env::var("WRR_HTML_EXTRACTOR")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "auto");
     let effective_order: Vec<String> = if let Some(ref forced) = env_override {
-        vec![forced.clone()]
-    } else if order.is_empty() {
-        vec![
-            "webxtract".to_string(),
-            "defuddle".to_string(),
-            "html_parser".to_string(),
-        ]
+        if allowed_order.iter().any(|e| e == forced) {
+            vec![forced.clone()]
+        } else {
+            // Never allow WRR_HTML_EXTRACTOR to re-enable a disabled extractor.
+            allowed_order
+        }
     } else {
-        order.to_vec()
+        allowed_order
     };
 
+    if effective_order.is_empty() {
+        return empty_disabled_web_doc();
+    }
+
+    let mut doc = parse_html_document(html, url);
     for engine in &effective_order {
         match engine.as_str() {
             "webxtract" => {
@@ -1914,7 +1987,7 @@ pub async fn extract_web_document_with_order(
             _ => {}
         }
     }
-    doc
+    empty_disabled_web_doc()
 }
 
 /// Extracts a web document, preferring `webxtract` -> `defuddle` -> `html_parser`
@@ -2502,5 +2575,67 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_r2_b8_env_override_cannot_bypass_disabled_and_empty_order_fails_closed() {
+        let _guard = ENV_LOCK.lock().await;
+        let _forced = EnvGuard::set("WRR_HTML_EXTRACTOR", "webxtract");
+        let _dis_wx = EnvGuard::set("WRR_DISABLE_WEBXTRACT", "1");
+        let html = format!(
+            "<html><head><title>Guard</title></head><body><article><p>{}</p></article></body></html>",
+            "Word ".repeat(40)
+        );
+        let before = webxtract_call_count();
+        let doc = extract_web_document_with_order(
+            &html,
+            "https://example.org/guard",
+            &["webxtract".into(), "html_parser".into()],
+        )
+        .await;
+        assert_eq!(webxtract_call_count(), before, "WRR_HTML_EXTRACTOR must not bypass WRR_DISABLE_WEBXTRACT");
+        assert_eq!(doc.extractor, "html_parser");
+
+        // All 3 disabled -> fail-closed (`extractor == "none"`, empty content, 0 webxtract calls)
+        let _dis_def = EnvGuard::set("WRR_DISABLE_DEFUDDLE", "1");
+        let _dis_hp = EnvGuard::set("WRR_DISABLE_HTML_PARSER", "1");
+        let before_all = webxtract_call_count();
+        let empty_doc = extract_web_document_with_order(
+            &html,
+            "https://example.org/guard",
+            &["webxtract".into(), "defuddle".into(), "html_parser".into()],
+        )
+        .await;
+        assert_eq!(webxtract_call_count(), before_all);
+        assert_eq!(empty_doc.extractor, "none");
+        assert!(empty_doc.content.is_empty());
+
+        // Passing explicit empty order also fails closed without re-enabling defaults
+        let empty_order_doc = extract_web_document_with_order(&html, "https://example.org/guard", &[]).await;
+        assert_eq!(empty_order_doc.extractor, "none");
+        assert!(empty_order_doc.content.is_empty());
+    }
+
+    #[test]
+    fn test_r2_concern_html_modified_timestamps_and_comma_month_only() {
+        assert!(is_month_only_raw_date("January, 2012"));
+        assert!(is_month_only_raw_date("Jan., 2012"));
+        assert!(is_month_only_raw_date("2012, January"));
+        assert!(!is_month_only_raw_date("January 15, 2012"));
+
+        let html = r#"
+            <html><head>
+                <meta content="2026-09-01T12:00:00Z" property="og:modified_time" />
+                <meta content="2026-09-02" name="article:modified_time" />
+                <meta content="2026-09-03T08:00:00Z" itemprop="dateModified" />
+            </head><body>
+                <time itemprop="dateModified" datetime="2026-09-04T09:00:00Z">Sep 4</time>
+                <time datetime="2026-09-05" itemprop="dateModified">Sep 5</time>
+            </body></html>
+        "#;
+        let mods = html_modified_timestamps(html);
+        for expected in ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05"] {
+            assert!(mods.contains(expected), "missing modified date {expected} in {mods:?}");
+        }
     }
 }

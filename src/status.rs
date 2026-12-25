@@ -39,6 +39,7 @@ impl StatusView {
 pub struct StatusSummary {
     pub active_verified: usize,
     pub configured_untested: usize,
+    pub degraded: usize,
     pub cooldown_429: usize,
     pub quota_exhausted: usize,
     pub empty_shell: usize,
@@ -296,6 +297,7 @@ pub fn build_status_report(
     let mut provider_map: BTreeMap<String, ProviderStatus> = BTreeMap::new();
     let mut any_freshness_stale = false;
     let mut quotas: BTreeMap<String, QuotaBucketStatus> = BTreeMap::new();
+    let mut quota_until_ms: BTreeMap<String, u128> = BTreeMap::new();
 
     for pid in provider_ids {
         let pcfg = channels_state.config.provider(&pid);
@@ -345,40 +347,66 @@ pub fn build_status_report(
         }
 
         // Fuse active limit-notices.json AND provider_runtime.json breakers (strictly isolated by quota_group).
+        // `quota_exhausted` strictly dominates shorter `cooldown_429` notices.
         let active_notice = active_limit_notice_for(&notices, &pid, &qg, now_ms);
         let rt_blocked_key = [pid.as_str(), qkey.as_str()]
             .into_iter()
             .find(|k| runtime.get(*k).is_some_and(|r| r.is_breaker_blocking_now(now_u128)));
         let rt_blocked_info = rt_blocked_key.and_then(|k| runtime.get(k));
 
-        let state = if prof_disabled || ch_disabled {
-            "disabled"
-        } else if let Some(ref notice) = active_notice {
-            cooldown_until = Some(notice.until.clone());
-            if last_error_code.is_none() {
-                last_error_code = Some(notice.reason_code.clone());
-            }
-            if notice.kind == "quota_exhausted" {
+        let mut limit_state: Option<(&'static str, Option<u128>, Option<String>, Option<String>)> = None;
+        if let Some(ref notice) = active_notice {
+            let st = if notice.kind == "quota_exhausted" {
                 "quota_exhausted"
             } else {
                 "cooldown_429"
-            }
-        } else if let Some(rt) = rt_blocked_info {
-            if let Some(opened) = rt.opened_at_ms {
-                let until_ms = opened.saturating_add(rt.config.cooldown.as_millis());
-                cooldown_until = Some(rfc3339_from_ms(until_ms));
-            }
-            if last_error_code.is_none() && !rt.accounting.last_fault.is_empty() {
-                last_error_code = Some(rt.accounting.last_fault.clone());
-            }
-            if matches!(
+            };
+            limit_state = Some((
+                st,
+                Some(notice.until_ms as u128),
+                Some(notice.until.clone()),
+                Some(notice.reason_code.clone()),
+            ));
+        }
+        if let Some(rt) = rt_blocked_info {
+            let rt_st = if matches!(
                 rt.accounting.last_fault.as_str(),
                 "quota_exhausted" | "daily_limited"
             ) {
                 "quota_exhausted"
             } else {
                 "cooldown_429"
+            };
+            let rt_until_ms = rt
+                .opened_at_ms
+                .map(|opened| opened.saturating_add(rt.config.cooldown.as_millis()));
+            let rt_until_str = rt_until_ms.map(rfc3339_from_ms);
+            let rt_err = (!rt.accounting.last_fault.is_empty())
+                .then(|| rt.accounting.last_fault.clone());
+            let rank = |s: &str| if s == "quota_exhausted" { 2u8 } else { 1u8 };
+            let replace = match limit_state {
+                None => true,
+                Some((cur_st, cur_until, _, _)) => {
+                    rank(rt_st) > rank(cur_st)
+                        || (rank(rt_st) == rank(cur_st)
+                            && rt_until_ms.unwrap_or(0) > cur_until.unwrap_or(0))
+                }
+            };
+            if replace {
+                limit_state = Some((rt_st, rt_until_ms, rt_until_str, rt_err));
             }
+        }
+        let mut selected_until_ms: Option<u128> = None;
+
+        let state = if prof_disabled || ch_disabled {
+            "disabled"
+        } else if let Some((st, until_ms, until_str, err_code)) = limit_state {
+            selected_until_ms = until_ms;
+            cooldown_until = until_str;
+            if last_error_code.is_none() {
+                last_error_code = err_code;
+            }
+            st
         } else if !configured {
             "missing_config"
         } else if bridge_fresh.is_some_and(|bf| bf.empty_shell_200 || bf.stale) {
@@ -392,7 +420,8 @@ pub fn build_status_report(
         } else if rolling.ok_count > 0 {
             "active_verified"
         } else {
-            "configured_untested"
+            // attempts > 0 && ok_count == 0 MUST NOT masquerade as configured_untested / healthy.
+            "degraded"
         };
 
         let qb = quotas.entry(qg.clone()).or_insert_with(|| QuotaBucketStatus {
@@ -403,9 +432,21 @@ pub fn build_status_report(
         });
         qb.attempts_24h = qb.attempts_24h.saturating_add(rolling.attempts);
         if matches!(state, "quota_exhausted" | "cooldown_429") {
-            qb.state = state.to_string();
-            if qb.cooldown_until.is_none() {
+            let bucket_rank = |s: &str| match s {
+                "quota_exhausted" => 2u8,
+                "cooldown_429" => 1u8,
+                _ => 0u8,
+            };
+            let new_r = bucket_rank(state);
+            let cur_r = bucket_rank(&qb.state);
+            let prev_until = quota_until_ms.get(&qg).copied().unwrap_or(0);
+            let new_until = selected_until_ms.unwrap_or(0);
+            if new_r > cur_r || (new_r == cur_r && new_until > prev_until) {
+                qb.state = state.to_string();
                 qb.cooldown_until = cooldown_until.clone();
+                if new_until > 0 {
+                    quota_until_ms.insert(qg.clone(), new_until);
+                }
             }
         }
 
@@ -484,6 +525,7 @@ pub fn build_status_report(
     let mut summary = StatusSummary {
         active_verified: 0,
         configured_untested: 0,
+        degraded: 0,
         cooldown_429: 0,
         quota_exhausted: 0,
         empty_shell: 0,
@@ -501,6 +543,7 @@ pub fn build_status_report(
         match p.state.as_str() {
             "active_verified" => summary.active_verified += 1,
             "configured_untested" => summary.configured_untested += 1,
+            "degraded" => summary.degraded += 1,
             "cooldown_429" => summary.cooldown_429 += 1,
             "quota_exhausted" => summary.quota_exhausted += 1,
             "empty_shell" => summary.empty_shell += 1,
