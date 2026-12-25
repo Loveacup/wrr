@@ -1,0 +1,70 @@
+[
+  {
+    "id": "bridge:bilibili_search",
+    "cost": "free_capped",
+    "quota_group": "bilibili_anon",
+    "capabilities": [
+      "search"
+    ],
+    "tags": [
+      "video",
+      "zh",
+      "bilibili",
+      "tech"
+    ]
+  },
+  {
+    "id": "bridge:hn_algolia",
+    "cost": "free_capped",
+    "quota_group": "hn_algolia",
+    "capabilities": [
+      "search"
+    ],
+    "tags": [
+      "tech",
+      "community",
+      "en",
+      "news"
+    ]
+  },
+  {
+    "id": "bridge:wiki_zh",
+    "cost": "free_capped",
+    "quota_group": "wikimedia",
+    "capabilities": [
+      "search"
+    ],
+    "tags": [
+      "encyclopedia",
+      "zh",
+      "reference"
+    ]
+  },
+  {
+    "id": "bridge:wiki_en",
+    "cost": "free_capped",
+    "quota_group": "wikimedia",
+    "capabilities": [
+      "search"
+    ],
+    "tags": [
+      "encyclopedia",
+      "en",
+      "reference"
+    ]
+  },
+  {
+    "id": "bridge:youtube_search",
+    "cost": "free_capped",
+    "quota_group": "youtube_web",
+    "capabilities": [
+      "search"
+    ],
+    "tags": [
+      "video",
+      "en",
+      "zh",
+      "youtube"
+    ]
+  }
+]
