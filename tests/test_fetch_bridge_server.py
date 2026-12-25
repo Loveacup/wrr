@@ -173,6 +173,38 @@ class ManifestAndCliTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(json.loads(proc.stdout), EXPECTED_DEFAULT_MANIFEST)
 
+    def test_no_tun_fake_ip_cli_flag_disables_tun_fake_ip_in_server(self) -> None:
+        self.assertFalse(bridge._build_arg_parser().parse_args([]).no_tun_fake_ip)
+        self.assertTrue(bridge._build_arg_parser().parse_args(["--no-tun-fake-ip"]).no_tun_fake_ip)
+        proc = run_cli("--no-tun-fake-ip", "--print-manifest")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.json"
+            srv = bridge.create_server(
+                host="127.0.0.1",
+                port=0,
+                ledger_path=ledger_path,
+                allow_tun_fake_ip=False,
+            )
+            th = threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.02), daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(
+                    bridge, "_default_resolver", side_effect=_fake_resolver(["198.18.0.42"])
+                ):
+                    status, data = _post_search(
+                        srv.server_address[1],
+                        {"id": "bridge:hn_algolia", "query": "rust", "limit": 1},
+                    )
+                    fs, freshness = _http_req(srv.server_address[1], "GET", "/v1/freshness")
+            finally:
+                _stop_test_server(srv, th)
+        self.assertEqual(status, 502)
+        self.assertEqual(data, {"error": "ssrf_blocked"})
+        self.assertEqual(fs, 200)
+        self.assertEqual(freshness["bridge:hn_algolia"]["last_outcome"], "ssrf_blocked")
+
 
 class _FakeSock:
     def __init__(self) -> None:
@@ -703,6 +735,101 @@ class DirectHttpsTransportTests(unittest.TestCase):
                 timeout=2.5,
             )
         self.assertEqual(connects_c, [])
+
+    def test_tun_fake_ipv4_resolved_policy_and_literal_rejection(self) -> None:
+        # validate_global_ip stays strict on 198.18.0.0/15
+        for ip in ("198.18.0.42", "198.19.255.10"):
+            with self.subTest(strict_global=ip):
+                with self.assertRaises(bridge.SsrfBlockedError):
+                    bridge.validate_global_ip(ip)
+
+        # Default allow_tun_fake_ip=True accepts DNS-resolved pure IPv4 in 198.18.0.0/15 for dotted host
+        for fake_ip in ("198.18.249.189", "198.19.6.240"):
+            with self.subTest(allowed_tun=fake_ip):
+                conns: list[_FakeConnection] = []
+
+                def factory(host, ip, port, timeout, ssl_context):
+                    c = _FakeConnection(
+                        host,
+                        ip,
+                        port,
+                        timeout,
+                        response=_FakeHttpResponse(200, b'{"ok":true}', {"Content-Type": "application/json"}),
+                    )
+                    conns.append(c)
+                    return c
+
+                transport = bridge.DirectHttpsTransport(
+                    resolver=_fake_resolver([fake_ip]),
+                    connection_factory=factory,
+                )
+                resp = transport.fetch(
+                    "https://api.bilibili.com/x/web-interface/search/type?keyword=test",
+                    allowed_hosts=frozenset({"api.bilibili.com"}),
+                    timeout=2.5,
+                )
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(len(conns), 1)
+                self.assertEqual(conns[0].host, "api.bilibili.com")
+                self.assertEqual(conns[0].resolved_ip, fake_ip)
+                self.assertEqual(conns[0].requests[0][2]["Host"], "api.bilibili.com")
+
+        # Literal IP hostnames rejected even when in allowed_hosts
+        for lit_url, lit_host in (
+            ("https://198.18.0.1/search", "198.18.0.1"),
+            ("https://[2606:2800:220:1:248:1893:25c8:1946]/search", "2606:2800:220:1:248:1893:25c8:1946"),
+        ):
+            with self.subTest(literal_host=lit_host):
+                connects: list[tuple] = []
+                transport = bridge.DirectHttpsTransport(
+                    resolver=_fake_resolver([lit_host]),
+                    connection_factory=lambda *a, **k: connects.append(a),
+                )
+                with self.assertRaises(bridge.SsrfBlockedError):
+                    transport.fetch(lit_url, allowed_hosts=frozenset({lit_host}), timeout=2.5)
+                self.assertEqual(connects, [])
+
+        # IPv4-mapped, mixed, and all non-global ranges remain strictly blocked
+        for bad_ips in (
+            ["::ffff:198.18.0.1"],
+            ["198.18.0.42", "127.0.0.1"],
+            ["10.0.0.1"],
+            ["192.168.1.1"],
+            ["127.0.0.1"],
+            ["::1"],
+            ["169.254.169.254"],
+            ["100.64.0.1"],
+            ["fc00::1"],
+            ["224.0.0.1"],
+        ):
+            with self.subTest(blocked_ips=bad_ips):
+                connects = []
+                transport = bridge.DirectHttpsTransport(
+                    resolver=_fake_resolver(bad_ips),
+                    connection_factory=lambda *a, **k: connects.append(a),
+                )
+                with self.assertRaises(bridge.SsrfBlockedError):
+                    transport.fetch(
+                        "https://api.example.com/v1",
+                        allowed_hosts=frozenset({"api.example.com"}),
+                        timeout=2.5,
+                    )
+                self.assertEqual(connects, [])
+
+        # allow_tun_fake_ip=False blocks DNS-resolved 198.18.0.42
+        connects_disabled: list[tuple] = []
+        strict_transport = bridge.DirectHttpsTransport(
+            resolver=_fake_resolver(["198.18.0.42"]),
+            connection_factory=lambda *a, **k: connects_disabled.append(a),
+            allow_tun_fake_ip=False,
+        )
+        with self.assertRaises(bridge.SsrfBlockedError):
+            strict_transport.fetch(
+                "https://api.example.com/v1",
+                allowed_hosts=frozenset({"api.example.com"}),
+                timeout=2.5,
+            )
+        self.assertEqual(connects_disabled, [])
 
 
 class _MockTransport:
@@ -1493,6 +1620,8 @@ class AntiPoisoningAndExtraAdaptersTests(unittest.TestCase):
             ("bad_slug", {**base, "id": "bridge:BAD_SLUG"}),
             ("duplicate_builtin", {**base, "id": "bridge:hn_algolia"}),
             ("ip_literal_host", {**base, "allowed_hosts": ["93.184.216.34"], "url_template": "https://93.184.216.34/s?q={query}&n={limit}"}),
+            ("tun_fake_ip_literal_host", {**base, "allowed_hosts": ["198.18.0.1"], "url_template": "https://198.18.0.1/s?q={query}&n={limit}"}),
+            ("ipv6_literal_host", {**base, "allowed_hosts": ["2001:db8::1"], "url_template": "https://[2001:db8::1]/s?q={query}&n={limit}"}),
             ("missing_limit", {**base, "url_template": "https://docs.example.org/search?q={query}"}),
             ("forbidden_header", {**base, "extra_headers": {"Proxy-Authorization": "x"}}),
             ("bad_cost", {**base, "cost": "unlimited"}),

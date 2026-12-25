@@ -190,6 +190,27 @@ def validate_global_ip(ip_str: str) -> str:
     return str(addr)
 
 
+_TUN_FAKE_IPV4_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def is_tun_fake_ipv4(ip_str: str) -> bool:
+    """Return True only for pure IPv4 addresses in RFC 2544 198.18.0.0/15 (TUN fake-IP)."""
+    if not isinstance(ip_str, str) or not ip_str or "%" in ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IPV4_NET
+
+
+def validate_resolved_ip(ip_str: str, allow_tun_fake_ip: bool = True) -> str:
+    """Validate DNS-resolved IP; allow pure IPv4 198.18.0.0/15 only when allow_tun_fake_ip=True."""
+    if allow_tun_fake_ip and is_tun_fake_ipv4(ip_str):
+        return str(ipaddress.ip_address(ip_str))
+    return validate_global_ip(ip_str)
+
+
 def validate_target_url(url: str, allowed_hosts: frozenset[str]) -> tuple[str, str]:
     """Verify upstream target URL is HTTPS, host-allowlisted, port 443, no userinfo."""
     if not isinstance(url, str) or not url.startswith("https://") or _has_control_or_space(url):
@@ -210,6 +231,15 @@ def validate_target_url(url: str, allowed_hosts: frozenset[str]) -> tuple[str, s
         raise SsrfBlockedError("ssrf_blocked")
     host = (parsed.hostname or "").lower()
     if not host or host not in allowed_hosts:
+        raise SsrfBlockedError("ssrf_blocked")
+    host_clean = host.rstrip(".")
+    if not host_clean or "." not in host_clean:
+        raise SsrfBlockedError("ssrf_blocked")
+    try:
+        ipaddress.ip_address(host_clean)
+    except ValueError:
+        pass
+    else:
         raise SsrfBlockedError("ssrf_blocked")
     path = parsed.path or "/"
     target = f"{path}?{parsed.query}" if parsed.query else path
@@ -296,11 +326,13 @@ class DirectHttpsTransport(UpstreamTransport):
         connection_factory: Callable[..., Any] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         clock: Callable[[], float] = time.monotonic,
+        allow_tun_fake_ip: bool = True,
     ) -> None:
         self._resolver = resolver or _default_resolver
         self._connection_factory = connection_factory or _PinnedHTTPSConnection
         self._ssl_context = ssl_context
         self._clock = clock
+        self._allow_tun_fake_ip = allow_tun_fake_ip
 
     def fetch(
         self,
@@ -334,7 +366,7 @@ class DirectHttpsTransport(UpstreamTransport):
                 ip_raw = info[4][0]
             except (IndexError, TypeError) as exc:
                 raise SsrfBlockedError("dns_invalid") from exc
-            validated_ip = validate_global_ip(ip_raw)
+            validated_ip = validate_resolved_ip(ip_raw, allow_tun_fake_ip=self._allow_tun_fake_ip)
             if validated_ip not in seen_ips:
                 seen_ips.add(validated_ip)
                 validated_ips.append(validated_ip)
@@ -1835,6 +1867,7 @@ def create_server(
     ledger_path: Path | None = None,
     transport: UpstreamTransport | None = None,
     extra_adapters: list[Adapter] | None = None,
+    allow_tun_fake_ip: bool = True,
 ) -> _BridgeHTTPServer:
     if host != "127.0.0.1":
         raise ValueError("--host must be strictly 127.0.0.1")
@@ -1850,7 +1883,7 @@ def create_server(
         _BridgeHandler,
         adapters=adapters_map,
         adapter_order=adapter_order,
-        transport=transport or DirectHttpsTransport(),
+        transport=transport or DirectHttpsTransport(allow_tun_fake_ip=allow_tun_fake_ip),
         timeout=timeout,
         ledger_path=ledger_path or default_ledger_path(),
     )
@@ -2111,6 +2144,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ledger", "--freshness-file", dest="ledger", default=str(default_ledger_path()))
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--extra-adapters", default=None)
+    parser.add_argument("--no-tun-fake-ip", action="store_true")
     parser.add_argument("--print-manifest", action="store_true")
     parser.add_argument("--write-manifest", default=None)
     parser.add_argument("--print-profile-snippet", action="store_true")
@@ -2211,6 +2245,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         ledger_path=Path(args.ledger),
         extra_adapters=extra_adapters,
+        allow_tun_fake_ip=not args.no_tun_fake_ip,
     )
     try:
         server.serve_forever()
