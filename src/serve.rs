@@ -1,15 +1,19 @@
+use crate::auth::{constant_time_bytes_eq, CallerAuthStore, CallerScope};
+use crate::channels::{normalize_group_id, ChannelsManager};
 use crate::decision::JudgeMode;
 use crate::doctor::run_local_doctor;
-use crate::profile::load_profile;
+use crate::profile::{load_profile, resolved_caller_keys_file};
 use crate::secrets::SecretStore;
 use crate::sources::web_extract::CaptchaRequiredError;
-use crate::types::{DeliveryMode, OpenDepth, OpenOptions};
+use crate::status::{build_status_report, StatusView};
+use crate::types::{apply_open_restrictions, DeliveryMode, OpenDepth, OpenOptions};
 use crate::verify::{QueryOptions, ResearchEngine};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,16 +63,9 @@ pub fn validate_serve_bind(addr: SocketAddr, token: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-/// Constant-time byte comparison for Bearer token verification.
+/// Constant-time byte comparison for Bearer token verification (backed by `ring::constant_time`).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    constant_time_bytes_eq(a, b)
 }
 
 pub fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: Option<&str>) -> bool {
@@ -102,6 +99,9 @@ pub struct ServeState {
     pub engine: ResearchEngine,
     pub token: Option<String>,
     pub semaphore: Arc<Semaphore>,
+    pub channels: Arc<ChannelsManager>,
+    pub auth: Arc<CallerAuthStore>,
+    pub state_dir: PathBuf,
 }
 
 impl ServeState {
@@ -110,16 +110,42 @@ impl ServeState {
     }
 
     pub fn with_engine(engine: ResearchEngine, token: Option<String>) -> Self {
+        let channels = engine.channels_manager();
+        let state_dir = engine.sources().effective_state_dir();
         let engine = if engine.sources().hub.is_configured() {
             ResearchEngine::new_local_only(engine.judge_mode())
+                .with_channels_manager(channels.clone())
+                .with_state_dir(state_dir.clone())
         } else {
             engine
         };
+        let clean_token = token.filter(|t| !t.trim().is_empty());
+        let auth = Arc::new(CallerAuthStore::new(
+            clean_token.clone(),
+            resolved_caller_keys_file(),
+        ));
         Self {
             engine,
-            token: token.filter(|t| !t.trim().is_empty()),
+            token: clean_token,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            channels,
+            auth,
+            state_dir,
         }
+    }
+
+    pub fn with_channels_and_auth(
+        mut self,
+        channels: Arc<ChannelsManager>,
+        auth: Arc<CallerAuthStore>,
+        state_dir: PathBuf,
+    ) -> Self {
+        self.engine.sources().set_channels_manager(channels.clone());
+        self.engine.sources().set_state_dir(state_dir.clone());
+        self.channels = channels;
+        self.auth = auth;
+        self.state_dir = state_dir;
+        self
     }
 }
 
@@ -138,6 +164,10 @@ struct ServeQueryPayload {
     mode: Option<String>,
     #[serde(default)]
     sources: Option<Vec<String>>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
     #[serde(default)]
     deep: bool,
     #[serde(default)]
@@ -165,6 +195,10 @@ struct ServeOpenPayload {
     layers: Option<Vec<String>>,
     #[serde(default)]
     source_status_id: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    extractor: Option<String>,
     #[serde(default)]
     allow_paid_monid: Option<bool>,
     #[serde(default)]
@@ -264,22 +298,77 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         }
     };
 
-    audit.route = match req.target.split('?').next().unwrap_or_default() {
+    let raw_path = req.target.split('?').next().unwrap_or_default();
+    audit.route = match raw_path {
         "/v1/health" => "/v1/health",
+        "/v1/status" => "/v1/status",
         "/v1/doctor" => "/v1/doctor",
         "/v1/query" | "/v1/query-direct-v1" => "/v1/query",
         "/v1/open" => "/v1/open",
         "/v1/hithink" => "/v1/hithink",
+        p if p == "/v1/admin/channels" || p.starts_with("/v1/admin/channels/") => "/v1/admin/channels",
+        p if p == "/ui" || p.starts_with("/ui/") => "/ui",
         _ => "unknown",
     };
-    if !check_bearer_auth(&req.headers, state.token.as_deref()) {
-        audit.respond(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &json!({"error": "missing or invalid Bearer token"}),
+    let is_reserved_admin = raw_path == "/v1/admin/channels"
+        || raw_path.starts_with("/v1/admin/channels/")
+        || raw_path == "/ui"
+        || raw_path.starts_with("/ui/");
+
+    let caller = match state
+        .auth
+        .authenticate(
+            req.headers.get("authorization").map(String::as_str),
+            state.engine.secrets(),
         )
-        .await?;
+        .await
+    {
+        Ok(c) => c,
+        Err(()) => {
+            audit
+                .respond(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({"error": "missing or invalid Bearer token"}),
+                )
+                .await?;
+            drop(permit);
+            return Ok(());
+        }
+    };
+
+    if is_reserved_admin {
+        // Fail closed on reserved admin/UI routes: unauthenticated/no-auth returns 401;
+        // authenticated non-admin returns 403; admin/owner returns 501 stub.
+        if !state.auth.has_auth_configured() {
+            audit
+                .respond(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({"error": "missing or invalid Bearer token"}),
+                )
+                .await?;
+        } else if !caller.has_scope(CallerScope::Admin) {
+            audit
+                .respond(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({"error": "insufficient_scope", "required": "admin"}),
+                )
+                .await?;
+        } else {
+            audit
+                .respond(
+                    &mut stream,
+                    501,
+                    "Not Implemented",
+                    &json!({"error": "admin_ui_not_enabled"}),
+                )
+                .await?;
+        }
         drop(permit);
         return Ok(());
     }
@@ -298,6 +387,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         .split_once('?')
         .unwrap_or((req.target.as_str(), ""));
 
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
     let (status, reason, body_val) = match (req.method.as_str(), path) {
         ("GET", "/v1/health") => (
             200,
@@ -307,17 +397,71 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 "version": env!("CARGO_PKG_VERSION")
             }),
         ),
+        ("GET", "/v1/status") => {
+            if !caller.has_scope(CallerScope::Status) {
+                (
+                    403,
+                    "Forbidden",
+                    json!({"error": "insufficient_scope", "required": "status"}),
+                )
+            } else {
+                let mut view_param: Option<String> = None;
+                let mut group_param: Option<String> = None;
+                for (k, v) in url::form_urlencoded::parse(query_str.as_bytes()) {
+                    match k.as_ref() {
+                        "view" => view_param = Some(v.into_owned()),
+                        "group" => group_param = Some(v.into_owned()),
+                        _ => {}
+                    }
+                }
+                match StatusView::from_str_opt(view_param.as_deref()) {
+                    Ok(view) => {
+                        let ch_state = state.channels.snapshot();
+                        let profile = load_profile();
+                        let cache_dir = crate::profile::resolved_cache_dir();
+                        let report = build_status_report(
+                            &ch_state,
+                            &state.state_dir,
+                            &cache_dir,
+                            &profile,
+                            state.engine.secrets(),
+                            group_param.as_deref(),
+                            view,
+                        );
+                        extra_headers.push((
+                            "ETag".to_string(),
+                            format!("\"{}\"", ch_state.config_revision),
+                        ));
+                        extra_headers.push(("Cache-Control".to_string(), "no-store".to_string()));
+                        (200, "OK", serde_json::to_value(&report).unwrap_or_default())
+                    }
+                    Err(e) => (
+                        400,
+                        "Bad Request",
+                        error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                    ),
+                }
+            }
+        }
         ("GET", "/v1/doctor") => {
-            let live = query_str
-                .split('&')
-                .any(|kv| kv == "live=1" || kv == "live=true");
-            match run_local_doctor(live).await {
-                Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
-                Err(e) => (
-                    500,
-                    "Internal Server Error",
-                    error_json_redacted(state.engine.secrets(), e.to_string()).await,
-                ),
+            if !caller.has_scope(CallerScope::Status) && !caller.has_scope(CallerScope::Admin) {
+                (
+                    403,
+                    "Forbidden",
+                    json!({"error": "insufficient_scope", "required": "status"}),
+                )
+            } else {
+                let live = query_str
+                    .split('&')
+                    .any(|kv| kv == "live=1" || kv == "live=true");
+                match run_local_doctor(live).await {
+                    Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
+                    Err(e) => (
+                        500,
+                        "Internal Server Error",
+                        error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                    ),
+                }
             }
         }
         ("POST", "/v1/hithink") => {
@@ -325,8 +469,10 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Payload { args: Vec<String> }
-            if state.token.is_none() {
+            if !state.auth.has_auth_configured() {
                 (401, "Unauthorized", json!({"error":"WRR_SERVE_TOKEN required"}))
+            } else if !caller.has_scope(CallerScope::Query) {
+                (403, "Forbidden", json!({"error":"insufficient_scope","required":"query"}))
             } else if state.engine.sources().is_disabled("hithink") || bridge::enabled().is_err() {
                 (403, "Forbidden", json!({"error":"hithink disabled"}))
             } else if let Ok(payload) = serde_json::from_slice::<Payload>(&req.body) {
@@ -342,129 +488,235 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 (400, "Bad Request", json!({"error":"invalid hithink payload"}))
             }
         }
-        ("POST", "/v1/open") => match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
-            Ok(payload) => {
-                let parsed_depth = match payload.depth.as_deref() {
-                    Some(d) => match OpenDepth::from_str_cli(d) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            audit.respond(
-                                &mut stream,
-                                400,
-                                "Bad Request",
-                                &error_json_redacted(state.engine.secrets(), e.to_string()).await,
-                            )
-                            .await?;
-                            drop(permit);
-                            return Ok(());
-                        }
-                    },
-                    None => None,
-                };
-                let open_opts = OpenOptions {
-                    line_range: payload.lines,
-                    l0_only: payload.l0_only.unwrap_or(false),
-                    depth: parsed_depth.unwrap_or(OpenDepth::Standard),
-                    layers: payload.layers,
-                    source_status_id: payload.source_status_id,
-                    allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
-                    max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
-                };
-                match state
-                    .engine
-                    .sources()
-                    .open_locator_with_options(&payload.locator, open_opts)
-                    .await
-                {
-                    Ok(opened) => (200, "OK", serde_json::to_value(&opened).unwrap_or_default()),
-                    Err(e) => {
-                        if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
-                            let mut val = ce.to_error_json();
-                            redact_json_strings(state.engine.secrets(), &mut val).await;
-                            (422, "Unprocessable Entity", val)
-                        } else {
+        ("POST", "/v1/open") => {
+            if !caller.has_scope(CallerScope::Open) {
+                (
+                    403,
+                    "Forbidden",
+                    json!({"error": "insufficient_scope", "required": "open"}),
+                )
+            } else {
+                match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
+                    Ok(payload) => {
+                        let req_group = payload
+                            .group
+                            .as_deref()
+                            .map(normalize_group_id)
+                            .unwrap_or_else(|| "group/extract".to_string());
+                        if !caller.allows_group(&req_group) {
                             (
-                                422,
-                                "Unprocessable Entity",
-                                error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                                403,
+                                "Forbidden",
+                                json!({"error": "group_not_allowed", "group": req_group}),
                             )
+                        } else if !caller.check_paid_allowed(payload.allow_paid_monid.unwrap_or(false)) {
+                            (
+                                403,
+                                "Forbidden",
+                                json!({"error": "paid_not_allowed"}),
+                            )
+                        } else {
+                            let parsed_depth = match payload.depth.as_deref() {
+                                Some(d) => match OpenDepth::from_str_cli(d) {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        audit.respond(
+                                            &mut stream,
+                                            400,
+                                            "Bad Request",
+                                            &error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                                        )
+                                        .await?;
+                                        drop(permit);
+                                        return Ok(());
+                                    }
+                                },
+                                None => None,
+                            };
+                            let open_opts = OpenOptions {
+                                line_range: payload.lines,
+                                l0_only: payload.l0_only.unwrap_or(false),
+                                depth: parsed_depth.unwrap_or(OpenDepth::Standard),
+                                layers: payload.layers,
+                                source_status_id: payload.source_status_id,
+                                allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                                max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
+                                group: Some(req_group),
+                                extractor: payload.extractor,
+                                caller_allow_paid: Some(caller.allow_paid),
+                            };
+                            match state
+                                .engine
+                                .sources()
+                                .open_locator_with_options(&payload.locator, open_opts)
+                                .await
+                            {
+                                Ok(mut opened) => {
+                                    if !caller.tenant_taint.is_empty() {
+                                        apply_open_restrictions(&mut opened, caller.tenant_taint.clone());
+                                    }
+                                    (200, "OK", serde_json::to_value(&opened).unwrap_or_default())
+                                }
+                                Err(e) => {
+                                    if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
+                                        let mut val = ce.to_error_json();
+                                        redact_json_strings(state.engine.secrets(), &mut val).await;
+                                        (422, "Unprocessable Entity", val)
+                                    } else {
+                                        (
+                                            422,
+                                            "Unprocessable Entity",
+                                            error_json_redacted(state.engine.secrets(), e.to_string()).await,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
+                    Err(e) => (
+                        400,
+                        "Bad Request",
+                        error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
+                            .await,
+                    ),
                 }
             }
-            Err(e) => (
-                400,
-                "Bad Request",
-                error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
-                    .await,
-            ),
-        },
-        ("POST", "/v1/query" | "/v1/query-direct-v1") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
-            Ok(payload) => {
-                let jmode = payload
-                    .judge
-                    .as_deref()
-                    .map(JudgeMode::from_str_cli)
-                    .transpose()
-                    .unwrap_or(Some(JudgeMode::Auto))
-                    .unwrap_or(JudgeMode::Auto);
-                let dmode = payload
-                    .mode
-                    .as_deref()
-                    .map(DeliveryMode::from_str_cli)
-                    .transpose()
-                    .unwrap_or(Some(DeliveryMode::Auto))
-                    .unwrap_or(DeliveryMode::Auto);
-                let engine = if jmode == state.engine.judge_mode() {
-                    None
-                } else {
-                    Some(ResearchEngine::new_local_only(jmode))
-                };
-                let eng_ref = engine.as_ref().unwrap_or(&state.engine);
-                let opts = QueryOptions {
-                    question: payload.question,
-                    context: payload.context,
-                    session_id: payload.session_id,
-                    steering: payload.steering,
-                    judge_mode: jmode,
-                    delivery_mode: dmode,
-                    explicit_sources: payload.sources,
-                    exclude_sources: payload.exclude_sources,
-                    tags: payload.tags,
-                    allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
-                    max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
-                    ..Default::default()
-                }.with_depth(payload.deep, payload.max_hops);
-                let direct = path == "/v1/query-direct-v1";
-                if direct != eng_ref.direct_scope() || (direct && !crate::remote::direct_protocol()) {
-                    (403, "Forbidden", json!({"error":"direct_protocol_required"}))
-                } else { match eng_ref.run_query(opts).await {
-                    Err(e) if e.downcast_ref::<crate::decision::DirectDenied>().is_some_and(|e| e.0 == 429) && direct =>
-                        (429, "Too Many Requests", json!({"error":"direct_rate_limited"})),
-                    Err(e) if e.is::<crate::decision::DirectDenied>() =>
-                        (403, "Forbidden", json!({"error":"direct_access_denied"})),
-                    Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
-                    Err(e) => {
-                        let r1 = eng_ref.secrets().redact(&e.to_string()).await;
-                        (
-                            500,
-                            "Internal Server Error",
-                            error_json_redacted(state.engine.secrets(), r1).await,
-                        )
+        }
+        ("POST", "/v1/query" | "/v1/query-direct-v1") => {
+            if !caller.has_scope(CallerScope::Query) {
+                (
+                    403,
+                    "Forbidden",
+                    json!({"error": "insufficient_scope", "required": "query"}),
+                )
+            } else {
+                match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
+                    Ok(payload) => {
+                        let ch_state = state.channels.snapshot();
+                        let mut req_groups = payload.groups;
+                        if let Some(ref g) = payload.group {
+                            if !g.trim().is_empty() {
+                                req_groups.push(g.trim().to_string());
+                            }
+                        }
+                        let group_denied = req_groups.iter().any(|g| !caller.allows_group(g))
+                            || payload.sources.as_ref().is_some_and(|srcs| {
+                                srcs.iter()
+                                    .any(|s| !caller.allows_source_under_groups(s, &ch_state.config))
+                            });
+                        let explicit_paid_denied = !caller.check_paid_allowed(
+                            payload.allow_paid_monid.unwrap_or(false),
+                        ) || (!caller.allow_paid
+                            && payload.sources.as_ref().is_some_and(|srcs| {
+                                srcs.iter().any(|s| {
+                                    !crate::channels::is_group_spec(s)
+                                        && ch_state.config.provider_billing(s)
+                                            == crate::channels::BillingMode::Paid
+                                })
+                            }));
+                        if group_denied {
+                            (403, "Forbidden", json!({"error": "group_not_allowed"}))
+                        } else if explicit_paid_denied {
+                            (403, "Forbidden", json!({"error": "paid_not_allowed"}))
+                        } else {
+                            let jmode = payload
+                                .judge
+                                .as_deref()
+                                .map(JudgeMode::from_str_cli)
+                                .transpose()
+                                .unwrap_or(Some(JudgeMode::Auto))
+                                .unwrap_or(JudgeMode::Auto);
+                            let mode_was_explicit = payload.mode.is_some();
+                            let mut dmode = payload
+                                .mode
+                                .as_deref()
+                                .map(DeliveryMode::from_str_cli)
+                                .transpose()
+                                .unwrap_or(Some(DeliveryMode::Auto))
+                                .unwrap_or(DeliveryMode::Auto);
+                            if !mode_was_explicit
+                                && !payload.deep
+                                && payload.max_hops.unwrap_or(1) <= 1
+                                && !matches!(jmode, JudgeMode::Local | JudgeMode::Jev)
+                                && dmode == DeliveryMode::Auto
+                            {
+                                dmode = DeliveryMode::Fast;
+                            }
+                            let engine = if jmode == state.engine.judge_mode() {
+                                None
+                            } else {
+                                Some(
+                                    ResearchEngine::new_local_only(jmode)
+                                        .with_channels_manager(state.channels.clone())
+                                        .with_state_dir(state.state_dir.clone()),
+                                )
+                            };
+                            let eng_ref = engine.as_ref().unwrap_or(&state.engine);
+                            let opts = QueryOptions {
+                                question: payload.question,
+                                context: payload.context,
+                                session_id: payload.session_id,
+                                steering: payload.steering,
+                                judge_mode: jmode,
+                                delivery_mode: dmode,
+                                explicit_sources: payload.sources,
+                                exclude_sources: payload.exclude_sources,
+                                tags: payload.tags,
+                                allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                                max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
+                                groups: req_groups,
+                                tenant_taint: caller.tenant_taint.clone(),
+                                allow_paid_providers: caller.allow_paid,
+                                ..Default::default()
+                            }
+                            .with_depth(payload.deep, payload.max_hops);
+                            let direct = path == "/v1/query-direct-v1";
+                            if direct != eng_ref.direct_scope()
+                                || (direct && !crate::remote::direct_protocol())
+                            {
+                                (403, "Forbidden", json!({"error":"direct_protocol_required"}))
+                            } else {
+                                match eng_ref.run_query(opts).await {
+                                    Err(e)
+                                        if e.downcast_ref::<crate::decision::DirectDenied>()
+                                            .is_some_and(|e| e.0 == 429)
+                                            && direct =>
+                                    {
+                                        (429, "Too Many Requests", json!({"error":"direct_rate_limited"}))
+                                    }
+                                    Err(e) if e.is::<crate::decision::DirectDenied>() => {
+                                        (403, "Forbidden", json!({"error":"direct_access_denied"}))
+                                    }
+                                    Ok(resp) => {
+                                        (200, "OK", serde_json::to_value(&resp).unwrap_or_default())
+                                    }
+                                    Err(e) => {
+                                        let r1 = eng_ref.secrets().redact(&e.to_string()).await;
+                                        (
+                                            500,
+                                            "Internal Server Error",
+                                            error_json_redacted(state.engine.secrets(), r1).await,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                } }
+                    Err(e) => (
+                        400,
+                        "Bad Request",
+                        error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
+                            .await,
+                    ),
+                }
             }
-            Err(e) => (
-                400,
-                "Bad Request",
-                error_json_redacted(state.engine.secrets(), format!("invalid JSON body: {}", e))
-                    .await,
-            ),
-        },
+        }
         _ => (404, "Not Found", json!({"error": "endpoint not found"})),
     };
 
-    audit.respond(&mut stream, status, reason, &body_val).await?;
+    audit
+        .respond_with_headers(&mut stream, status, reason, &body_val, &extra_headers)
+        .await?;
     drop(permit);
     Ok(())
 }
@@ -563,25 +815,43 @@ struct Audit {
 }
 
 impl Audit {
-async fn respond(
-    &self,
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    payload: &Value,
-) -> Result<()> {
-    eprintln!("{}", json!({"timestamp": crate::types::now_rfc3339(), "route": self.route,
-        "source": self.source, "status": status, "elapsed_ms": self.started.elapsed().as_millis()}));
-    let body = serde_json::to_vec(payload)?;
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
-        reason,
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
-    Ok(())
-}
+    async fn respond(
+        &self,
+        stream: &mut TcpStream,
+        status: u16,
+        reason: &str,
+        payload: &Value,
+    ) -> Result<()> {
+        self.respond_with_headers(stream, status, reason, payload, &[])
+            .await
+    }
+
+    async fn respond_with_headers(
+        &self,
+        stream: &mut TcpStream,
+        status: u16,
+        reason: &str,
+        payload: &Value,
+        extra_headers: &[(String, String)],
+    ) -> Result<()> {
+        eprintln!("{}", json!({"timestamp": crate::types::now_rfc3339(), "route": self.route,
+            "source": self.source, "status": status, "elapsed_ms": self.started.elapsed().as_millis()}));
+        let body = serde_json::to_vec(payload)?;
+        let mut header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            status,
+            reason,
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
+                header.push_str(&format!("{}: {}\r\n", k, v));
+            }
+        }
+        header.push_str("Connection: close\r\n\r\n");
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await?;
+        Ok(())
+    }
 }

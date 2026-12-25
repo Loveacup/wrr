@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "default_paid_locked": true,
+  "replace_defaults": false,
+  "providers": [
+    {
+      "id": "exa",
+      "kind": "search",
+      "billing": "paid",
+      "quota_group": "exa",
+      "restrictions": []
+    },
+    {
+      "id": "brave",
+      "kind": "search",
+      "billing": "free",
+      "quota_group": "brave",
+      "restrictions": []
+    },
+    {
+      "id": "tavily",
+      "kind": "search",
+      "billing": "free",
+      "quota_group": "tavily",
+      "restrictions": []
+    },
+    {
+      "id": "openalex",
+      "kind": "academic",
+      "billing": "free",
+      "quota_group": "openalex",
+      "restrictions": []
+    },
+    {
+      "id": "arxiv",
+      "kind": "academic",
+      "billing": "free",
+      "quota_group": "arxiv",
+      "restrictions": []
+    },
+    {
+      "id": "tikhub-xiaohongshu",
+      "kind": "social",
+      "billing": "paid",
+      "quota_group": "tikhub",
+      "disabled": true,
+      "disabled_reason": "0%_success_41_calls_quarantined",
+      "restrictions": []
+    },
+    {
+      "id": "webxtract",
+      "kind": "open_extractor",
+      "billing": "free",
+      "quota_group": "local_extract",
+      "restrictions": []
+    },
+    {
+      "id": "remote:example-hub",
+      "preset": "remote-wrr",
+      "kind": "remote_hub",
+      "billing": "self_hosted",
+      "quota_group": "remote_hub",
+      "url": "http://127.0.0.1:18991",
+      "disabled": true,
+      "disabled_reason": "template_example_disabled",
+      "restrictions": ["remote:example-hub"]
+    }
+  ],
+  "groups": [
+    {
+      "id": "group/x",
+      "name": "X / Twitter",
+      "routing": "order",
+      "members": [
+        { "provider_id": "composio:twitter", "priority": 10 },
+        { "provider_id": "tikhub-twitter", "priority": 20 },
+        { "provider_id": "monid:x", "priority": 30 }
+      ]
+    },
+    {
+      "id": "group/cn-social",
+      "name": "Chinese Social",
+      "routing": "order",
+      "members": [
+        { "provider_id": "bridge:bilibili_search", "priority": 10 },
+        { "provider_id": "tikhub-zhihu", "priority": 20 },
+        { "provider_id": "opencli", "priority": 30 },
+        {
+          "provider_id": "tikhub-xiaohongshu",
+          "priority": 40,
+          "disabled": true,
+          "disabled_reason": "0%_success_41_calls_quarantined"
+        }
+      ]
+    },
+    {
+      "id": "group/web",
+      "name": "Web Search",
+      "routing": "order",
+      "members": [
+        { "provider_id": "exa", "priority": 10 },
+        { "provider_id": "brave", "priority": 20 },
+        { "provider_id": "composio:yousearch", "priority": 30 },
+        { "provider_id": "bridge:wiki_zh", "priority": 40 },
+        { "provider_id": "bridge:wiki_en", "priority": 50 },
+        { "provider_id": "tavily", "priority": 60 }
+      ]
+    },
+    {
+      "id": "group/tech-code",
+      "name": "Tech & Code",
+      "routing": "parallel",
+      "members": [
+        { "provider_id": "github", "priority": 10 },
+        { "provider_id": "bridge:hn_algolia", "priority": 20 },
+        { "provider_id": "packages", "priority": 30 }
+      ]
+    },
+    {
+      "id": "group/academic",
+      "name": "Academic Papers",
+      "routing": "parallel",
+      "members": [
+        { "provider_id": "openalex", "priority": 10 },
+        { "provider_id": "arxiv", "priority": 20 }
+      ]
+    },
+    {
+      "id": "group/extract",
+      "name": "Document Extract Waterfall",
+      "routing": "order",
+      "members": [
+        { "provider_id": "x_public", "priority": 1 },
+        { "provider_id": "bilibili_public", "priority": 2 },
+        { "provider_id": "raw_md", "priority": 3 },
+        { "provider_id": "webxtract", "priority": 10 },
+        { "provider_id": "defuddle", "priority": 20 },
+        { "provider_id": "html_parser", "priority": 30 },
+        { "provider_id": "monid:tinyfish_fetch", "priority": 40 },
+        { "provider_id": "exa", "priority": 50 },
+        { "provider_id": "composio:firecrawl", "priority": 60 }
+      ]
+    },
+    {
+      "id": "group/vault",
+      "name": "Private Vault & Work",
+      "routing": "parallel",
+      "members": [
+        { "provider_id": "obsidian_qmd", "priority": 10 },
+        { "provider_id": "linear", "priority": 20 },
+        { "provider_id": "hindsight", "priority": 30 }
+      ]
+    }
+  ]
+}

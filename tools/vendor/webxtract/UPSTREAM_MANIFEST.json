@@ -1,0 +1,58 @@
+{
+  "repo": "https://github.com/taehnkim/webxtract",
+  "npm_package": "webxtract",
+  "version": "0.0.7",
+  "tag": "v0.0.7",
+  "commit_sha": "f6f519faa5bbb3252fb29e793389a50ecd72c554",
+  "npm_tarball": "https://registry.npmjs.org/webxtract/-/webxtract-0.0.7.tgz",
+  "npm_shasum": "007687abcb65fa060d8d95bc9660c05a9f68c459",
+  "npm_integrity": "sha512-2SDzJ60ClP4nSj6vqnbwqr0Mi3yp2v/W8ynC9rwc0fhM9uWhbJFwJPbs/H0/Fd8D2CkHmJLlKYkrecxah3ttGw==",
+  "published_at": "2026-12-24T20:07:09.088Z",
+  "licenses": [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause"
+  ],
+  "files": {
+    "LICENSE": {
+      "size_bytes": 1064,
+      "sha256": "e4f543bf400a312fa8d0fb644a28e94ed3398fa063eae22020bb5e32e87526bf"
+    },
+    "THIRD_PARTY_LICENSES.txt": {
+      "size_bytes": 5354,
+      "sha256": "c22e2292b5e5fec8ce5b1609cf2e91eac2c099a628877c22bbd2e591101a40f5"
+    },
+    "package.json": {
+      "size_bytes": 1783,
+      "sha256": "b655a67273f28e50cb36cd928096976a9b98c5e31024caf6e33199108c86a01d"
+    },
+    "schema.json": {
+      "size_bytes": 7871,
+      "sha256": "3a9ff231c393fdbc0d5459d929971cc06001fd470980089ea0ea2801ad0a87d6"
+    },
+    "README.md": {
+      "size_bytes": 7833,
+      "sha256": "a4f2a692a6d3b2748cbb79b7be8293afadcd5ddfa66ad810e71fd95240eed091"
+    },
+    "dist/index.js": {
+      "size_bytes": 242348,
+      "sha256": "9a66b64ce165b05049431e56f189feecde98b35cfe8aff8214f1b6fe157638d0"
+    },
+    "dist/index.d.ts": {
+      "size_bytes": 4154,
+      "sha256": "e4f641f331a43c3300468d05176abb410edaf3b397d6cb3f07a09688f55c1c4c"
+    },
+    "dist/browser.js": {
+      "size_bytes": 243348,
+      "sha256": "b255f3ecab9c0a8756ececd1cb9cfe40453b945b63ee38880b45be810e36df11"
+    },
+    "dist/batch.js": {
+      "size_bytes": 1016,
+      "sha256": "c1374ceb144e8a96cd2081a06b7f86e0ce38eb432a2299bdba10b82110e1cf18"
+    },
+    "dist/batch.d.ts": {
+      "size_bytes": 644,
+      "sha256": "bc6d36fd306ab9e24e78c1d59921d9e989190ee62809b33d76aef99bda70fcb4"
+    }
+  }
+}

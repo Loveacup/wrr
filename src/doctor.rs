@@ -143,6 +143,7 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         hindsight_h,
         x_public_h,
         bilibili_public_h,
+        webxtract_h,
         composio_h,
         monid_h,
         mcporter_h,
@@ -170,6 +171,7 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         gated(d, "hindsight", "optional_local", probe_hindsight(live, &lan_client)),
         gated(d, "x_public", "open_extractor", probe_x_public(live, &client)),
         gated(d, "bilibili_public", "open_extractor", probe_bilibili_public(live, &client)),
+        gated(d, "webxtract", "open_extractor", probe_webxtract()),
         // A family with any disabled member is probed offline only (no network); disabled IDs are
         // then reported as disabled below.
         probe_composio(live && !is_source_family_disabled_in(d, "composio"), &secrets),
@@ -210,6 +212,7 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
         hindsight_h,
         x_public_h,
         bilibili_public_h,
+        webxtract_h,
     ];
     channels.extend(composio_h);
     channels.extend(monid_h);
@@ -1287,6 +1290,25 @@ async fn probe_monid(live: bool, secrets: &SecretStore) -> Vec<ChannelHealth> {
     MonidClient::new(secrets.clone())
         .probe_doctor_channels(live)
         .await
+}
+
+async fn probe_webxtract() -> ChannelHealth {
+    let (ready, version, detail) = crate::sources::web_extract::webxtract_readiness();
+    ChannelHealth {
+        id: "webxtract".to_string(),
+        category: "open_extractor".to_string(),
+        status: if ready {
+            HealthStatus::Ok
+        } else {
+            HealthStatus::OptionalUnconfigured
+        },
+        latency_ms: Some(0),
+        endpoint: Some("tools/vendor/webxtract/dist/index.js".to_string()),
+        models: version
+            .map(|v| vec![format!("webxtract@{v}")])
+            .unwrap_or_default(),
+        detail,
+    }
 }
 
 async fn probe_x_public(live: bool, client: &reqwest::Client) -> ChannelHealth {

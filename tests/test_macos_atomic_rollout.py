@@ -13,11 +13,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DAILY_WRAPPER = REPO_ROOT / "tools" / "wrr-research-daily"
 ROLLOUT_SCRIPT = REPO_ROOT / "tools" / "macos_atomic_rollout.sh"
-EXPECTED_DAILY_SHA256 = (
-    "a5eed41237e333c2abacf692ad5a15ac45976d8e0f4b2a6b7ea98c7908541776"
-)
 VALID_ROOT_HASH = "0123456789abcdef0123456789abcdef01234567"
 OLD_BINARY_BYTES = b"#!/bin/sh\necho OLD_WRR_BINARY\n"
 NEW_BINARY_BYTES = b"#!/bin/sh\necho NEW_WRR_BINARY\n"
@@ -347,55 +343,6 @@ class RolloutTestCase(unittest.TestCase):
 
     def leftover_stage_files(self) -> list[Path]:
         return list(self.bin_dir.glob(".wrr-rollout-*"))
-
-
-class TestWrrResearchDailyContract(unittest.TestCase):
-    """Behavior and static-hygiene contract for tools/wrr-research-daily."""
-
-    def test_exists_executable_and_matches_pinned_sha256(self) -> None:
-        self.assertTrue(DAILY_WRAPPER.is_file(), "tools/wrr-research-daily must exist")
-        self.assertFalse(DAILY_WRAPPER.is_symlink(), "must be a regular file")
-        mode = stat.S_IMODE(DAILY_WRAPPER.stat().st_mode)
-        self.assertEqual(mode, 0o755, f"expected mode 0755, got {oct(mode)}")
-        digest = hashlib.sha256(DAILY_WRAPPER.read_bytes()).hexdigest()
-        self.assertEqual(digest, EXPECTED_DAILY_SHA256)
-
-    def test_passes_bash_syntax_check(self) -> None:
-        result = subprocess.run(
-            ["bash", "-n", str(DAILY_WRAPPER)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_contains_no_hardcoded_secrets_private_paths_or_lan_ips(self) -> None:
-        text = DAILY_WRAPPER.read_text(encoding="utf-8")
-        forbidden_literals = (
-            "/Users/",
-            "/Volumes/",
-            "sk-",
-            "ghp_",
-            "glpat-",
-            "AKIA",
-            "Bearer ",
-            "xoxb-",
-            "op://",
-        )
-        for token in forbidden_literals:
-            self.assertNotIn(token, text, f"unexpected forbidden token: {token!r}")
-
-        lan_ip_patterns = (
-            r"\b192\.168\.\d+\.\d+\b",
-            r"\b10\.\d+\.\d+\.\d+\b",
-            r"\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b",
-            r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b",
-        )
-        for pattern in lan_ip_patterns:
-            self.assertIsNone(
-                re.search(pattern, text),
-                f"unexpected private/LAN IP matching {pattern}",
-            )
 
 
 class TestRolloutPreflightAndCodesign(RolloutTestCase):

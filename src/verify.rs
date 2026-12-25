@@ -78,11 +78,12 @@ fn build_skipped_source_metadata(
 #[derive(Debug, Clone, Copy)]
 struct CachedRerank { score: f64, injection_flagged: bool }
 
-fn rerank_cache_key(item: &EvidenceItem) -> (String, u8, u8, u64) {
+fn rerank_cache_key(item: &EvidenceItem) -> (String, u8, u8, u64, u64) {
     let id = if item.id.trim().is_empty() { canonicalize_locator(&item.locator) } else { item.id.clone() };
     let tier = match item.tier { EvidenceTier::Primary => 0, EvidenceTier::ScoutLead => 1 };
     let depth = match item.read_depth { ReadDepth::SnippetOnly => 0, ReadDepth::PartialWindow => 1, ReadDepth::FullText => 2 };
-    (id, tier, depth, fnv1a_64(item.best_text().as_bytes()))
+    let taint_hash = fnv1a_64(item.restrictions.join("\x1f").as_bytes());
+    (id, tier, depth, fnv1a_64(item.best_text().as_bytes()), taint_hash)
 }
 
 fn cjk_lexical_score(question: &str, text: &str) -> f64 {
@@ -128,8 +129,15 @@ pub fn cap_delta_rerank_candidates(question: &str, items: &[EvidenceItem]) -> Ve
     delta_rerank_order(question, items).into_iter().take(MAX_DELTA_RERANK_CANDIDATES).map(|idx| items[idx].clone()).collect()
 }
 
-fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cache: &HashMap<(String, u8, u8, u64), CachedRerank>) -> Vec<EvidenceItem> {
-    let uncached: Vec<EvidenceItem> = items.iter().filter(|item| !cache.contains_key(&rerank_cache_key(item))).cloned().collect();
+fn uncached_delta_rerank_candidates(question: &str, items: &[EvidenceItem], cache: &HashMap<(String, u8, u8, u64, u64), CachedRerank>) -> Vec<EvidenceItem> {
+    let uncached: Vec<EvidenceItem> = items
+        .iter()
+        .filter(|item| {
+            !crate::types::cache_eligible_for_shared(&item.restrictions)
+                || !cache.contains_key(&rerank_cache_key(item))
+        })
+        .cloned()
+        .collect();
     cap_delta_rerank_candidates(question, &uncached)
 }
 
@@ -335,6 +343,12 @@ pub struct QueryOptions {
     pub max_hops: usize,
     pub allow_paid_monid: bool,
     pub max_monid_usd: f64,
+    /// Optional Magpie semantic groups (`x`, `group/web`, `tech-code`, etc.).
+    pub groups: Vec<String>,
+    /// Caller/tenant Sticky Taint labels monotonically unioned onto all returned evidence.
+    pub tenant_taint: Vec<String>,
+    /// Whether paid providers in `channels.json` are permitted (false for unprivileged caller keys).
+    pub allow_paid_providers: bool,
 }
 
 /// Returns true when 1..=3 distinct non-empty explicit source IDs are requested
@@ -393,6 +407,9 @@ impl Default for QueryOptions {
             max_hops: 3,
             allow_paid_monid: false,
             max_monid_usd: 0.05,
+            groups: Vec::new(),
+            tenant_taint: Vec::new(),
+            allow_paid_providers: true,
         }
     }
 }
@@ -750,6 +767,7 @@ pub struct ResearchEngine {
     sources: SourceRegistry,
     router: DecisionRouter,
     cache_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
 }
 
 impl ResearchEngine {
@@ -783,13 +801,32 @@ impl ResearchEngine {
     ) -> Self {
         let router = DecisionRouter::for_engine(judge_mode, secrets.clone());
         let cache_dir = crate::profile::resolved_cache_dir();
+        let state_dir = crate::profile::resolved_state_dir();
         sources.set_cache_dir(cache_dir.clone());
+        sources.set_state_dir(state_dir.clone());
         Self {
             secrets,
             sources,
             router,
             cache_dir: Some(cache_dir),
+            state_dir: Some(state_dir),
         }
+    }
+
+    pub fn with_channels_manager(self, mgr: Arc<crate::channels::ChannelsManager>) -> Self {
+        self.sources.set_channels_manager(mgr);
+        self
+    }
+
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir_buf = dir.into();
+        self.sources.set_state_dir(dir_buf.clone());
+        self.state_dir = Some(dir_buf);
+        self
+    }
+
+    pub fn channels_manager(&self) -> Arc<crate::channels::ChannelsManager> {
+        self.sources.channels_manager()
     }
 
     /// Bind an explicit isolated cache directory (for sessions, `composio_discovery.json`,
@@ -797,6 +834,10 @@ impl ResearchEngine {
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         let dir_buf = dir.into();
         self.sources.set_cache_dir(dir_buf.clone());
+        if std::env::var_os("WRR_STATE_DIR").filter(|v| !v.is_empty()).is_none() {
+            self.sources.set_state_dir(dir_buf.clone());
+            self.state_dir = Some(dir_buf.clone());
+        }
         self.cache_dir = Some(dir_buf);
         self
     }
@@ -877,9 +918,20 @@ impl ResearchEngine {
         self.router.mode
     }
 
-    async fn search_source(&self, adapter: &Arc<dyn SourceAdapter>, query: &str, timeout: Duration, group: Option<&str>) -> Result<(Vec<EvidenceItem>, Value)> {
+    async fn search_source(
+        &self,
+        adapter: &Arc<dyn SourceAdapter>,
+        query: &str,
+        timeout: Duration,
+        group: Option<&str>,
+        quota_group_label: &str,
+    ) -> Result<(Vec<EvidenceItem>, Value)> {
         let id = adapter.id();
         let hub = &self.sources.hub;
+        let state_dir = self
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| self.sources.effective_state_dir());
         let local = async {
             if !self.sources.admit(id, group) {
                 self.sources.refresh_runtime_readonly();
@@ -919,14 +971,33 @@ impl ResearchEngine {
             let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
-            self.sources.runtime_record(id, group, started.elapsed(), &result);
+            let elapsed = started.elapsed();
+            self.sources.runtime_record(id, group, elapsed, &result);
+            let (ok, err_code) = match &result {
+                Ok(_) => (true, None),
+                Err(e) => {
+                    let (_, rc) = classify_error(&e.to_string());
+                    (false, Some(rc))
+                }
+            };
+            crate::health_ledger::record_outcome(
+                &state_dir,
+                id,
+                quota_group_label,
+                elapsed.as_millis() as u64,
+                ok,
+                err_code.as_deref(),
+            );
             result
         };
         if group.is_some() || !hub.prefers(id) {
             return Ok((local.await?, Value::Null));
         }
         match hub.query_source_evidence(id, query, 4).await {
-            Ok(items) => Ok((items, json!({"via_remote_hub": true}))),
+            Ok(items) => {
+                crate::health_ledger::record_outcome(&state_dir, id, quota_group_label, 0, true, None);
+                Ok((items, json!({"via_remote_hub": true})))
+            }
             Err(e) if hub.may_fallback(&e) => {
                 let mut items = local.await.map_err(|err| anyhow::anyhow!("remote: {e}; local: {err}"))?;
                 let mut meta = json!({});
@@ -958,18 +1029,161 @@ impl ResearchEngine {
         if opts.qmd_lookup() {
             opts.explicit_sources = Some(vec!["obsidian_qmd".into()]);
         }
-        let bridge = if opts.explicit_sources.as_ref().is_some_and(|ids| ids.iter().all(|id| !id.starts_with("bridge:")))
-            || crate::profile::is_source_disabled_in(&opts.exclude_sources, "bridge") {
+        let channels_state = self.channels_manager().snapshot();
+        let channels_cfg = &channels_state.config;
+        let mut base_taint = crate::profile::resolved_tenant_taint();
+        crate::types::merge_restrictions(&mut base_taint, opts.tenant_taint.clone());
+
+        // Split explicit sources & --group flags into semantic groups vs direct single sources.
+        let mut requested_groups: Vec<String> = Vec::new();
+        let mut order_group_plans: Vec<(String, Vec<String>)> = Vec::new();
+        let mut remote_wrr_adapters: HashMap<String, Arc<dyn SourceAdapter>> = HashMap::new();
+        let mut group_member_to_group: HashMap<String, String> = HashMap::new();
+        let has_group_flags = !opts.groups.is_empty();
+        for g in &opts.groups {
+            let gid = crate::channels::normalize_group_id(g);
+            if !requested_groups.contains(&gid) {
+                requested_groups.push(gid);
+            }
+        }
+        if let Some(ref raw_explicit) = opts.explicit_sources {
+            let mut direct_ids: Vec<String> = Vec::new();
+            for raw in raw_explicit {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if crate::channels::is_group_spec(t) {
+                    let gid = crate::channels::normalize_group_id(t);
+                    if !requested_groups.contains(&gid) {
+                        requested_groups.push(gid);
+                    }
+                } else {
+                    direct_ids.push(t.to_string());
+                }
+            }
+            if !requested_groups.is_empty() || !direct_ids.is_empty() {
+                opts.explicit_sources = Some(direct_ids);
+            }
+        } else if has_group_flags {
+            opts.explicit_sources = Some(Vec::new());
+        }
+
+        // Validate requested direct explicit sources before any expansion or network call.
+        if let Some(ref direct) = opts.explicit_sources {
+            if !direct.is_empty() {
+                self.sources.reject_disabled(direct)?;
+            }
+        }
+        // Pre-load bridge catalog so group expansion gracefully skips unconfigured bridge members,
+        // while direct explicit `--sources bridge:<id>` remains strictly fail-closed.
+        let needs_bridge = !requested_groups.is_empty()
+            || opts
+                .explicit_sources
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| id.starts_with("bridge:")));
+        let bridge = if !needs_bridge
+            || crate::profile::is_source_disabled_in(&opts.exclude_sources, "bridge")
+        {
             Default::default()
         } else {
             crate::sources::bridge::catalog(&crate::profile::load_profile())?
         };
+        // Reject unknown group IDs and expand group members.
+        if !requested_groups.is_empty() {
+            let mut expanded = opts.explicit_sources.take().unwrap_or_default();
+            for gid in &requested_groups {
+                let grp = channels_cfg
+                    .group(gid)
+                    .ok_or_else(|| anyhow::anyhow!("unknown routing group '{}'", gid))?;
+                let mut group_eligible: Vec<String> = Vec::new();
+                for mem in grp.sorted_members() {
+                    let pid = mem.provider_id.as_str();
+                    if mem.disabled
+                        || channels_cfg.is_provider_disabled(pid)
+                        || self.sources.is_disabled(pid)
+                        || crate::profile::is_source_disabled_in(&opts.exclude_sources, pid)
+                    {
+                        continue;
+                    }
+                    if pid.starts_with("bridge:") && !bridge.get(pid).is_some_and(|a| a.entry.allowed()) {
+                        continue;
+                    }
+                    if !opts.allow_paid_providers
+                        && channels_cfg.provider_billing(pid) == crate::channels::BillingMode::Paid
+                    {
+                        continue;
+                    }
+                    // Skip extraction-only synthetic entries in query routing.
+                    if matches!(pid, "raw_md" | "webxtract" | "defuddle" | "html_parser") {
+                        continue;
+                    }
+                    group_member_to_group.insert(pid.to_string(), gid.clone());
+                    if !group_eligible.contains(&pid.to_string()) {
+                        group_eligible.push(pid.to_string());
+                    }
+                    if !expanded.contains(&pid.to_string()) {
+                        expanded.push(pid.to_string());
+                    }
+                }
+                if grp.routing == crate::channels::GroupRouting::Order && !group_eligible.is_empty() {
+                    order_group_plans.push((gid.clone(), group_eligible));
+                }
+            }
+            opts.explicit_sources = Some(expanded);
+        } else if let Some(ref mut direct) = opts.explicit_sources {
+            // Backward compatibility: `--sources academic` splits into isolated `openalex` + `arxiv`
+            // cooldown buckets so an OpenAlex 429 never kills arXiv.
+            if let Some(pos) = direct.iter().position(|id| id == "academic") {
+                if !self.sources.is_disabled("openalex") && !self.sources.is_disabled("arxiv") {
+                    direct.remove(pos);
+                    if !crate::profile::is_source_disabled_in(&opts.exclude_sources, "arxiv")
+                        && !direct.iter().any(|x| x == "arxiv")
+                    {
+                        direct.insert(pos, "arxiv".to_string());
+                    }
+                    if !crate::profile::is_source_disabled_in(&opts.exclude_sources, "openalex")
+                        && !direct.iter().any(|x| x == "openalex")
+                    {
+                        direct.insert(pos, "openalex".to_string());
+                    }
+                }
+            }
+        }
+
+        // Materialize enabled `preset: "remote-wrr"` cascade adapters referenced by explicit/group sources.
+        if let Some(ref explicit) = opts.explicit_sources {
+            for pid in explicit {
+                if let Some(pcfg) = channels_cfg.provider(pid) {
+                    if pcfg.preset.as_deref() == Some("remote-wrr") {
+                        if let Some(ref remote_url) = pcfg.url {
+                            if resolved_obsidian_isolation_enabled() {
+                                return Err(anyhow::anyhow!(
+                                    "remote-wrr provider '{}' refused by isolation mode",
+                                    pid
+                                ));
+                            }
+                            remote_wrr_adapters.insert(
+                                pid.clone(),
+                                Arc::new(RemoteWrrCascadeAdapter {
+                                    id: pid.clone(),
+                                    url: remote_url.clone(),
+                                    secrets: self.secrets.clone(),
+                                    restrictions: pcfg.restrictions.clone(),
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let explicit_fast = is_explicit_fast_sources(opts.explicit_sources.as_deref());
         let quick = !opts.deep
             && !matches!(opts.judge_mode, JudgeMode::Jev | JudgeMode::Local)
             && (opts.delivery_mode == DeliveryMode::Fast
                 || (opts.delivery_mode == DeliveryMode::Auto
-                    && (!opts.tags.is_empty() || explicit_fast)));
+                    && (!opts.tags.is_empty() || explicit_fast || !requested_groups.is_empty())));
         let mut router = self.router.clone();
         if quick { router.mode = JudgeMode::Heuristic; }
         // Hard-block explicitly requested `disabled_sources` before any routing or network call.
@@ -981,11 +1195,19 @@ impl ResearchEngine {
         }
         let eligible = |id: &str| {
             if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) { return false; }
+            if !opts.allow_paid_providers
+                && channels_cfg.provider_billing(id) == crate::channels::BillingMode::Paid
+            {
+                return false;
+            }
             if let Some((provider, endpoint)) = parse_explicit_monid_endpoint(id) {
                 if crate::profile::is_source_disabled_in(&opts.exclude_sources, &format!("monid:{provider}:{endpoint}")) { return false; }
             }
             if id.starts_with("bridge:") {
                 return bridge.get(id).is_some_and(|a| a.entry.allowed() && a.entry.matches(&opts.tags));
+            }
+            if remote_wrr_adapters.contains_key(id) {
+                return opts.tags.is_empty();
             }
             opts.tags.is_empty() || (id == "obsidian_qmd" && opts.tags.iter().all(|t| matches!(t.as_str(), "local" | "notes" | "search")))
         };
@@ -1295,7 +1517,7 @@ impl ResearchEngine {
         let mut active_checkpoint: Option<HostCheckpoint> = None;
         let mut pending_next_queries: Vec<String> = Vec::new();
         let mut pending_next_sources: Vec<String> = Vec::new();
-        let mut rerank_cache: HashMap<(String, u8, u8, u64), CachedRerank> = HashMap::new();
+        let mut rerank_cache: HashMap<(String, u8, u8, u64, u64), CachedRerank> = HashMap::new();
         let mut tried_source_queries: HashSet<(String, String)> = ledger
             .hop_trace
             .iter()
@@ -1322,6 +1544,7 @@ impl ResearchEngine {
                         .filter(|id| {
                             self.sources.get(id).is_some()
                                 || bridge.contains_key(id.as_str())
+                                || remote_wrr_adapters.contains_key(id.as_str())
                                 || explicit_monid_adapters.contains_key(id.as_str())
                         })
                         .cloned()
@@ -1474,7 +1697,13 @@ impl ResearchEngine {
                     if !eligible(id) {
                         continue;
                     }
-                    let group = bridge.get(id).map(|a| a.entry.group_key());
+                    let group = bridge
+                        .get(id)
+                        .map(|a| a.entry.group_key())
+                        .or_else(|| {
+                            matches!(id.as_str(), "openalex" | "arxiv")
+                                .then(|| format!("@quota:{id}"))
+                        });
                     if let Some((skip_marker, blocked_key, rt, remaining_ms)) =
                         self.sources.blocked_skip_info(id, group.as_deref(), now_ms)
                     {
@@ -1496,7 +1725,8 @@ impl ResearchEngine {
             }
             let ready = |id: &str| eligible(id)
                 && !self.sources.runtime_snapshot(id).is_breaker_blocking_now(now_ms)
-                && !bridge.get(id).is_some_and(|a| self.sources.runtime_snapshot(&a.entry.group_key()).is_breaker_blocking_now(now_ms));
+                && !bridge.get(id).is_some_and(|a| self.sources.runtime_snapshot(&a.entry.group_key()).is_breaker_blocking_now(now_ms))
+                && !(matches!(id, "openalex" | "arxiv") && self.sources.runtime_snapshot(&format!("@quota:{id}")).is_breaker_blocking_now(now_ms));
             selected_source_ids.retain(|id| ready(id));
             if opts.explicit_sources.is_none() {
                 // Only the registry may nominate a bridge source. Reprobe expired limits first,
@@ -1610,17 +1840,37 @@ impl ResearchEngine {
                 }
             }
 
-            // 3. Concurrent source search fan-out with timeout + sanitized telemetry recording
+            // 3. Concurrent source search fan-out (+ sequential failover for `order` groups)
             let plan_ms = plan_t0.elapsed().as_millis() as u64;
             let fetch_t0 = Instant::now();
-            let mut search_futs = Vec::new();
-            for (src_id, qs) in &dialect_queries {
-                if let Some(adapter) = self
-                    .sources
+            let order_member_set: HashSet<String> = order_group_plans
+                .iter()
+                .flat_map(|(_, members)| members.iter().cloned())
+                .collect();
+            let resolve_adapter = |src_id: &str| -> Option<Arc<dyn SourceAdapter>> {
+                self.sources
                     .get(src_id)
                     .or_else(|| bridge.get(src_id).map(|a| a.clone() as Arc<dyn SourceAdapter>))
+                    .or_else(|| remote_wrr_adapters.get(src_id).cloned())
                     .or_else(|| explicit_monid_adapters.get(src_id).cloned())
-                {
+            };
+            let resolve_quota_key = |src_id: &str| -> (Option<String>, String) {
+                if let Some(b) = bridge.get(src_id) {
+                    (Some(b.entry.group_key()), b.entry.quota_group.clone())
+                } else if matches!(src_id, "openalex" | "arxiv") {
+                    (Some(format!("@quota:{src_id}")), src_id.to_string())
+                } else {
+                    (None, channels_cfg.provider_quota_group(src_id))
+                }
+            };
+
+            let mut search_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
+            let mut search_futs = Vec::new();
+            for (src_id, qs) in &dialect_queries {
+                if order_member_set.contains(src_id) {
+                    continue;
+                }
+                if let Some(adapter) = resolve_adapter(src_id) {
                     let query_limit = if src_id == "obsidian_qmd" { 2 } else { 1 };
                     let queries: Vec<String> = qs.iter().take(query_limit).cloned().collect();
                     if let Some(first) = queries.first() {
@@ -1629,13 +1879,13 @@ impl ResearchEngine {
                     let a_clone = adapter.clone();
                     let timeout_dur = source_timeout;
                     let op_cache_dir = self.cache_dir.clone();
-                    let group = bridge.get(src_id).map(|a| a.entry.group_key());
+                    let (group_key, quota_label) = resolve_quota_key(src_id);
                     search_futs.push(async move {
                         let id = a_clone.id();
                         let mut last_error = None;
                         for (idx, query) in queries.iter().enumerate() {
                             let st0 = Instant::now();
-                            let res = self.search_source(&a_clone, query, timeout_dur, group.as_deref()).await;
+                            let res = self.search_source(&a_clone, query, timeout_dur, group_key.as_deref(), &quota_label).await;
                             let elapsed = st0.elapsed().as_millis() as u64;
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
@@ -1657,7 +1907,44 @@ impl ResearchEngine {
                     });
                 }
             }
-            let search_outputs = futures::future::join_all(search_futs).await;
+            search_outputs.extend(futures::future::join_all(search_futs).await);
+
+            // Execute `order` groups sequentially with automatic failover to the next ready member.
+            for (_gid, members) in &order_group_plans {
+                for src_id in members {
+                    let Some(qs) = dialect_queries.get(src_id) else {
+                        continue;
+                    };
+                    let Some(adapter) = resolve_adapter(src_id) else {
+                        continue;
+                    };
+                    let Some(query) = qs.first() else {
+                        continue;
+                    };
+                    ledger.record_query(query);
+                    let (group_key, quota_label) = resolve_quota_key(src_id);
+                    let st0 = Instant::now();
+                    let res = self
+                        .search_source(&adapter, query, source_timeout, group_key.as_deref(), &quota_label)
+                        .await;
+                    let elapsed = st0.elapsed().as_millis() as u64;
+                    let got_items = matches!(&res, Ok((items, _)) if !items.is_empty());
+                    match &res {
+                        Ok(_) => {
+                            Self::record_op(self.cache_dir.as_ref(), src_id, elapsed, true, FaultClass::None, "ok", "");
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let (fc, rc) = classify_error(&msg);
+                            Self::record_op(self.cache_dir.as_ref(), src_id, elapsed, false, fc, &rc, &msg);
+                        }
+                    }
+                    search_outputs.push((src_id.clone(), res));
+                    if got_items {
+                        break;
+                    }
+                }
+            }
             let mut hop_raw_items = Vec::new();
             for (src, res) in search_outputs {
                 match res {
@@ -1666,6 +1953,10 @@ impl ResearchEngine {
                         if let Some(obj) = meta.as_object_mut() {
                             obj.insert("channel_labels".to_string(), self.sources.runtime_labels(&src));
                             if let Some(a) = bridge.get(&src) { obj.insert("source".into(), json!(a.entry)); }
+                            if let Some(gid) = group_member_to_group.get(&src) {
+                                obj.insert("group".to_string(), json!(gid));
+                                obj.insert("config_revision".to_string(), json!(channels_state.config_revision));
+                            }
                             let runtime = self.sources.runtime_snapshot(&src);
                             obj.insert("breaker_state".to_string(), json!(runtime.state));
                             obj.insert("attempts".to_string(), json!(runtime.accounting.attempts));
@@ -1892,6 +2183,13 @@ impl ResearchEngine {
                         obj.insert("total_lines".to_string(), json!(opened.total_lines));
                     }
                     p_item.metadata = meta;
+                    if let Some(r_arr) = p_item.metadata.get("restrictions").and_then(|v| v.as_array()) {
+                        let r_labels: Vec<String> = r_arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect();
+                        crate::types::merge_restrictions(&mut p_item.restrictions, r_labels);
+                    }
                     hop_raw_items.push(p_item);
                 }
             }
@@ -1900,6 +2198,18 @@ impl ResearchEngine {
             for it in &hop_raw_items {
                 if it.read_depth != ReadDepth::SnippetOnly {
                     ledger.record_read_locator(&it.canonical_key);
+                }
+            }
+
+            // Apply monotonic Sticky Taint to every evidence item before upsert/dedup.
+            for it in &mut hop_raw_items {
+                let mut labels = base_taint.clone();
+                labels.extend(channels_cfg.provider_restrictions(&it.source));
+                if it.source == "obsidian_qmd" && obsidian_isolation {
+                    labels.push("vault:isolated".to_string());
+                }
+                if !labels.is_empty() {
+                    crate::types::merge_restrictions(&mut it.restrictions, labels);
                 }
             }
 
@@ -1982,9 +2292,15 @@ impl ResearchEngine {
                 let judge_score = rerank_scores.get(&item.id).copied();
                 let score = cached.map(|entry| entry.score).or(judge_score).unwrap_or_else(|| deterministic_rerank_score(&opts.question, item));
                 let injection_flagged = local_injection || cached.map(|entry| entry.injection_flagged).unwrap_or(false) || rerank_injections.contains(&item.id);
-                // Cache only scores returned by the actual reranker. Lexical fallback is deliberately uncached.
+                // Cache only untagged scores returned by the actual reranker.
+                // Tainted entries MUST NEVER enter or hit untagged shared cache.
                 if let Some(judge_score) = judge_score {
-                    rerank_cache.entry(key).or_insert(CachedRerank { score: judge_score, injection_flagged: rerank_injections.contains(&item.id) });
+                    if crate::types::cache_eligible_for_shared(&item.restrictions) {
+                        rerank_cache.entry(key).or_insert(CachedRerank {
+                            score: judge_score,
+                            injection_flagged: rerank_injections.contains(&item.id),
+                        });
+                    }
                 }
                 if injection_flagged {
                     item.injection_flagged = true;
@@ -2561,5 +2877,66 @@ mod tests {
         assert!(deterministic_rerank_score("Rust architecture", &items[0]) > 0.0);
         assert!(!should_run_delta_rerank(2, 2));
         assert!(should_run_delta_rerank(1, 2));
+    }
+}
+
+/// Cascading `preset: "remote-wrr"` provider adapter declared in `channels.json`.
+/// Forwards query to a remote WRR hub and monotonically preserves `restrictions`.
+struct RemoteWrrCascadeAdapter {
+    id: String,
+    url: String,
+    secrets: SecretStore,
+    restrictions: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for RemoteWrrCascadeAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn display_name(&self) -> &str {
+        &self.id
+    }
+
+    fn dialect_hint(&self) -> &str {
+        "remote WRR hub cascade"
+    }
+
+    async fn search(&self, query: &str, _max_results: usize) -> Result<Vec<EvidenceItem>> {
+        if resolved_obsidian_isolation_enabled() {
+            anyhow::bail!("remote-wrr provider '{}' refused by isolation mode", self.id);
+        }
+        let client = crate::remote::RemoteHubClient::with_urls(
+            vec![self.url.clone()],
+            self.secrets.clone(),
+        );
+        let req = crate::remote::RemoteQueryRequest {
+            question: query.to_string(),
+            context: None,
+            session_id: None,
+            steering: None,
+            judge: Some("heuristic".to_string()),
+            mode: Some("fast".to_string()),
+            sources: None,
+            max_hops: Some(1),
+            allow_paid_monid: Some(false),
+            max_monid_usd: None,
+        };
+        let resp = client.query(&req).await?;
+        let mut items = resp.evidence;
+        for it in &mut items {
+            if !self.restrictions.is_empty() {
+                crate::types::merge_restrictions(&mut it.restrictions, self.restrictions.clone());
+            }
+            if let Some(meta_r) = it.metadata.get("restrictions").and_then(|v| v.as_array()) {
+                let labels: Vec<String> = meta_r
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                crate::types::merge_restrictions(&mut it.restrictions, labels);
+            }
+        }
+        Ok(items)
     }
 }

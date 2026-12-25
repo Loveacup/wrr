@@ -132,6 +132,8 @@ pub struct SourceRegistry {
     /// Provider-scoped admission, breaker, and runtime accounting for every search channel.
     runtime: Arc<RwLock<HashMap<String, ProviderRuntime>>>,
     runtime_path: Arc<RwLock<Option<PathBuf>>>,
+    channels: Arc<RwLock<Arc<crate::channels::ChannelsManager>>>,
+    state_dir: Arc<RwLock<Option<PathBuf>>>,
 }
 
 /// Error message for a source blocked by `disabled_sources`.
@@ -348,6 +350,8 @@ impl SourceRegistry {
             Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub.legacy_adapter("linear"))),
             Arc::new(github::GitHubAdapter::new(secrets.clone())),
             Arc::new(academic::AcademicAdapter::new()),
+            Arc::new(academic::OpenAlexAdapter::new()),
+            Arc::new(academic::ArxivAdapter::new()),
             Arc::new(packages::PackagesAdapter::new()),
             Arc::new(web_apis::BochaAdapter::new(secrets.clone())),
             Arc::new(composio::ComposioRedditAdapter::new(composio.clone())),
@@ -416,7 +420,38 @@ impl SourceRegistry {
             disabled_sources: resolved_disabled_sources(),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             runtime_path,
+            channels: Arc::new(RwLock::new(Arc::new(
+                crate::channels::ChannelsManager::from_env_and_profile(),
+            ))),
+            state_dir: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_channels_manager(&self, mgr: Arc<crate::channels::ChannelsManager>) {
+        if let Ok(mut g) = self.channels.write() {
+            *g = mgr;
+        }
+    }
+
+    pub fn channels_manager(&self) -> Arc<crate::channels::ChannelsManager> {
+        self.channels
+            .read()
+            .expect("registry channels lock")
+            .clone()
+    }
+
+    pub fn set_state_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.state_dir.write() {
+            *g = Some(dir);
+        }
+    }
+
+    pub fn effective_state_dir(&self) -> PathBuf {
+        self.state_dir
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(crate::profile::resolved_state_dir)
     }
 
     pub fn with_disabled_sources(mut self, ids: Vec<String>) -> Self {
@@ -425,7 +460,12 @@ impl SourceRegistry {
     }
 
     pub fn is_disabled(&self, id: &str) -> bool {
-        is_source_disabled_in(&self.disabled_sources, id)
+        if is_source_disabled_in(&self.disabled_sources, id) {
+            return true;
+        }
+        // Enterprise profile disabling `academic` also blocks isolated `openalex`/`arxiv`.
+        matches!(id.trim().to_ascii_lowercase().as_str(), "openalex" | "arxiv")
+            && is_source_disabled_in(&self.disabled_sources, "academic")
     }
 
     pub fn disabled_sources(&self) -> &[String] {
@@ -1093,19 +1133,34 @@ impl SourceRegistry {
         };
         let related_disabled: Vec<String> = related_disabled.iter().map(|id| (*id).to_owned()).collect();
         self.reject_disabled(related_disabled.iter())?;
-        if !self.hub.prefers(&id) {
-            return self.open_local(loc, opts).await;
-        }
-        match self.hub.open_with_options(loc, &opts).await {
-            Ok(result) => Ok(result),
-            Err(e) if self.hub.may_fallback(&e) => {
-                let mut result = self.open_local(loc, opts).await
-                    .map_err(|local| anyhow!("{id}: remote: {e}; local: {local}"))?;
-                mark_fallback(&mut result.metadata, &e);
-                Ok(result)
+        let mut resp = if !self.hub.prefers(&id) {
+            self.open_local(loc, opts.clone()).await
+        } else {
+            match self.hub.open_with_options(loc, &opts).await {
+                Ok(result) => Ok(result),
+                Err(e) if self.hub.may_fallback(&e) => {
+                    let mut result = self.open_local(loc, opts.clone()).await
+                        .map_err(|local| anyhow!("{id}: remote: {e}; local: {local}"))?;
+                    mark_fallback(&mut result.metadata, &e);
+                    Ok(result)
+                }
+                Err(e) => Err(anyhow!("{id}: remote: {e}")),
             }
-            Err(e) => Err(anyhow!("{id}: remote: {e}")),
+        }?;
+        // Monotonic Sticky Taint propagation on OpenResponse.metadata["restrictions"].
+        let ch = self.channels_manager().snapshot();
+        let mut labels = crate::profile::resolved_tenant_taint();
+        labels.extend(ch.config.provider_restrictions(&resp.source));
+        if let Some(ext) = resp.metadata.get("extractor").and_then(|v| v.as_str()) {
+            labels.extend(ch.config.provider_restrictions(ext));
         }
+        if resp.source == "obsidian_qmd" && crate::profile::resolved_obsidian_isolation_enabled() {
+            labels.push("vault:isolated".to_string());
+        }
+        if !labels.is_empty() {
+            crate::types::apply_open_restrictions(&mut resp, labels);
+        }
+        Ok(resp)
     }
 
     async fn open_local(&self, loc: &str, opts: OpenOptions) -> Result<OpenResponse> {
@@ -1546,7 +1601,40 @@ impl SourceRegistry {
                     }
 
                     if status.is_success() {
-                        let doc = web_extract::extract_web_document(&raw, &final_url).await;
+                        let ch_state = self.channels_manager().snapshot();
+                        let mut html_order = ch_state.config.extract_html_order(&self.disabled_sources);
+                        if let Some(ref requested) = opts.extractor {
+                            let req_low = requested.trim().to_ascii_lowercase();
+                            if !req_low.is_empty() && req_low != "auto" {
+                                if !matches!(req_low.as_str(), "webxtract" | "defuddle" | "html_parser") {
+                                    anyhow::bail!(
+                                        "unknown --extractor '{}'; expected auto|webxtract|defuddle|html_parser",
+                                        requested
+                                    );
+                                }
+                                if self.is_disabled(&req_low) {
+                                    return Err(disabled_source_error(&req_low));
+                                }
+                                html_order = vec![req_low];
+                            }
+                        }
+                        let ext_t0 = std::time::Instant::now();
+                        let doc = web_extract::extract_web_document_with_order(&raw, &final_url, &html_order).await;
+                        let ext_ms = ext_t0.elapsed().as_millis() as u64;
+                        let state_dir = self.effective_state_dir();
+                        let qg = ch_state.config.provider_quota_group(&doc.extractor);
+                        crate::health_ledger::record_outcome(
+                            &state_dir,
+                            &doc.extractor,
+                            &qg,
+                            ext_ms,
+                            !doc.content.trim().is_empty(),
+                            if doc.content.trim().is_empty() {
+                                Some("empty_output")
+                            } else {
+                                None
+                            },
+                        );
                         let title = if doc.title.trim().is_empty() {
                             final_url.clone()
                         } else {
@@ -1561,6 +1649,21 @@ impl SourceRegistry {
                             });
                             if let Some(ref author) = doc.author {
                                 meta["author"] = serde_json::json!(author);
+                            }
+                            if let Some(ref mv) = doc.model_version {
+                                meta["model_version"] = serde_json::json!(mv);
+                            }
+                            if let Some(ia) = doc.is_article {
+                                meta["is_article"] = serde_json::json!(ia);
+                            }
+                            if let Some(iac) = doc.is_article_confidence {
+                                meta["is_article_confidence"] = serde_json::json!(iac);
+                            }
+                            if let Some(ref et) = doc.extractor_type {
+                                meta["extractor_type"] = serde_json::json!(et);
+                            }
+                            if let Some(ref pr) = doc.webxtract_published_at_raw {
+                                meta["webxtract_published_at_raw"] = serde_json::json!(pr);
                             }
                             let opened = OpenResponse {
                                 locator: url.to_string(),
@@ -1597,10 +1700,14 @@ impl SourceRegistry {
             }
         }
 
+        let ch_cfg = self.channels_manager().snapshot().config;
+        let caller_allow_paid = opts.caller_allow_paid.unwrap_or(true);
+
         // Stage 1.5: $0 Monid `tinyfish /free/fetch` first; optional paid `/fetch` ONLY when `opts.allow_paid_monid`
         let mut tinyfish_fallback: Option<OpenResponse> = None;
         if http_fallback.is_none()
             && !self.is_disabled("monid:tinyfish_fetch")
+            && !ch_cfg.is_group_member_disabled("group/extract", "monid:tinyfish_fetch")
             && self.monid.has_api_key().await
         {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
@@ -1641,13 +1748,15 @@ impl SourceRegistry {
 
         // Stage 2: Paid Exa `/contents` (`ExaDirectAdapter::open()`)
         let mut exa_fallback: Option<OpenResponse> = None;
-        if let Some(exa) = self.get("exa") {
-            if let Ok(exa_resp) = exa.open(url, line_range).await {
-                if exa_resp.content.trim().chars().count() >= 180 {
-                    return Ok(exa_resp);
-                }
-                if !exa_resp.content.trim().is_empty() {
-                    exa_fallback = Some(exa_resp);
+        if caller_allow_paid && !ch_cfg.is_group_member_disabled("group/extract", "exa") {
+            if let Some(exa) = self.get("exa") {
+                if let Ok(exa_resp) = exa.open(url, line_range).await {
+                    if exa_resp.content.trim().chars().count() >= 180 {
+                        return Ok(exa_resp);
+                    }
+                    if !exa_resp.content.trim().is_empty() {
+                        exa_fallback = Some(exa_resp);
+                    }
                 }
             }
         }
@@ -1659,7 +1768,10 @@ impl SourceRegistry {
 
         // Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
         // Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars).
-        if !self.is_disabled("composio:firecrawl") {
+        if caller_allow_paid
+            && !self.is_disabled("composio:firecrawl")
+            && !ch_cfg.is_group_member_disabled("group/extract", "composio:firecrawl")
+        {
             if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
                 if !fc_resp.content.trim().is_empty() {
                     return Ok(fc_resp);

@@ -159,6 +159,12 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
             ],
             vec![],
         ),
+        "webxtract" => (
+            vec![
+                "Vendored $0 offline HTML extractor (`tools/vendor/webxtract/`); requires Node.js >= 20 on PATH (falls back to `defuddle` / `html_parser` automatically if absent).".into(),
+            ],
+            vec!["WRR_WEBXTRACT_DIR".into(), "WRR_DISABLE_WEBXTRACT".into()],
+        ),
         "tavily" => (
             vec![
                 "Add `TAVILY_API_KEY` to your environment, `.env`, or configured SOPS+age bundle.".into(),

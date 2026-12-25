@@ -1,6 +1,9 @@
+pub mod auth;
+pub mod channels;
 pub mod decision;
 pub mod doctor;
 pub mod feedback;
+pub mod health_ledger;
 pub mod profile;
 pub mod provider;
 pub mod remote;
@@ -9,6 +12,7 @@ pub mod serve;
 pub mod session;
 pub mod setup;
 pub mod sources;
+pub mod status;
 pub mod telemetry;
 pub mod types;
 pub mod verify;

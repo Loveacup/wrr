@@ -4711,7 +4711,7 @@ mod tests {
                     {
                         sa.store(true, Ordering::SeqCst);
                     }
-                    if req.headers.get("x-monid-client").map(String::as_str) == Some("wrr/0.3.0") {
+                    if req.headers.get("x-monid-client").map(String::as_str) == Some(concat!("wrr/", env!("CARGO_PKG_VERSION"))) {
                         sc.store(true, Ordering::SeqCst);
                     }
                     if req.target == "/v1/inspect" {

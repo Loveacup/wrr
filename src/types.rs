@@ -97,6 +97,9 @@ pub struct OpenOptions {
     pub source_status_id: Option<String>,
     pub allow_paid_monid: bool,
     pub max_monid_usd: f64,
+    pub group: Option<String>,
+    pub extractor: Option<String>,
+    pub caller_allow_paid: Option<bool>,
 }
 
 impl Default for OpenOptions {
@@ -109,6 +112,9 @@ impl Default for OpenOptions {
             source_status_id: None,
             allow_paid_monid: false,
             max_monid_usd: 0.05,
+            group: None,
+            extractor: None,
+            caller_allow_paid: None,
         }
     }
 }
@@ -557,8 +563,58 @@ pub struct EvidenceItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_claims: Vec<String>,
     pub injection_flagged: bool,
+    /// Monotonic Sticky Taint labels (strictly unioned; never removed across dedup/cache/remote).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restrictions: Vec<String>,
     #[serde(default)]
     pub metadata: serde_json::Value,
+}
+
+/// Monotonic Sticky Taint union: trims, drops empty entries, sorts, deduplicates,
+/// and never removes any label already present in `target`.
+pub fn merge_restrictions(target: &mut Vec<String>, incoming: impl IntoIterator<Item = String>) {
+    let mut set: std::collections::BTreeSet<String> = target
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for raw in incoming {
+        let t = raw.trim();
+        if !t.is_empty() {
+            set.insert(t.to_string());
+        }
+    }
+    *target = set.into_iter().collect();
+}
+
+/// Monotonically unions Sticky Taint labels into `OpenResponse.metadata["restrictions"]`.
+pub fn apply_open_restrictions(resp: &mut OpenResponse, labels: impl IntoIterator<Item = String>) {
+    let mut current: Vec<String> = resp
+        .metadata
+        .get("restrictions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let before_len = current.len();
+    merge_restrictions(&mut current, labels);
+    if current.is_empty() && before_len == 0 {
+        return;
+    }
+    if !resp.metadata.is_object() {
+        resp.metadata = serde_json::json!({});
+    }
+    if let Some(obj) = resp.metadata.as_object_mut() {
+        obj.insert("restrictions".to_string(), serde_json::json!(current));
+    }
+}
+
+/// Tainted entries MUST NEVER enter or hit an untagged shared cache.
+pub fn cache_eligible_for_shared(restrictions: &[String]) -> bool {
+    restrictions.is_empty()
 }
 
 impl EvidenceItem {
@@ -604,6 +660,7 @@ impl EvidenceItem {
             relevance_score: 0.5,
             verified_claims: Vec::new(),
             injection_flagged: false,
+            restrictions: Vec::new(),
             metadata: serde_json::json!({}),
         }
     }

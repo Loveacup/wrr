@@ -38,13 +38,23 @@ impl CaptchaRequiredError {
 }
 
 /// Extracted web document metadata and body content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedWebDoc {
     pub title: String,
     pub content: String,
     pub author: Option<String>,
     pub published_at: Option<String>,
     pub extractor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_article: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_article_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extractor_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webxtract_published_at_raw: Option<String>,
 }
 
 fn is_wechat_host_url(raw_url: &str) -> bool {
@@ -1418,7 +1428,338 @@ pub fn parse_html_document(html: &str, url: &str) -> ExtractedWebDoc {
         author,
         published_at,
         extractor: "html_parser".to_string(),
+        model_version: None,
+        is_article: None,
+        is_article_confidence: None,
+        extractor_type: None,
+        webxtract_published_at_raw: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Optional vendored webxtract@0.0.7 integration (Node >= 20, zero network)
+// ---------------------------------------------------------------------------
+
+pub const MAX_WEBXTRACT_STDIN_BYTES: usize = 10 * 1024 * 1024;
+const WEBXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
+
+static WEBXTRACT_CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn webxtract_call_count() -> u64 {
+    WEBXTRACT_CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebxtractPayload {
+    ok: bool,
+    #[serde(default)]
+    model_version: Option<String>,
+    #[serde(default)]
+    is_article: Option<bool>,
+    #[serde(default)]
+    is_article_confidence: Option<f64>,
+    #[serde(default)]
+    extractor_type: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    published_at_raw: Option<String>,
+    #[serde(default)]
+    markdown: String,
+    #[serde(default)]
+    body_text: String,
+}
+
+/// Resolves `tools/webxtract_extract.mjs` (`WRR_WEBXTRACT_DIR` > exe-relative > manifest dir > cwd).
+pub fn resolve_webxtract_script() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("WRR_WEBXTRACT_DIR").filter(|v| !v.is_empty()) {
+        let base = std::path::PathBuf::from(dir);
+        for cand in [
+            base.join("webxtract_extract.mjs"),
+            base.parent()
+                .map(|p| p.join("webxtract_extract.mjs"))
+                .unwrap_or_default(),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("tools").join("webxtract_extract.mjs"));
+            candidates.push(dir.join("webxtract_extract.mjs"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("tools").join("webxtract_extract.mjs"));
+                candidates.push(
+                    parent
+                        .join("share")
+                        .join("wrr")
+                        .join("tools")
+                        .join("webxtract_extract.mjs"),
+                );
+            }
+        }
+    }
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tools")
+            .join("webxtract_extract.mjs"),
+    );
+    candidates.push(std::path::PathBuf::from("tools").join("webxtract_extract.mjs"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn read_webxtract_manifest_version(script_path: &Path) -> Option<String> {
+    let manifest = script_path
+        .parent()?
+        .join("vendor")
+        .join("webxtract")
+        .join("UPSTREAM_MANIFEST.json");
+    let raw = std::fs::read_to_string(manifest).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version").and_then(|v| v.as_str()).map(String::from)
+}
+
+fn parse_node_major(version_stdout: &str) -> Option<u32> {
+    let trimmed = version_stdout.trim().trim_start_matches('v');
+    trimmed.split('.').next()?.parse::<u32>().ok()
+}
+
+pub fn check_node_version_ge_20(node_bin: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(node_bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for var in ["OP_SERVICE_ACCOUNT_TOKEN", "SOPS_AGE_KEY", "WRR_SERVE_TOKEN"] {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (parse_node_major(&ver)? >= 20).then_some(ver)
+}
+
+/// Returns `(ready, version, detail)` for `doctor` and `status` (`open_extractor`).
+pub fn webxtract_readiness() -> (bool, Option<String>, String) {
+    if std::env::var("WRR_DISABLE_WEBXTRACT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return (
+            false,
+            None,
+            "disabled via WRR_DISABLE_WEBXTRACT=1 (fallback: defuddle/html_parser)".to_string(),
+        );
+    }
+    let Some(script) = resolve_webxtract_script() else {
+        return (
+            false,
+            None,
+            "webxtract_extract.mjs not found (fallback: defuddle/html_parser)".to_string(),
+        );
+    };
+    let pkg_ver = read_webxtract_manifest_version(&script);
+    let Some(node_bin) = crate::profile::resolve_binary("node") else {
+        return (
+            false,
+            pkg_ver,
+            "node >= 20 missing on PATH (fallback: defuddle/html_parser)".to_string(),
+        );
+    };
+    let Some(node_ver) = check_node_version_ge_20(&node_bin) else {
+        return (
+            false,
+            pkg_ver,
+            "node version < 20 or unreadable (fallback: defuddle/html_parser)".to_string(),
+        );
+    };
+    (
+        true,
+        pkg_ver.clone(),
+        format!(
+            "$0 vendored offline HTML extractor webxtract@{} ready (node {})",
+            pkg_ver.as_deref().unwrap_or("0.0.7"),
+            node_ver
+        ),
+    )
+}
+
+/// Detects month-only / partial date text such as `"January 2012"` or `"Jan 2012"` so
+/// `webxtract`'s synthetic `2012-01-01` completion never pollutes WRR `published_at`.
+fn is_month_only_raw_date(raw: &str) -> bool {
+    static RE_MONTH_ONLY: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MONTH_ONLY.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?|(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])|(?:19|20)\d{2}年(?:0?[1-9]|1[0-2])月?|(?:19|20)\d{2})$",
+        )
+        .unwrap()
+    });
+    re.is_match(raw.trim())
+}
+
+fn html_modified_timestamps(html: &str) -> HashSet<String> {
+    static RE_MOD_META: OnceLock<Regex> = OnceLock::new();
+    static RE_JSON_MOD: OnceLock<Regex> = OnceLock::new();
+    let re_meta = RE_MOD_META.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<meta[^>]+(?:property|name)\s*=\s*["'](?:og:updated_time|article:modified_time|dateModified)["'][^>]+content\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap()
+    });
+    let re_json = RE_JSON_MOD.get_or_init(|| {
+        Regex::new(r#"(?i)"dateModified"\s*:\s*"([^"]+)""#).unwrap()
+    });
+    let mut set = HashSet::new();
+    for cap in re_meta.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let v = m.as_str().trim();
+            set.insert(v.to_string());
+            if let Some(day) = v.get(..10) {
+                set.insert(day.to_string());
+            }
+            if let Some(norm) = crate::types::normalize_partial_timestamp(Some(v)) {
+                set.insert(norm);
+            }
+        }
+    }
+    for cap in re_json.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let v = m.as_str().trim();
+            set.insert(v.to_string());
+            if let Some(day) = v.get(..10) {
+                set.insert(day.to_string());
+            }
+            if let Some(norm) = crate::types::normalize_partial_timestamp(Some(v)) {
+                set.insert(norm);
+            }
+        }
+    }
+    set
+}
+
+fn guarded_webxtract_published_at(
+    html: &str,
+    existing: &Option<String>,
+    wx_published_at: Option<&str>,
+    wx_published_at_raw: Option<&str>,
+) -> Option<String> {
+    if existing.is_some() {
+        return existing.clone();
+    }
+    let raw = wx_published_at_raw.map(str::trim).filter(|s| !s.is_empty())?;
+    // Block month-only/year-only strings that webxtract turns into synthetic YYYY-MM-01.
+    if is_month_only_raw_date(raw) {
+        return None;
+    }
+    let modified = html_modified_timestamps(html);
+    if modified.contains(raw) {
+        return None;
+    }
+    if let Some(day) = raw.get(..10) {
+        if modified.contains(day) {
+            return None;
+        }
+    }
+    if let Some(p) = wx_published_at.map(str::trim).filter(|s| !s.is_empty()) {
+        if modified.contains(p) {
+            return None;
+        }
+        if let Some(day) = p.get(..10) {
+            if modified.contains(day) {
+                return None;
+            }
+        }
+    }
+    crate::types::normalize_partial_timestamp(Some(raw))
+}
+
+async fn try_webxtract_with_binary_and_timeout(
+    html: &str,
+    url: &str,
+    node_bin: &Path,
+    script_path: &Path,
+    timeout: Duration,
+) -> Option<WebxtractPayload> {
+    let normalized = html.replace("\r\n", "\n");
+    if normalized.trim().is_empty() || normalized.len() > MAX_WEBXTRACT_STDIN_BYTES {
+        return None;
+    }
+    WEBXTRACT_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut cmd = Command::new(node_bin);
+    cmd.arg(script_path);
+    if !url.trim().is_empty() {
+        cmd.args(["--url", url.trim()]);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::secrets::sanitize_child_env(&mut cmd);
+
+    let mut child = cmd.spawn().ok()?;
+    let maybe_stdin = child.stdin.take();
+    let input_bytes = normalized.into_bytes();
+
+    let run_fut = async move {
+        let write_fut = async move {
+            if let Some(mut sin) = maybe_stdin {
+                let _ = sin.write_all(&input_bytes).await;
+                let _ = sin.shutdown().await;
+            }
+        };
+        let wait_fut = child.wait_with_output();
+        let ((), output_res) = tokio::join!(write_fut, wait_fut);
+        output_res
+    };
+
+    let output = tokio::time::timeout(timeout, run_fut).await.ok()?.ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_WEBXTRACT_STDIN_BYTES {
+        return None;
+    }
+    let parsed: WebxtractPayload = serde_json::from_slice(&output.stdout).ok()?;
+    if !parsed.ok {
+        return None;
+    }
+    let body = if !parsed.markdown.trim().is_empty() {
+        &parsed.markdown
+    } else {
+        &parsed.body_text
+    };
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+async fn try_webxtract_document(html: &str, url: &str) -> Option<WebxtractPayload> {
+    if std::env::var("WRR_DISABLE_WEBXTRACT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return None;
+    }
+    if html.len() > MAX_WEBXTRACT_STDIN_BYTES {
+        return None;
+    }
+    let script = resolve_webxtract_script()?;
+    let node_bin = crate::profile::resolve_binary("node")?;
+    check_node_version_ge_20(&node_bin)?;
+    try_webxtract_with_binary_and_timeout(html, url, &node_bin, &script, WEBXTRACT_TIMEOUT).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,20 +1832,100 @@ pub async fn try_defuddle_markdown(html: &str) -> Option<String> {
     try_defuddle_with_binary_and_timeout(html, &bin, Duration::from_secs(15)).await
 }
 
-/// Extracts a web document, preferring `defuddle` Markdown for body when available
-/// and always populating structured metadata (`title`, `author`, `published_at`).
-pub async fn extract_web_document(html: &str, url: &str) -> ExtractedWebDoc {
+/// Extracts a web document using an ordered Stage 1 extractor chain
+/// (default: `webxtract -> defuddle -> html_parser`, driven by live `group/extract` config).
+/// Never discards content when `is_article == false`; strictly protects WRR `published_at`.
+pub async fn extract_web_document_with_order(
+    html: &str,
+    url: &str,
+    order: &[String],
+) -> ExtractedWebDoc {
     let mut doc = parse_html_document(html, url);
-    if let Some(md) = try_defuddle_markdown(html).await {
-        if doc.title.is_empty() {
-            if let Some(heading) = extract_markdown_heading_title(&md) {
-                doc.title = heading;
+    let env_override = std::env::var("WRR_HTML_EXTRACTOR")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto");
+    let effective_order: Vec<String> = if let Some(ref forced) = env_override {
+        vec![forced.clone()]
+    } else if order.is_empty() {
+        vec![
+            "webxtract".to_string(),
+            "defuddle".to_string(),
+            "html_parser".to_string(),
+        ]
+    } else {
+        order.to_vec()
+    };
+
+    for engine in &effective_order {
+        match engine.as_str() {
+            "webxtract" => {
+                if let Some(wx) = try_webxtract_document(html, url).await {
+                    let chosen = if !wx.markdown.trim().is_empty() {
+                        wx.markdown.replace("\r\n", "\n").trim().to_string()
+                    } else {
+                        wx.body_text.replace("\r\n", "\n").trim().to_string()
+                    };
+                    // NEVER discard content even when `is_article == false`.
+                    if !chosen.is_empty() {
+                        if doc.title.trim().is_empty() {
+                            if let Some(t) = wx.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                doc.title = t.to_string();
+                            } else if let Some(h) = extract_markdown_heading_title(&chosen) {
+                                doc.title = h;
+                            }
+                        }
+                        if doc.author.is_none() && !wx.authors.is_empty() {
+                            doc.author = Some(wx.authors.join("; "));
+                        }
+                        doc.webxtract_published_at_raw = wx.published_at_raw.clone();
+                        doc.published_at = guarded_webxtract_published_at(
+                            html,
+                            &doc.published_at,
+                            wx.published_at.as_deref(),
+                            wx.published_at_raw.as_deref(),
+                        );
+                        doc.content = chosen;
+                        doc.extractor = "webxtract".to_string();
+                        doc.model_version = wx.model_version;
+                        doc.is_article = wx.is_article;
+                        doc.is_article_confidence = wx.is_article_confidence;
+                        doc.extractor_type = wx.extractor_type;
+                        return doc;
+                    }
+                }
             }
+            "defuddle" => {
+                if let Some(md) = try_defuddle_markdown(html).await {
+                    if doc.title.is_empty() {
+                        if let Some(heading) = extract_markdown_heading_title(&md) {
+                            doc.title = heading;
+                        }
+                    }
+                    doc.content = md;
+                    doc.extractor = "defuddle".to_string();
+                    return doc;
+                }
+            }
+            "html_parser" => {
+                doc.extractor = "html_parser".to_string();
+                return doc;
+            }
+            _ => {}
         }
-        doc.content = md;
-        doc.extractor = "defuddle".to_string();
     }
     doc
+}
+
+/// Extracts a web document, preferring `webxtract` -> `defuddle` -> `html_parser`
+/// and always protecting structured metadata (`title`, `author`, `published_at`).
+pub async fn extract_web_document(html: &str, url: &str) -> ExtractedWebDoc {
+    let default_order = [
+        "webxtract".to_string(),
+        "defuddle".to_string(),
+        "html_parser".to_string(),
+    ];
+    extract_web_document_with_order(html, url, &default_order).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1965,7 +2386,8 @@ mod tests {
         // Tiny non-article snippet is skipped even without WRR_DISABLE_DEFUDDLE
         assert!(try_defuddle_markdown("<div>tiny snippet</div>").await.is_none());
 
-        // WRR_DISABLE_DEFUDDLE=1 disables defuddle and falls back to html_parser
+        // WRR_DISABLE_DEFUDDLE=1 and WRR_DISABLE_WEBXTRACT=1 fall back to html_parser
+        let _wx_guard = EnvGuard::set("WRR_DISABLE_WEBXTRACT", "1");
         let _env_guard = EnvGuard::set("WRR_DISABLE_DEFUDDLE", "1");
         let article_html = r#"
         <html>
@@ -1992,6 +2414,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let _guard = ENV_LOCK.lock().await;
+        let _wx_guard = EnvGuard::set("WRR_DISABLE_WEBXTRACT", "1");
         let _disable_guard = EnvGuard::remove("WRR_DISABLE_DEFUDDLE");
         let _secret_guard = EnvGuard::set("OP_SERVICE_ACCOUNT_TOKEN", "should_be_stripped");
 

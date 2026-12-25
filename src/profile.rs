@@ -114,6 +114,18 @@ pub struct ProfileConfig {
     pub research_webhook_url: Option<String>,
     #[serde(default)]
     pub research_events_path: Option<String>,
+    /// Optional declarative `channels.json` path (`WRR_CHANNELS_FILE` > `profile.channels_file` > `~/.config/wrr/channels.json`).
+    #[serde(default)]
+    pub channels_file: Option<String>,
+    /// Optional scoped `caller-keys.json` path (`WRR_CALLER_KEYS_FILE` > `profile.caller_keys_file` > `~/.config/wrr/caller-keys.json`).
+    #[serde(default)]
+    pub caller_keys_file: Option<String>,
+    /// Optional state directory for health ledger & limit notices (`WRR_STATE_DIR` > `profile.state_dir` > `WRR_CACHE_DIR` > `~/.local/state/wrr`).
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    /// Sticky taint labels monotonically attached to evidence/metadata for this profile.
+    #[serde(default)]
+    pub tenant_taint: Vec<String>,
     /// Source IDs hard-blocked from routing, explicit `--sources`, `open` auto-detection, and `doctor`.
     #[serde(default)]
     pub disabled_sources: Vec<String>,
@@ -164,6 +176,10 @@ impl Default for ProfileConfig {
             disable_remote_fallback: false,
             research_webhook_url: None,
             research_events_path: None,
+            channels_file: None,
+            caller_keys_file: None,
+            state_dir: None,
+            tenant_taint: Vec::new(),
             disabled_sources: Vec::new(),
         }
     }
@@ -636,15 +652,97 @@ pub fn resolved_mcporter_catalog_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".mcporter/catalog.json"))
 }
 
+pub fn is_test_harness() -> bool {
+    cfg!(test)
+        || std::env::current_exe().is_ok_and(|exe| {
+            matches!(
+                exe.parent().and_then(Path::file_name).and_then(|s| s.to_str()),
+                Some("deps" | "out")
+            ) && exe
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.rsplit_once('-'))
+                .is_some_and(|(_, hash)| {
+                    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        })
+}
+
+pub fn resolved_channels_file() -> Option<PathBuf> {
+    if let Some(v) = non_empty_env("WRR_CHANNELS_FILE") {
+        return Some(expand_tilde(&v));
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.channels_file) {
+        return Some(expand_tilde(&p));
+    }
+    if is_test_harness() {
+        return None;
+    }
+    user_home_dir().map(|h| h.join(".config").join("wrr").join("channels.json"))
+}
+
+pub fn resolved_caller_keys_file() -> Option<PathBuf> {
+    if let Some(v) = non_empty_env("WRR_CALLER_KEYS_FILE") {
+        return Some(expand_tilde(&v));
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.caller_keys_file) {
+        return Some(expand_tilde(&p));
+    }
+    if is_test_harness() {
+        return None;
+    }
+    user_home_dir().map(|h| h.join(".config").join("wrr").join("caller-keys.json"))
+}
+
+pub fn resolved_state_dir() -> PathBuf {
+    if let Some(v) = non_empty_env("WRR_STATE_DIR") {
+        return expand_tilde(&v);
+    }
+    let profile = load_profile();
+    if let Some(p) = clean_opt(profile.state_dir) {
+        return expand_tilde(&p);
+    }
+    if is_test_harness() {
+        return resolved_cache_dir();
+    }
+    if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
+        return expand_tilde(&v);
+    }
+    if let Some(p) = clean_opt(profile.cache_dir) {
+        return expand_tilde(&p);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("wrr").join("state");
+        }
+    }
+    user_home_dir()
+        .map(|h| h.join(".local").join("state").join("wrr"))
+        .unwrap_or_else(|| PathBuf::from(".wrr-state"))
+}
+
+pub fn resolved_tenant_taint() -> Vec<String> {
+    let profile = load_profile();
+    let mut out = normalize_source_ids(profile.tenant_taint.clone());
+    if profile_locks_obsidian_scope(&profile) || !configured_obsidian_vault_roots(&profile).is_empty() {
+        let iso = "profile:isolated".to_string();
+        if !out.contains(&iso) {
+            out.push(iso);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn resolved_cache_dir() -> PathBuf {
     // Integration tests link the ordinary library. Cargo places harnesses under deps or out.
     static TEST_ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
-        let harness = cfg!(test) || std::env::current_exe().is_ok_and(|exe| {
-            matches!(exe.parent().and_then(Path::file_name).and_then(|s| s.to_str()), Some("deps" | "out"))
-                && exe.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once('-'))
-                    .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-        harness.then(|| std::env::temp_dir().join(format!("wrr-test-{}", uuid::Uuid::new_v4())))
+        is_test_harness()
+            .then(|| std::env::temp_dir().join(format!("wrr-test-{}", uuid::Uuid::new_v4())))
     });
     if let Some(root) = &*TEST_ROOT {
         return root.clone();

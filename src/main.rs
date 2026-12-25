@@ -1,17 +1,21 @@
-mod research;
-
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use wrr::channels::ChannelsManager;
 use wrr::decision::JudgeMode;
 use wrr::doctor::run_doctor;
 use wrr::feedback::run_feedback;
-use wrr::profile::{install_explicit_profile, reject_blank_explicit_profile};
+use wrr::profile::{
+    install_explicit_profile, load_profile, reject_blank_explicit_profile, resolved_cache_dir,
+    resolved_state_dir,
+};
 use wrr::remote::RemoteMode;
+use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
 use wrr::setup::run_setup;
 use wrr::sources::web_extract::CaptchaRequiredError;
+use wrr::status::{build_status_report, StatusView};
 use wrr::types::{DeliveryMode, OpenDepth, OpenOptions, OpenResponse, QueryResponse};
 use wrr::verify::{QueryOptions, ResearchEngine};
 
@@ -19,7 +23,7 @@ use wrr::verify::{QueryOptions, ResearchEngine};
 #[command(
     name = "wrr",
     version,
-    about = "WRR Next: Multi-backend decision-driven research router"
+    about = "WRR Magpie: Declarative pure-gateway web & local information router"
 )]
 struct Cli {
     /// Profile JSON path (equivalent to WRR_PROFILE_PATH; takes precedence over it).
@@ -32,13 +36,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run an explicit, locally scoped Pi Durable research session
-    Research(research::Args),
     /// Read-only financial data through hithink-finance
     Hithink(wrr::sources::hithink::bridge::Args),
-    /// Run a multi-source verified research query with autonomous depth escalation
+    /// Run a verified gateway query (deterministic fast-path by default)
     Query {
-        /// Research question or exact identifier (DOI, arXiv ID, OpenAlex W-ID, Linear key, crate/pypi/npm, GitHub URL, Obsidian note)
+        /// Question or exact identifier (DOI, arXiv ID, OpenAlex W-ID, Linear key, crate/pypi/npm, GitHub URL, Obsidian note)
         question: String,
         /// Optional background context for routing & planning
         #[arg(long)]
@@ -55,11 +57,14 @@ enum Commands {
         /// Delivery mode: auto|fast|batch|staged
         #[arg(long, default_value = "auto")]
         mode: String,
-        /// Optional comma-separated list of explicit source IDs to query
+        /// Optional comma-separated list of explicit source IDs or group specs (e.g. obsidian_qmd,linear or group/x,group/web)
         #[arg(long)]
         sources: Option<String>,
-        /// Exclude source IDs or families on every hop
+        /// Optional semantic routing group(s) (e.g. x, web, tech-code, academic, vault)
         #[arg(long, value_delimiter = ',')]
+        group: Vec<String>,
+        /// Exclude source IDs or families on every hop
+        #[arg(long, visible_alias = "exclude", value_delimiter = ',')]
         exclude_sources: Vec<String>,
         /// Require all listed topic and capability tags
         #[arg(long, value_delimiter = ',')]
@@ -104,6 +109,12 @@ enum Commands {
         /// Optional enclosing X status ID (for resolving opaque /i/article/{id} URLs)
         #[arg(long)]
         source_status_id: Option<String>,
+        /// Optional extraction group (defaults to group/extract)
+        #[arg(long)]
+        group: Option<String>,
+        /// Preferred HTML extractor: auto|webxtract|defuddle|html_parser
+        #[arg(long, default_value = "auto")]
+        extractor: String,
         /// Explicitly authorize paid Monid endpoints (default: false; fail-closed $0 free-only)
         #[arg(long, default_value_t = false)]
         allow_paid_monid: bool,
@@ -124,6 +135,18 @@ enum Commands {
         /// Perform active live probes against every configured channel
         #[arg(long)]
         live: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show Web-Ready gateway status (wrr.status.v1) with groups, providers, quotas, and topology
+    Status {
+        /// Optional semantic group filter (e.g. tech-code, group/web, academic)
+        #[arg(long)]
+        group: Option<String>,
+        /// View detail level: summary|full
+        #[arg(long, default_value = "full")]
+        view: String,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -345,7 +368,6 @@ fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Research(args) => research::run(args).await?,
         Commands::Hithink(args) => args.run().await?,
         Commands::Query {
             question,
@@ -355,6 +377,7 @@ async fn run(cli: Cli) -> Result<()> {
             judge,
             mode,
             sources,
+            group,
             exclude_sources,
             tags,
             deep,
@@ -366,7 +389,14 @@ async fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
-            let delivery_mode = DeliveryMode::from_str_cli(&mode)?;
+            let mut delivery_mode = DeliveryMode::from_str_cli(&mode)?;
+            if !deep
+                && !matches!(judge_mode, JudgeMode::Local | JudgeMode::Jev)
+                && max_hops.unwrap_or(1) <= 1
+                && delivery_mode == DeliveryMode::Auto
+            {
+                delivery_mode = DeliveryMode::Fast;
+            }
             let max_monid_usd = validate_max_monid_usd(max_monid_usd)?;
             let explicit_sources = sources.map(|csv| {
                 csv.split(',')
@@ -388,8 +418,10 @@ async fn run(cli: Cli) -> Result<()> {
                 tags,
                 allow_paid_monid,
                 max_monid_usd,
+                groups: group,
                 ..Default::default()
-            }.with_depth(deep, max_hops);
+            }
+            .with_depth(deep, max_hops);
 
             if delivery_mode == DeliveryMode::Staged {
                 let mut stdout = io::stdout();
@@ -412,6 +444,8 @@ async fn run(cli: Cli) -> Result<()> {
             depth,
             layers,
             source_status_id,
+            group,
+            extractor,
             allow_paid_monid,
             max_monid_usd,
             remote,
@@ -438,6 +472,9 @@ async fn run(cli: Cli) -> Result<()> {
                     .filter(|s| !s.is_empty()),
                 allow_paid_monid,
                 max_monid_usd,
+                group,
+                extractor: Some(extractor),
+                caller_allow_paid: Some(true),
             };
             let engine = ResearchEngine::routed(JudgeMode::Heuristic, remote_mode, remote.as_deref())?;
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
@@ -451,6 +488,61 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                     return Err(err);
+                }
+            }
+        }
+        Commands::Status { group, view, json } => {
+            let view_mode = StatusView::from_str_opt(Some(&view))?;
+            let channels = ChannelsManager::from_env_and_profile();
+            let ch_state = channels.snapshot();
+            let profile = load_profile();
+            let secrets = SecretStore::new();
+            let report = build_status_report(
+                &ch_state,
+                &resolved_state_dir(),
+                &resolved_cache_dir(),
+                &profile,
+                &secrets,
+                group.as_deref(),
+                view_mode,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "WRR Status (schema={}, v={}, rev={}, stale={}):",
+                    report.schema_version, report.version, report.config_revision, report.stale
+                );
+                println!(
+                    "  providers: total={} active_verified={} configured_untested={} cooldown_429={} quota_exhausted={} empty_shell={} disabled={} missing_config={}",
+                    report.summary.total_providers,
+                    report.summary.active_verified,
+                    report.summary.configured_untested,
+                    report.summary.cooldown_429,
+                    report.summary.quota_exhausted,
+                    report.summary.empty_shell,
+                    report.summary.disabled,
+                    report.summary.missing_config,
+                );
+                println!(
+                    "  groups: total={} healthy={} failover={} degraded={} down={} default_paid_locked={}",
+                    report.summary.total_groups,
+                    report.summary.healthy_groups,
+                    report.summary.failover_groups,
+                    report.summary.degraded_groups,
+                    report.summary.down_groups,
+                    report.summary.default_paid_locked,
+                );
+                if let Some(ref groups) = report.groups {
+                    for g in groups {
+                        println!(
+                            "  - {} ({}, {}): primary={}",
+                            g.id,
+                            g.routing,
+                            g.state,
+                            g.active_primary.as_deref().unwrap_or("-")
+                        );
+                    }
                 }
             }
         }

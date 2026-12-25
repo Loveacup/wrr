@@ -1,0 +1,586 @@
+//! Web-ready status contract (`wrr.status.v1`), compatible with Home vNext Snapshot Envelope v1.
+//!
+//! Honest numbers invariant: `attempts == 0` MUST report `state: "configured_untested"`
+//! and `rolling_24h.ok_rate: null` (NEVER fake 100%).
+//! Zero-privacy invariant: NEVER emits API keys, tokens, queries, URLs, titles, or local user paths.
+
+use crate::channels::{BillingMode, ChannelsState, GroupConfig};
+use crate::health_ledger::{
+    active_limit_notice_for, compute_rolling_24h, load_bridge_freshness, load_health_ledger,
+    load_limit_notices, now_epoch_ms, Rolling24hStats,
+};
+use crate::profile::{is_source_disabled_in, normalize_source_ids, resolve_binary, ProfileConfig};
+use crate::provider::load_provider_runtime_readonly;
+use crate::secrets::SecretStore;
+use crate::sources::web_extract::webxtract_readiness;
+use crate::types::now_rfc3339;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusView {
+    Summary,
+    Full,
+}
+
+impl StatusView {
+    pub fn from_str_opt(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") | Some("full") => Ok(Self::Full),
+            Some("summary") => Ok(Self::Summary),
+            Some(other) => anyhow::bail!("unknown status view '{}'; expected summary|full", other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSummary {
+    pub active_verified: usize,
+    pub configured_untested: usize,
+    pub cooldown_429: usize,
+    pub quota_exhausted: usize,
+    pub empty_shell: usize,
+    pub disabled: usize,
+    pub missing_config: usize,
+    pub total_providers: usize,
+    pub total_groups: usize,
+    pub healthy_groups: usize,
+    pub failover_groups: usize,
+    pub degraded_groups: usize,
+    pub down_groups: usize,
+    pub default_paid_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMemberStatus {
+    pub provider_id: String,
+    pub state: String,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupStatus {
+    pub id: String,
+    pub name: String,
+    pub routing: String,
+    pub state: String, // "healthy" | "failover" | "degraded" | "down"
+    pub active_primary: Option<String>,
+    pub members: Vec<GroupMemberStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub kind: String,
+    pub billing: String,
+    pub quota_group: String,
+    pub state: String,
+    pub cooldown_until: Option<String>,
+    pub rolling_24h: Rolling24hStats,
+    pub last_ok_at: Option<String>,
+    pub last_error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaBucketStatus {
+    pub state: String,
+    pub cooldown_until: Option<String>,
+    pub attempts_24h: u64,
+    pub remaining: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractChainEntry {
+    pub id: String,
+    pub ready: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeTopology {
+    pub configured: bool,
+    pub healthy: bool,
+    pub adapters_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiCapabilities {
+    pub readonly_status_api: bool,
+    pub config_revision_etag: bool,
+    pub admin_api_reserved: String,
+    pub standalone_ui_mount_reserved: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusTopology {
+    pub role: String, // "hub" | "edge"
+    pub remote_upstreams: Vec<String>,
+    pub extract_chain: Vec<ExtractChainEntry>,
+    pub bridge: BridgeTopology,
+    pub ui_capabilities: UiCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub schema_version: String,
+    pub produced_at: String,
+    pub source: String,
+    pub version: String,
+    pub stale: bool,
+    pub config_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_reload_error: Option<String>,
+    pub summary: StatusSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<GroupStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<ProviderStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quotas: Option<BTreeMap<String, QuotaBucketStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<StatusTopology>,
+}
+
+fn masked_remote_endpoint(raw: &str) -> String {
+    url::Url::parse(raw)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| {
+            format!(
+                "{}://***:{}",
+                u.scheme(),
+                u.port_or_known_default().unwrap_or_default()
+            )
+        })
+        .unwrap_or_else(|| "invalid".to_string())
+}
+
+fn billing_str(b: BillingMode) -> String {
+    match b {
+        BillingMode::Free => "free",
+        BillingMode::Paid => "paid",
+        BillingMode::SelfHosted => "self_hosted",
+    }
+    .to_string()
+}
+
+fn is_provider_configured(
+    id: &str,
+    profile: &ProfileConfig,
+    secrets: &SecretStore,
+    bridge_ids: &[String],
+    wx_ready: bool,
+    channels_state: &ChannelsState,
+) -> bool {
+    if let Some(p) = channels_state.config.provider(id) {
+        if p.preset.as_deref() == Some("remote-wrr") {
+            return p.url.is_some();
+        }
+    }
+    match id {
+        "exa" => {
+            secrets.has_fast(&["EXA_API_KEY"])
+                || (resolve_binary("mcporter").is_some()
+                    && crate::profile::resolved_mcporter_catalog_path().is_file())
+        }
+        "brave" => secrets.has_fast(&["BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"]),
+        "tavily" => secrets.has_fast(&["TAVILY_API_KEY"]),
+        "bocha" => secrets.has_fast(&["BOCHA_API_KEY"]),
+        "github" | "packages" | "openalex" | "arxiv" | "academic" | "x_public"
+        | "bilibili_public" | "raw_md" | "html_parser" => true,
+        "webxtract" => wx_ready,
+        "defuddle" => {
+            std::env::var("WRR_DISABLE_DEFUDDLE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("1")
+                && resolve_binary("defuddle").is_some()
+        }
+        "opencli" => resolve_binary("opencli").is_some(),
+        "obsidian_qmd" => {
+            resolve_binary("qmd").is_some()
+                || profile
+                    .obsidian_vault_path
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                || std::env::var_os("WRR_OBSIDIAN_VAULT").is_some_and(|v| !v.is_empty())
+        }
+        "linear" => {
+            secrets.has_fast(&["LINEAR_API_KEY"])
+                || resolve_binary("linear").is_some()
+                || crate::profile::resolve_orca_binary().is_some()
+        }
+        "hindsight" => crate::sources::optional_local::HindsightAdapter::is_enabled(),
+        s if s.starts_with("composio:") => secrets.has_fast(&["COMPOSIO_API_KEY"]),
+        s if s.starts_with("monid:") => secrets.has_fast(&["MONID_API_KEY"]),
+        s if s.starts_with("tikhub-") || s == "context7" => {
+            resolve_binary("mcporter").is_some()
+                && crate::profile::resolved_mcporter_catalog_path().is_file()
+        }
+        s if s.starts_with("bridge:") => bridge_ids.iter().any(|b| b == s),
+        _ => false,
+    }
+}
+
+fn rfc3339_from_ms(ms: u128) -> String {
+    let secs = (ms / 1000) as i64;
+    let nsecs = ((ms % 1000) * 1_000_000) as u32;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nsecs)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(now_rfc3339)
+}
+
+fn compute_group_state(routing: &str, members: &[GroupMemberStatus]) -> (String, Option<String>) {
+    let usable = |s: &str| matches!(s, "active_verified" | "configured_untested");
+    let primary_candidate = members.first().map(|m| m.state.as_str());
+    let active_primary = members
+        .iter()
+        .find(|m| usable(&m.state))
+        .map(|m| m.provider_id.clone());
+    let usable_count = members.iter().filter(|m| usable(&m.state)).count();
+
+    let state = if usable_count == 0 {
+        "down"
+    } else if routing == "order" {
+        if primary_candidate.is_some_and(usable) {
+            "healthy"
+        } else {
+            "failover"
+        }
+    } else if usable_count == members.len() {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    (state.to_string(), active_primary)
+}
+
+pub fn build_status_report(
+    channels_state: &ChannelsState,
+    state_dir: &Path,
+    cache_dir: &Path,
+    profile: &ProfileConfig,
+    secrets: &SecretStore,
+    group_filter: Option<&str>,
+    view: StatusView,
+) -> StatusReport {
+    let now_ms = now_epoch_ms();
+    let now_u128 = now_ms as u128;
+    let ledger = load_health_ledger(state_dir);
+    let notices = load_limit_notices(state_dir);
+    let freshness = load_bridge_freshness(state_dir);
+    let runtime = load_provider_runtime_readonly(cache_dir);
+    let disabled_profile = normalize_source_ids(profile.disabled_sources.clone());
+    let bridge_cat = crate::sources::bridge::catalog(profile).unwrap_or_default();
+    let bridge_ids: Vec<String> = bridge_cat.keys().cloned().collect();
+    let (wx_ready, wx_ver, _wx_detail) = webxtract_readiness();
+
+    // Collect union of all known provider IDs from channels config and groups.
+    let mut provider_ids: Vec<String> = channels_state
+        .config
+        .providers
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    for g in &channels_state.config.groups {
+        for m in &g.members {
+            if !provider_ids.contains(&m.provider_id) {
+                provider_ids.push(m.provider_id.clone());
+            }
+        }
+    }
+
+    let mut provider_map: BTreeMap<String, ProviderStatus> = BTreeMap::new();
+    let mut any_freshness_stale = false;
+    let mut quotas: BTreeMap<String, QuotaBucketStatus> = BTreeMap::new();
+
+    for pid in provider_ids {
+        let pcfg = channels_state.config.provider(&pid);
+        let kind = pcfg.map(|p| p.kind.clone()).unwrap_or_else(|| "search".to_string());
+        let billing = billing_str(channels_state.config.provider_billing(&pid));
+        let qg = channels_state.config.provider_quota_group(&pid);
+        let qkey = format!("@quota:{}", qg);
+
+        let prof_disabled = is_source_disabled_in(&disabled_profile, &pid)
+            || (matches!(pid.as_str(), "openalex" | "arxiv")
+                && is_source_disabled_in(&disabled_profile, "academic"));
+        let ch_disabled = channels_state.config.is_provider_disabled(&pid);
+        let configured = is_provider_configured(&pid, profile, secrets, &bridge_ids, wx_ready, channels_state);
+
+        let rec = ledger.get(&pid);
+        let mut rolling = rec
+            .map(|r| compute_rolling_24h(&r.samples_24h, now_ms))
+            .unwrap_or_else(Rolling24hStats::untested);
+        let mut last_ok_at = rec.and_then(|r| r.last_ok_at.clone());
+        let mut last_error_code = rec.and_then(|r| r.last_error_code.clone());
+        let mut cooldown_until: Option<String> = None;
+
+        // Fuse bridge-freshness.json into status and rolling counts when health ledger has no samples.
+        let bridge_fresh = freshness.get(&pid);
+        if let Some(bf) = bridge_fresh {
+            if bf.stale {
+                any_freshness_stale = true;
+            }
+            if rolling.attempts == 0 && bf.total_requests > 0 {
+                let ok_rate =
+                    ((bf.success_count as f64 / bf.total_requests as f64) * 10_000.0).round()
+                        / 10_000.0;
+                rolling = Rolling24hStats {
+                    attempts: bf.total_requests,
+                    ok_count: bf.success_count,
+                    ok_rate: Some(ok_rate),
+                    p50_ms: bf.last_latency_ms,
+                    p90_ms: bf.last_latency_ms,
+                };
+            }
+            if last_ok_at.is_none() && bf.success_count > 0 && !bf.empty_shell_200 {
+                last_ok_at = bf.last_checked_at.clone();
+            }
+            if last_error_code.is_none() && bf.empty_shell_200 {
+                last_error_code = Some("empty_shell_200".to_string());
+            }
+        }
+
+        // Fuse active limit-notices.json AND provider_runtime.json breakers (strictly isolated by quota_group).
+        let active_notice = active_limit_notice_for(&notices, &pid, &qg, now_ms);
+        let rt_blocked_key = [pid.as_str(), qkey.as_str()]
+            .into_iter()
+            .find(|k| runtime.get(*k).is_some_and(|r| r.is_breaker_blocking_now(now_u128)));
+        let rt_blocked_info = rt_blocked_key.and_then(|k| runtime.get(k));
+
+        let state = if prof_disabled || ch_disabled {
+            "disabled"
+        } else if let Some(ref notice) = active_notice {
+            cooldown_until = Some(notice.until.clone());
+            if last_error_code.is_none() {
+                last_error_code = Some(notice.reason_code.clone());
+            }
+            if notice.kind == "quota_exhausted" {
+                "quota_exhausted"
+            } else {
+                "cooldown_429"
+            }
+        } else if let Some(rt) = rt_blocked_info {
+            if let Some(opened) = rt.opened_at_ms {
+                let until_ms = opened.saturating_add(rt.config.cooldown.as_millis());
+                cooldown_until = Some(rfc3339_from_ms(until_ms));
+            }
+            if last_error_code.is_none() && !rt.accounting.last_fault.is_empty() {
+                last_error_code = Some(rt.accounting.last_fault.clone());
+            }
+            if matches!(
+                rt.accounting.last_fault.as_str(),
+                "quota_exhausted" | "daily_limited"
+            ) {
+                "quota_exhausted"
+            } else {
+                "cooldown_429"
+            }
+        } else if !configured {
+            "missing_config"
+        } else if bridge_fresh.is_some_and(|bf| bf.empty_shell_200 || bf.stale) {
+            "empty_shell"
+        } else if rolling.attempts == 0 {
+            // Honest numbers invariant: NEVER report active_verified or 100% when attempts == 0.
+            rolling.ok_rate = None;
+            rolling.p50_ms = None;
+            rolling.p90_ms = None;
+            "configured_untested"
+        } else if rolling.ok_count > 0 {
+            "active_verified"
+        } else {
+            "configured_untested"
+        };
+
+        let qb = quotas.entry(qg.clone()).or_insert_with(|| QuotaBucketStatus {
+            state: "ok".to_string(),
+            cooldown_until: None,
+            attempts_24h: 0,
+            remaining: "unknown".to_string(),
+        });
+        qb.attempts_24h = qb.attempts_24h.saturating_add(rolling.attempts);
+        if matches!(state, "quota_exhausted" | "cooldown_429") {
+            qb.state = state.to_string();
+            if qb.cooldown_until.is_none() {
+                qb.cooldown_until = cooldown_until.clone();
+            }
+        }
+
+        provider_map.insert(
+            pid.clone(),
+            ProviderStatus {
+                id: pid,
+                kind,
+                billing,
+                quota_group: qg,
+                state: state.to_string(),
+                cooldown_until,
+                rolling_24h: rolling,
+                last_ok_at,
+                last_error_code,
+            },
+        );
+    }
+
+    let filter_norm = group_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::channels::normalize_group_id);
+
+    let filtered_groups: Vec<&GroupConfig> = channels_state
+        .config
+        .groups
+        .iter()
+        .filter(|g| filter_norm.as_deref().is_none_or(|f| g.id == f))
+        .collect();
+
+    let mut groups_out = Vec::with_capacity(filtered_groups.len());
+    let mut healthy_groups = 0usize;
+    let mut failover_groups = 0usize;
+    let mut degraded_groups = 0usize;
+    let mut down_groups = 0usize;
+    for grp in filtered_groups {
+        let routing_str = match grp.routing {
+            crate::channels::GroupRouting::Order => "order",
+            crate::channels::GroupRouting::Parallel => "parallel",
+        };
+        let mut members_out = Vec::new();
+        for mem in grp.sorted_members() {
+            let member_state = if mem.disabled {
+                "disabled".to_string()
+            } else {
+                provider_map
+                    .get(&mem.provider_id)
+                    .map(|p| p.state.clone())
+                    .unwrap_or_else(|| "missing_config".to_string())
+            };
+            members_out.push(GroupMemberStatus {
+                provider_id: mem.provider_id.clone(),
+                state: member_state,
+                priority: mem.priority,
+            });
+        }
+        let (gstate, active_primary) = compute_group_state(routing_str, &members_out);
+        match gstate.as_str() {
+            "healthy" => healthy_groups += 1,
+            "failover" => failover_groups += 1,
+            "degraded" => degraded_groups += 1,
+            _ => down_groups += 1,
+        }
+        groups_out.push(GroupStatus {
+            id: grp.id.clone(),
+            name: grp.name.clone(),
+            routing: routing_str.to_string(),
+            state: gstate,
+            active_primary,
+            members: members_out,
+        });
+    }
+
+    let providers_out: Vec<ProviderStatus> = provider_map.into_values().collect();
+    let mut summary = StatusSummary {
+        active_verified: 0,
+        configured_untested: 0,
+        cooldown_429: 0,
+        quota_exhausted: 0,
+        empty_shell: 0,
+        disabled: 0,
+        missing_config: 0,
+        total_providers: providers_out.len(),
+        total_groups: groups_out.len(),
+        healthy_groups,
+        failover_groups,
+        degraded_groups,
+        down_groups,
+        default_paid_locked: channels_state.config.default_paid_locked,
+    };
+    for p in &providers_out {
+        match p.state.as_str() {
+            "active_verified" => summary.active_verified += 1,
+            "configured_untested" => summary.configured_untested += 1,
+            "cooldown_429" => summary.cooldown_429 += 1,
+            "quota_exhausted" => summary.quota_exhausted += 1,
+            "empty_shell" => summary.empty_shell += 1,
+            "disabled" => summary.disabled += 1,
+            _ => summary.missing_config += 1,
+        }
+    }
+
+    let mut remote_upstreams: Vec<String> = crate::profile::resolved_remote_serve_urls_from(profile)
+        .into_iter()
+        .map(|u| masked_remote_endpoint(&u))
+        .collect();
+    for (_id, u) in channels_state.config.remote_wrr_upstreams() {
+        let masked = masked_remote_endpoint(&u);
+        if !remote_upstreams.contains(&masked) {
+            remote_upstreams.push(masked);
+        }
+    }
+    let role = if remote_upstreams.is_empty() {
+        "hub"
+    } else {
+        "edge"
+    };
+    let defuddle_ready = resolve_binary("defuddle").is_some()
+        && std::env::var("WRR_DISABLE_DEFUDDLE").ok().as_deref() != Some("1");
+    let bridge_configured = profile.fetch_bridge.is_some();
+    let bridge_healthy = bridge_configured
+        && !bridge_cat.is_empty()
+        && !freshness
+            .values()
+            .any(|bf| bf.stale || bf.consecutive_empty_200 >= 3);
+
+    let topology = StatusTopology {
+        role: role.to_string(),
+        remote_upstreams,
+        extract_chain: vec![
+            ExtractChainEntry {
+                id: "webxtract".to_string(),
+                ready: wx_ready,
+                version: wx_ver,
+            },
+            ExtractChainEntry {
+                id: "defuddle".to_string(),
+                ready: defuddle_ready,
+                version: None,
+            },
+            ExtractChainEntry {
+                id: "html_parser".to_string(),
+                ready: true,
+                version: Some("builtin".to_string()),
+            },
+        ],
+        bridge: BridgeTopology {
+            configured: bridge_configured,
+            healthy: bridge_healthy,
+            adapters_count: bridge_cat.len(),
+        },
+        ui_capabilities: UiCapabilities {
+            readonly_status_api: true,
+            config_revision_etag: true,
+            admin_api_reserved: "/v1/admin/channels".to_string(),
+            standalone_ui_mount_reserved: "/ui".to_string(),
+        },
+    };
+
+    let stale = channels_state.last_reload_error.is_some() || any_freshness_stale;
+    let is_full = view == StatusView::Full;
+
+    StatusReport {
+        schema_version: "wrr.status.v1".to_string(),
+        produced_at: now_rfc3339(),
+        source: "wrr".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        stale,
+        config_revision: channels_state.config_revision.clone(),
+        config_reload_error: channels_state.last_reload_error.clone(),
+        summary,
+        groups: is_full.then_some(groups_out),
+        providers: is_full.then_some(providers_out),
+        quotas: is_full.then_some(quotas),
+        topology: is_full.then_some(topology),
+    }
+}

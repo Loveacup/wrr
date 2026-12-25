@@ -787,7 +787,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
         assert_eq!(send_raw_http(addr, &request).await.0, expected);
     }
 
-    // Valid Bearer token => 200 OK on /v1/health with version 0.3.0
+    // Valid Bearer token => 200 OK on /v1/health with current package version
     let (st_ok, body_ok) = send_raw_http(
         addr,
         "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer unit-test-bearer-secret\r\nConnection: close\r\n\r\n",
@@ -796,7 +796,7 @@ async fn test_serve_fail_closed_non_loopback_and_loopback_http_roundtrip() {
     assert_eq!(st_ok, 200);
     let health_json: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(health_json["status"], json!("ok"));
-    assert_eq!(health_json["version"], json!("0.3.0"));
+    assert_eq!(health_json["version"], json!(env!("CARGO_PKG_VERSION")));
 
     // POST /v1/open on a temporary local .md file
     let note = tmp.path().join("serve_open_test.md");

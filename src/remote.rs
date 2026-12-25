@@ -505,6 +505,15 @@ impl RemoteHubClient {
             obj.insert("via_remote_hub".to_string(), json!(true));
         }
         opened.metadata = meta;
+        let existing_taint: Vec<String> = opened
+            .metadata
+            .get("restrictions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if !existing_taint.is_empty() {
+            crate::types::apply_open_restrictions(&mut opened, existing_taint);
+        }
         Ok(opened)
     }
 
@@ -633,6 +642,14 @@ pub fn map_remote_query_response_to_evidence(
                 &ev.locator,
                 &ev.metadata,
             );
+            // Preserve Sticky Taint restrictions from remote hub (monotonic union).
+            if let Some(meta_r) = ev.metadata.get("restrictions").and_then(|v| v.as_array()) {
+                let labels: Vec<String> = meta_r
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                crate::types::merge_restrictions(&mut ev.restrictions, labels);
+            }
             ev
         } else {
             let mut ev = EvidenceItem::new(
@@ -681,6 +698,14 @@ pub fn map_remote_query_response_to_evidence(
                 &ev.locator,
                 &ev.metadata,
             );
+            // Preserve Sticky Taint restrictions from remote hub (monotonic union).
+            if let Some(meta_r) = ev.metadata.get("restrictions").and_then(|v| v.as_array()) {
+                let labels: Vec<String> = meta_r
+                    .iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                crate::types::merge_restrictions(&mut ev.restrictions, labels);
+            }
             annotate_remote_hub_meta(&mut ev);
             out.push(ev);
         }

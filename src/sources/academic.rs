@@ -31,16 +31,26 @@ pub struct CitationEdge {
 
 pub struct AcademicAdapter {
     client: reqwest::Client,
+    openalex_base: String,
+    arxiv_base: String,
 }
 
 impl AcademicAdapter {
     pub fn new() -> Self {
+        Self::with_bases("https://api.openalex.org", "https://export.arxiv.org")
+    }
+
+    pub fn with_bases(openalex_base: impl Into<String>, arxiv_base: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(18))
-            .user_agent("wrr-next/0.2 (mailto:research@local)")
+            .user_agent("wrr-next/0.4 (mailto:research@local)")
             .build()
             .unwrap_or_default();
-        Self { client }
+        Self {
+            client,
+            openalex_base: openalex_base.into().trim_end_matches('/').to_string(),
+            arxiv_base: arxiv_base.into().trim_end_matches('/').to_string(),
+        }
     }
 
     pub fn detect_doi(text: &str) -> Option<String> {
@@ -227,7 +237,8 @@ impl AcademicAdapter {
 
     async fn fetch_forward_citations(&self, openalex_short_id: &str) -> Vec<CitationEdge> {
         let url = format!(
-            "https://api.openalex.org/works?filter=cites:{}&sort=cited_by_count:desc&per-page=5",
+            "{}/works?filter=cites:{}&sort=cited_by_count:desc&per-page=5",
+            self.openalex_base,
             openalex_short_id
         );
         let t0 = Instant::now();
@@ -236,7 +247,7 @@ impl AcademicAdapter {
         };
         if resp.status().as_u16() == 429 {
             record_operation(
-                "academic",
+                "openalex",
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
@@ -283,13 +294,14 @@ impl AcademicAdapter {
 
     async fn fetch_openalex_exact_work(&self, locator_or_query: &str) -> Result<Option<Value>> {
         let url = if let Some(wid) = Self::detect_openalex_id(locator_or_query) {
-            format!("https://api.openalex.org/works/{}", wid)
+            format!("{}/works/{}", self.openalex_base, wid)
         } else if let Some(doi) = Self::detect_doi(locator_or_query) {
-            format!("https://api.openalex.org/works/https://doi.org/{}", doi)
+            format!("{}/works/https://doi.org/{}", self.openalex_base, doi)
         } else if let Some(aid) = Self::detect_arxiv_id(locator_or_query) {
             let clean_aid = aid.split('v').next().unwrap_or(&aid);
             format!(
-                "https://api.openalex.org/works/https://doi.org/10.48550/arXiv.{}",
+                "{}/works/https://doi.org/10.48550/arXiv.{}",
+                self.openalex_base,
                 clean_aid
             )
         } else {
@@ -310,7 +322,7 @@ impl AcademicAdapter {
         let status = resp.status().as_u16();
         if status == 429 {
             record_operation(
-                "academic",
+                "openalex",
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
@@ -330,10 +342,18 @@ impl AcademicAdapter {
         }
     }
 
-    async fn search_openalex(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+    pub async fn search_openalex_strict(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EvidenceItem>> {
         // OpenAlex polite pool: one in-flight request per process avoids burst 429s.
-        let _permit = OPENALEX_POLITE_POOL.clone().acquire_owned().await.map_err(|_| anyhow!("OpenAlex polite pool closed"))?;
-        if let Ok(Some(w)) = self.fetch_openalex_exact_work(query).await {
+        let _permit = OPENALEX_POLITE_POOL
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("OpenAlex polite pool closed"))?;
+        if let Some(w) = self.fetch_openalex_exact_work(query).await? {
             let wid = w
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -347,7 +367,8 @@ impl AcademicAdapter {
 
         let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
         let url = format!(
-            "https://api.openalex.org/works?search={}&per-page={}",
+            "{}/works?search={}&per-page={}",
+            self.openalex_base,
             encoded,
             max_results.clamp(1, 5)
         );
@@ -364,14 +385,14 @@ impl AcademicAdapter {
         let resp = resp.expect("OpenAlex bounded retry always records a response");
         if resp.status().as_u16() == 429 {
             record_operation(
-                "academic",
+                "openalex",
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
                 "http_429_rate_limited_after_retry",
-                "OpenAlex search HTTP 429 after bounded retry, returning safe empty degradation",
+                "OpenAlex search HTTP 429 after bounded retry",
             );
-            return Ok(Vec::new());
+            return Err(anyhow!("OpenAlex HTTP 429 rate limited after retry"));
         }
         if !resp.status().is_success() {
             return Ok(Vec::new());
@@ -404,6 +425,14 @@ impl AcademicAdapter {
             }
         }
         Ok(items)
+    }
+
+    async fn search_openalex(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        match self.search_openalex_strict(query, max_results).await {
+            Ok(items) => Ok(items),
+            Err(e) if e.to_string().contains("429") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     async fn fetch_crossref_doi(&self, doi: &str) -> Result<Option<EvidenceItem>> {
@@ -565,13 +594,18 @@ impl AcademicAdapter {
         Ok(Some(item))
     }
 
-    async fn search_arxiv(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+    pub async fn search_arxiv_strict(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EvidenceItem>> {
         let url = if let Some(aid) = Self::detect_arxiv_id(query) {
-            format!("https://export.arxiv.org/api/query?id_list={}", aid)
+            format!("{}/api/query?id_list={}", self.arxiv_base, aid)
         } else {
             let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
             format!(
-                "https://export.arxiv.org/api/query?search_query=all:{}&max_results={}",
+                "{}/api/query?search_query=all:{}&max_results={}",
+                self.arxiv_base,
                 encoded,
                 max_results.clamp(1, 5)
             )
@@ -580,14 +614,14 @@ impl AcademicAdapter {
         let resp = self.client.get(&url).send().await?;
         if resp.status().as_u16() == 429 {
             record_operation(
-                "academic",
+                "arxiv",
                 t0.elapsed().as_millis() as u64,
                 false,
                 FaultClass::UpstreamDegraded,
                 "http_429_rate_limited",
                 "arXiv HTTP 429",
             );
-            return Ok(Vec::new());
+            return Err(anyhow!("arXiv HTTP 429 rate limited"));
         }
         if !resp.status().is_success() {
             return Ok(Vec::new());
@@ -632,6 +666,14 @@ impl AcademicAdapter {
         Ok(items)
     }
 
+    async fn search_arxiv(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        match self.search_arxiv_strict(query, max_results).await {
+            Ok(items) => Ok(items),
+            Err(e) if e.to_string().contains("429") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn resolve_backward_ref_titles(&self, ref_urls: &[String]) -> Vec<(String, String)> {
         let ids: Vec<String> = ref_urls
             .iter()
@@ -643,7 +685,8 @@ impl AcademicAdapter {
         }
         let filter = ids.join("|");
         let url = format!(
-            "https://api.openalex.org/works?filter=openalex_id:{}&per-page=5",
+            "{}/works?filter=openalex_id:{}&per-page=5",
+            self.openalex_base,
             filter
         );
         let Ok(resp) = self.client.get(&url).send().await else {
@@ -927,5 +970,111 @@ impl SourceAdapter for AcademicAdapter {
             updated_at: first.updated_at,
             observed_at: now_rfc3339(),
         })
+    }
+}
+
+/// Physically isolated OpenAlex adapter (`quota_group = "openalex"`).
+/// HTTP 429 on OpenAlex opens ONLY `openalex` / `@quota:openalex` and never affects `arxiv`.
+pub struct OpenAlexAdapter {
+    inner: AcademicAdapter,
+}
+
+impl OpenAlexAdapter {
+    pub fn new() -> Self {
+        Self {
+            inner: AcademicAdapter::new(),
+        }
+    }
+
+    pub fn with_base(openalex_base: impl Into<String>) -> Self {
+        Self {
+            inner: AcademicAdapter::with_bases(openalex_base, "https://export.arxiv.org"),
+        }
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for OpenAlexAdapter {
+    fn id(&self) -> &str {
+        "openalex"
+    }
+
+    fn display_name(&self) -> &str {
+        "OpenAlex (isolated academic bucket)"
+    }
+
+    fn dialect_hint(&self) -> &str {
+        "Scholarly papers, DOI/OpenAlex W-ID resolution, bidirectional citations, retraction flags."
+    }
+
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        let mut items = self.inner.search_openalex_strict(query, max_results).await?;
+        for it in &mut items {
+            it.source = "openalex".to_string();
+        }
+        Ok(items)
+    }
+
+    async fn open(
+        &self,
+        locator: &str,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let mut resp = self.inner.open(locator, line_range).await?;
+        resp.source = "openalex".to_string();
+        Ok(resp)
+    }
+}
+
+/// Physically isolated arXiv adapter (`quota_group = "arxiv"`).
+/// Completely unaffected by OpenAlex HTTP 429 cooldowns.
+pub struct ArxivAdapter {
+    inner: AcademicAdapter,
+}
+
+impl ArxivAdapter {
+    pub fn new() -> Self {
+        Self {
+            inner: AcademicAdapter::new(),
+        }
+    }
+
+    pub fn with_base(arxiv_base: impl Into<String>) -> Self {
+        Self {
+            inner: AcademicAdapter::with_bases("https://api.openalex.org", arxiv_base),
+        }
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for ArxivAdapter {
+    fn id(&self) -> &str {
+        "arxiv"
+    }
+
+    fn display_name(&self) -> &str {
+        "arXiv (isolated academic bucket)"
+    }
+
+    fn dialect_hint(&self) -> &str {
+        "Preprints by arXiv ID or keyword query."
+    }
+
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        let mut items = self.inner.search_arxiv_strict(query, max_results).await?;
+        for it in &mut items {
+            it.source = "arxiv".to_string();
+        }
+        Ok(items)
+    }
+
+    async fn open(
+        &self,
+        locator: &str,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let mut resp = self.inner.open(locator, line_range).await?;
+        resp.source = "arxiv".to_string();
+        Ok(resp)
     }
 }

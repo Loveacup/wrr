@@ -1,0 +1,75 @@
+{
+  "name": "webxtract",
+  "version": "0.0.7",
+  "author": "Tae Kim <https://taekim.dev>",
+  "type": "module",
+  "license": "MIT",
+  "description": "Extract article metadata and choose plain text, Markdown or cleaned HTML with a small local machine learning model.",
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "keywords": [
+    "html",
+    "article-extractor",
+    "readability",
+    "content-extraction",
+    "scraping",
+    "ml",
+    "gbdt",
+    "zero-dependencies",
+    "markdown",
+    "html-to-markdown"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/taehnkim/webxtract.git"
+  },
+  "homepage": "https://webxtract.taekim.dev",
+  "bugs": {
+    "url": "https://github.com/taehnkim/webxtract/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
+      "import": "./dist/index.js"
+    },
+    "./schema.json": "./schema.json",
+    "./batch": {
+      "types": "./dist/batch.d.ts",
+      "import": "./dist/batch.js"
+    }
+  },
+  "files": [
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/browser.js",
+    "dist/batch.js",
+    "dist/batch.d.ts",
+    "schema.json",
+    "THIRD_PARTY_LICENSES.txt",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.js",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run build && npm test",
+    "bench:defuddle": "node scripts/defuddle.mjs"
+  },
+  "devDependencies": {
+    "@gfx/zopfli": "1.0.15",
+    "acorn": "8.19.2",
+    "entities": "7.0.1",
+    "esbuild": "0.25.12",
+    "htmlparser2": "10.1.0",
+    "linkedom": "0.18.13",
+    "marked": "18.4.2"
+  }
+}

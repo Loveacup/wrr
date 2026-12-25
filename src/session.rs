@@ -231,6 +231,56 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// Atomically writes `bytes` to `target` with mode `0o600` on Unix (temp file -> fsync -> rename).
+pub fn atomic_write_bytes_mode_0600(target: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        let fname = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            fname,
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let tmp_path = parent.join(tmp_name);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+            f.write_all(bytes)
+                .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+            f.sync_all()
+                .with_context(|| format!("failed to fsync temp file {}", tmp_path.display()))?;
+        }
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        if let Err(err) = std::fs::rename(&tmp_path, target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to rename {} -> {}",
+                    tmp_path.display(),
+                    target.display()
+                )
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        atomic_write_bytes(target, bytes)
+    }
+}
+
 pub fn cache_root() -> PathBuf {
     resolved_cache_dir()
 }
@@ -420,6 +470,7 @@ impl SessionLedger {
                 if item.relevance_score > existing.relevance_score {
                     existing.relevance_score = item.relevance_score;
                 }
+                crate::types::merge_restrictions(&mut existing.restrictions, item.restrictions);
             } else {
                 self.evidence_items.push(item);
             }
