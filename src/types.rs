@@ -36,13 +36,30 @@ const TRACKING_PARAMS: &[&str] = &[
 /// Sensitive query parameters that MUST NEVER persist into `canonical_url`, `canonical_key`,
 /// `EvidenceItem.locator`, `operations.jsonl`, logs, or `wrr feedback`.
 pub const SENSITIVE_PARAMS: &[&str] = &[
-    "xsec_token",
-    "xsec_source",
+    "key",
+    "api_key",
+    "apikey",
+    "api-key",
     "token",
     "access_token",
+    "refresh_token",
+    "id_token",
+    "secret",
+    "secret_key",
+    "client_secret",
     "sig",
     "signature",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "authorization",
+    "auth_token",
+    "xsec_token",
+    "xsec_source",
     "cookie",
+    "x-api-key",
+    "x-goog-api-key",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

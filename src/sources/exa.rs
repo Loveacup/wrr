@@ -259,7 +259,11 @@ impl SourceAdapter for ExaDirectAdapter {
                 .await
                 .context("Exa direct REST search HTTP request failed")?;
             if !resp.status().is_success() {
-                return Err(anyhow!("Exa HTTP {}", resp.status().as_u16()));
+                let status = resp.status().as_u16();
+                if matches!(status, 402 | 432) {
+                    return Err(anyhow!("Exa HTTP {} quota_exhausted", status));
+                }
+                return Err(anyhow!("Exa HTTP {}", status));
             }
             let body: Value = resp
                 .json()
@@ -296,7 +300,11 @@ impl SourceAdapter for ExaDirectAdapter {
                 .await
                 .context("Exa direct REST contents HTTP request failed")?;
             if !resp.status().is_success() {
-                return Err(anyhow!("Exa /contents HTTP {}", resp.status().as_u16()));
+                let status = resp.status().as_u16();
+                if matches!(status, 402 | 432) {
+                    return Err(anyhow!("Exa /contents HTTP {} quota_exhausted", status));
+                }
+                return Err(anyhow!("Exa /contents HTTP {}", status));
             }
             let body: Value = resp
                 .json()

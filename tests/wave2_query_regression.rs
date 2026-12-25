@@ -215,7 +215,7 @@ fn assert_blocked(report: &QueryResponse) {
 async fn q13_failed_probe_restarts_persisted_cooldown() {
     let (exa, _) = endpoint(200, json!({"results": []})).await;
     for (status, cooldown, fault) in [
-        (432, 300_000, "quota_exhausted"),
+        (432, 21_600_000, "quota_exhausted"),
         (503, 30_000, "upstream_error"),
     ] {
         let cache = tempfile::tempdir().unwrap();
@@ -288,6 +288,15 @@ async fn q13_failed_probe_restarts_persisted_cooldown() {
         save(&map);
         let fourth = fresh().run_query(opts).await.unwrap();
         assert_blocked(&fourth);
+        assert_eq!(fourth.source_metadata["tavily"]["skipped"], json!(true));
+        assert_eq!(
+            fourth.source_metadata["tavily"]["skip_reason"],
+            json!(if status == 432 {
+                "skipped:quota_exhausted"
+            } else {
+                "skipped:breaker_open"
+            })
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(load()["tavily"].accounting.attempts, 2);
     }

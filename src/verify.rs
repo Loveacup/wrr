@@ -18,7 +18,7 @@ use crate::sources::monid::{
 };
 use crate::sources::{classify_open_route_id, SourceAdapter, SourceRegistry};
 use crate::profile::resolved_obsidian_isolation_enabled;
-use crate::telemetry::{classify_error, record_operation, record_operation_to};
+use crate::telemetry::{classify_error, record_operation, record_operation_to, sanitize_error_text};
 use crate::types::{
     canonicalize_locator, strip_sensitive_query, CitationEntry, DeliveryMode, EvidenceItem,
     EvidenceTier, FaultClass, HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth, fnv1a_64,
@@ -35,6 +35,45 @@ use uuid::Uuid;
 /// Upper bound for automatic hop>=2 provider fan-out. Explicit `--sources` remains authoritative.
 pub const MAX_AUTOMATIC_HOP_PROVIDER_FANOUT: usize = 8;
 const MAX_DELTA_RERANK_CANDIDATES: usize = 8;
+
+#[derive(Debug)]
+struct BreakerSkippedError {
+    skip_marker: &'static str,
+    blocked_key: String,
+    runtime: crate::provider::ProviderRuntime,
+    remaining_cooldown_ms: u64,
+}
+
+impl std::fmt::Display for BreakerSkippedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.skip_marker)
+    }
+}
+
+impl std::error::Error for BreakerSkippedError {}
+
+fn build_skipped_source_metadata(
+    skip_marker: &'static str,
+    blocked_key: &str,
+    runtime: &crate::provider::ProviderRuntime,
+    remaining_cooldown_ms: u64,
+    bridge_entry: Option<&Value>,
+) -> Value {
+    let mut meta = json!({
+        "status": skip_marker,
+        "skipped": true,
+        "skip_reason": skip_marker,
+        "breaker_state": runtime.state,
+        "last_fault": runtime.accounting.last_fault,
+        "blocked_by": blocked_key,
+        "cooldown_secs": runtime.config.cooldown.as_secs(),
+        "remaining_cooldown_ms": remaining_cooldown_ms,
+    });
+    if let (Some(obj), Some(entry)) = (meta.as_object_mut(), bridge_entry) {
+        obj.insert("source".to_string(), entry.clone());
+    }
+    meta
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CachedRerank { score: f64, injection_flagged: bool }
@@ -296,6 +335,27 @@ pub struct QueryOptions {
     pub max_hops: usize,
     pub allow_paid_monid: bool,
     pub max_monid_usd: f64,
+}
+
+/// Returns true when 1..=3 distinct non-empty explicit source IDs are requested
+/// and none of them is a `model_search:*` scout (ASCII case-insensitive).
+pub fn is_explicit_fast_sources(explicit: Option<&[String]>) -> bool {
+    let Some(sources) = explicit else {
+        return false;
+    };
+    let mut deduped: HashSet<String> = HashSet::new();
+    for raw in sources {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("model_search:") {
+            return false;
+        }
+        deduped.insert(lower);
+    }
+    (1..=3).contains(&deduped.len())
 }
 
 impl QueryOptions {
@@ -822,7 +882,38 @@ impl ResearchEngine {
         let hub = &self.sources.hub;
         let local = async {
             if !self.sources.admit(id, group) {
-                return Err(anyhow::anyhow!("source '{id}' breaker cooldown active"));
+                self.sources.refresh_runtime_readonly();
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                if let Some((skip_marker, blocked_key, runtime, remaining_cooldown_ms)) =
+                    self.sources.blocked_skip_info(id, group, now_ms)
+                {
+                    return Err(BreakerSkippedError {
+                        skip_marker,
+                        blocked_key,
+                        runtime,
+                        remaining_cooldown_ms,
+                    }
+                    .into());
+                }
+                let runtime = self.sources.runtime_snapshot(id);
+                let skip_marker = if matches!(
+                    runtime.accounting.last_fault.as_str(),
+                    "quota_exhausted" | "daily_limited"
+                ) {
+                    "skipped:quota_exhausted"
+                } else {
+                    "skipped:breaker_open"
+                };
+                return Err(BreakerSkippedError {
+                    skip_marker,
+                    blocked_key: id.to_string(),
+                    runtime,
+                    remaining_cooldown_ms: 0,
+                }
+                .into());
             }
             let started = Instant::now();
             let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
@@ -873,10 +964,12 @@ impl ResearchEngine {
         } else {
             crate::sources::bridge::catalog(&crate::profile::load_profile())?
         };
-        let quick = !opts.deep && opts.judge_mode != JudgeMode::Jev
+        let explicit_fast = is_explicit_fast_sources(opts.explicit_sources.as_deref());
+        let quick = !opts.deep
+            && opts.judge_mode != JudgeMode::Jev
             && (opts.delivery_mode == DeliveryMode::Fast
                 || (opts.delivery_mode == DeliveryMode::Auto
-                    && (!opts.tags.is_empty() || opts.explicit_sources.as_ref().is_some_and(|ids| ids.len() == 1))));
+                    && (!opts.tags.is_empty() || explicit_fast)));
         let mut router = self.router.clone();
         if quick { router.mode = JudgeMode::Heuristic; }
         // Hard-block explicitly requested `disabled_sources` before any routing or network call.
@@ -911,9 +1004,10 @@ impl ResearchEngine {
         let mut source_errors = BTreeMap::new();
         let hub = &self.sources.hub;
         let effective_max_hops = if quick { 1 } else { opts.max_hops.clamp(1, 10) };
-        let source_timeout = match opts.delivery_mode {
-            DeliveryMode::Fast => Duration::from_secs(8),
-            _ => Duration::from_secs(28),
+        let source_timeout = if quick || opts.delivery_mode == DeliveryMode::Fast {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(28)
         };
 
         // Pre-flight HeavyActionGate check
@@ -1338,6 +1432,7 @@ impl ResearchEngine {
                     &mut selected_source_ids,
                 );
             }
+            self.sources.refresh_runtime_readonly();
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1356,6 +1451,31 @@ impl ResearchEngine {
                 selected_source_ids.retain(|id| id != "hithink");
                 if finance && all_descriptors.iter().any(|d| d.id == "hithink" && is_source_healthy(d)) {
                     selected_source_ids.insert(0, "hithink".into());
+                }
+            }
+            if opts.explicit_sources.is_some() {
+                for id in &selected_source_ids {
+                    if !eligible(id) {
+                        continue;
+                    }
+                    let group = bridge.get(id).map(|a| a.entry.group_key());
+                    if let Some((skip_marker, blocked_key, rt, remaining_ms)) =
+                        self.sources.blocked_skip_info(id, group.as_deref(), now_ms)
+                    {
+                        let bridge_entry = bridge
+                            .get(id)
+                            .and_then(|a| serde_json::to_value(&a.entry).ok());
+                        source_metadata.insert(
+                            id.clone(),
+                            build_skipped_source_metadata(
+                                skip_marker,
+                                &blocked_key,
+                                &rt,
+                                remaining_ms,
+                                bridge_entry.as_ref(),
+                            ),
+                        );
+                    }
                 }
             }
             let ready = |id: &str| eligible(id)
@@ -1565,17 +1685,36 @@ impl ResearchEngine {
                         source_metadata.insert(src, meta);
                         hop_raw_items.append(&mut items);
                     }
-                    Err(e) if hub.prefers(&src) && !bridge.contains_key(&src) => return Err(anyhow::anyhow!("{src}: {e}")),
+                    Err(e) if hub.prefers(&src) && !bridge.contains_key(&src) => {
+                        return Err(anyhow::anyhow!("{src}: {}", sanitize_error_text(&e.to_string())));
+                    }
                     Err(e) => {
-                        let (_, reason) = classify_error(&e.to_string());
-                        if let Some(adapter) = bridge.get(&src) {
-                            let state = self.sources.runtime_snapshot(&src);
-                            source_metadata.insert(src.clone(), json!({
-                                "source": adapter.entry, "breaker_state": state.state,
-                                "last_fault": state.accounting.last_fault,
-                            }));
+                        if let Some(skipped) = e.downcast_ref::<BreakerSkippedError>() {
+                            let bridge_entry = bridge
+                                .get(&src)
+                                .and_then(|a| serde_json::to_value(&a.entry).ok());
+                            source_metadata.insert(
+                                src.clone(),
+                                build_skipped_source_metadata(
+                                    skipped.skip_marker,
+                                    &skipped.blocked_key,
+                                    &skipped.runtime,
+                                    skipped.remaining_cooldown_ms,
+                                    bridge_entry.as_ref(),
+                                ),
+                            );
+                            selected_source_ids.retain(|id| id != &src);
+                        } else {
+                            let (_, reason) = classify_error(&e.to_string());
+                            if let Some(adapter) = bridge.get(&src) {
+                                let state = self.sources.runtime_snapshot(&src);
+                                source_metadata.insert(src.clone(), json!({
+                                    "source": adapter.entry, "breaker_state": state.state,
+                                    "last_fault": state.accounting.last_fault,
+                                }));
+                            }
+                            source_errors.insert(src, sanitize_error_text(&reason));
                         }
-                        source_errors.insert(src, reason);
                     }
                 }
             }
@@ -1632,9 +1771,10 @@ impl ResearchEngine {
             primary_trail_leads
                 .sort_by_key(|u| if is_structured_vertical_locator(u) { 0 } else { 1 });
 
-            let max_fetches = match opts.delivery_mode {
-                DeliveryMode::Fast => 2,
-                _ => 5,
+            let max_fetches = if quick || opts.delivery_mode == DeliveryMode::Fast {
+                2
+            } else {
+                5
             };
             let mut to_open_urls: Vec<(String, String)> = scout_lead_urls
                 .into_iter()
@@ -2156,12 +2296,21 @@ impl ResearchEngine {
             .filter(|i| i.tier == EvidenceTier::Primary && !i.injection_flagged)
             .map(|i| i.relevance_score)
             .fold(0.0_f64, f64::max);
-        let final_sufficient = resolve_final_sufficiency(
+        let mut final_sufficient = resolve_final_sufficiency(
             &last_judge_backend,
             last_sufficient,
             primary_families,
             top_primary_score,
         );
+        if opts.explicit_sources.is_some()
+            && primary_families == 0
+            && !source_metadata.is_empty()
+            && source_metadata
+                .values()
+                .all(|m| m.get("skipped").and_then(|v| v.as_bool()) == Some(true))
+        {
+            final_sufficient = false;
+        }
         let scout_lead_count = ledger
             .evidence_items
             .iter()

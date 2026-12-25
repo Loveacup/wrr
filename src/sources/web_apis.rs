@@ -11,6 +11,26 @@ pub const DEFAULT_TAVILY_API_BASE: &str = "https://api.tavily.com";
 pub const DEFAULT_BRAVE_API_BASE: &str = "https://api.search.brave.com";
 pub const DEFAULT_BOCHA_API_BASE: &str = "https://api.bochaai.com";
 
+fn is_quota_exhausted_response(status: u16, body: &str) -> bool {
+    if matches!(status, 402 | 432) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    [
+        "quota_exhausted",
+        "quota exhausted",
+        "payment required",
+        "credit limit",
+        "credits exhausted",
+        "usage limit exceeded",
+        "monthly quota",
+        "insufficient credits",
+        "insufficient balance",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub struct TavilyAdapter {
     secrets: SecretStore,
     client: reqwest::Client,
@@ -137,12 +157,8 @@ impl SourceAdapter for TavilyAdapter {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            let lower = body.to_ascii_lowercase();
-            if status == 432
-                || lower.contains("quota_exhausted")
-                || lower.contains("quota exhausted")
-            {
-                return Err(anyhow!("Tavily quota exhausted"));
+            if is_quota_exhausted_response(status, &body) {
+                return Err(anyhow!("Tavily HTTP {} quota_exhausted", status));
             }
             return Err(anyhow!("Tavily HTTP {}", status));
         }
@@ -276,7 +292,12 @@ impl SourceAdapter for BraveAdapter {
             .await
             .context("Brave Search HTTP request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Brave Search HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if is_quota_exhausted_response(status, &body) {
+                return Err(anyhow!("Brave Search HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("Brave Search HTTP {}", status));
         }
         let body: Value = resp.json().await.context("invalid JSON from Brave Search")?;
         Ok(Self::parse_response(&body, max_results))
@@ -405,7 +426,12 @@ impl SourceAdapter for BochaAdapter {
             .await
             .context("Bocha web-search HTTP request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Bocha HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if is_quota_exhausted_response(status, &body) {
+                return Err(anyhow!("Bocha HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("Bocha HTTP {}", status));
         }
         let body: Value = resp.json().await.context("invalid JSON from Bocha")?;
         Ok(Self::parse_response(&body, max_results))

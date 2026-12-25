@@ -216,7 +216,11 @@ impl SourceAdapter for GeminiSearchScout {
             .await
             .context("Gemini grounding request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Gemini grounding HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            if matches!(status, 402 | 432) {
+                return Err(anyhow!("Gemini grounding HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("Gemini grounding HTTP {}", status));
         }
         let body: Value = resp.json().await?;
         let cand = body
@@ -309,7 +313,11 @@ impl SourceAdapter for GptSearchScout {
             .await
             .context("GPT web_search request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("GPT web_search HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            if matches!(status, 402 | 432) {
+                return Err(anyhow!("GPT web_search HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("GPT web_search HTTP {}", status));
         }
         let body: Value = resp.json().await?;
         let mut text_parts = Vec::new();
@@ -588,10 +596,11 @@ impl SourceAdapter for DeepSeekScout {
                     .await
                     .context("DeepSeek custom fallback chat/completions failed")?;
                 if !fb_resp.status().is_success() {
-                    return Err(anyhow!(
-                        "DeepSeek fallback HTTP {}",
-                        fb_resp.status().as_u16()
-                    ));
+                    let status = fb_resp.status().as_u16();
+                    if matches!(status, 402 | 432) {
+                        return Err(anyhow!("DeepSeek fallback HTTP {} quota_exhausted", status));
+                    }
+                    return Err(anyhow!("DeepSeek fallback HTTP {}", status));
                 }
                 let body: Value = fb_resp.json().await?;
                 let text = body
@@ -610,7 +619,11 @@ impl SourceAdapter for DeepSeekScout {
         }
 
         if !resp.status().is_success() {
-            return Err(anyhow!("DeepSeek HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            if matches!(status, 402 | 432) {
+                return Err(anyhow!("DeepSeek HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("DeepSeek HTTP {}", status));
         }
         let body: Value = resp
             .json()
@@ -1012,7 +1025,11 @@ impl GrokScout {
             .await
             .context("Grok xAI responses request failed")?;
         if !resp.status().is_success() {
-            return Err(anyhow!("Grok xAI HTTP {}", resp.status().as_u16()));
+            let status = resp.status().as_u16();
+            if matches!(status, 402 | 432) {
+                return Err(anyhow!("Grok xAI HTTP {} quota_exhausted", status));
+            }
+            return Err(anyhow!("Grok xAI HTTP {}", status));
         }
         let body: Value = resp.json().await.context("invalid JSON from xAI")?;
         Ok(Self::parse_xai_responses_output(query, XAI_GROK_MODEL, &body))
@@ -1076,6 +1093,8 @@ impl GrokScout {
                     {
                         last_err = anyhow!("Grok relay HTTP {}", status.as_u16());
                         continue;
+                    } else if matches!(status.as_u16(), 402 | 432) {
+                        return Err(anyhow!("Grok relay HTTP {} quota_exhausted", status.as_u16()));
                     } else {
                         return Err(anyhow!("Grok relay HTTP {}", status.as_u16()));
                     }

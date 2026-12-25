@@ -1,5 +1,5 @@
 use crate::profile::{
-    expand_tilde, load_profile, parse_op_secret_ref, resolve_binary_or_name,
+    expand_tilde, load_profile, parse_op_secret_ref, resolve_binary, resolve_binary_or_name,
     resolved_env_file_path, resolved_local_judge_api_key_envs, resolved_op_env_path,
     resolved_sops_bundle_path, user_home_dir, ProfileConfig,
 };
@@ -121,11 +121,25 @@ fn strict_managed_field_value(
 impl SecretStore {
     pub(crate) fn offline() -> Self {
         Self { inner: Arc::new(SecretStoreInner {
-            offline: true, sops_loaded: RwLock::new(true), ..Default::default()
+            offline: true, sops_loaded: RwLock::new(false), ..Default::default()
         }) }
     }
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct an isolated offline `SecretStore` bound strictly to `profile` (no process env,
+    /// zero 1Password CLI/SA calls, local age-only SOPS decryption permitted when prerequisites exist).
+    pub fn with_profile_isolated_offline(profile: ProfileConfig) -> Self {
+        Self {
+            inner: Arc::new(SecretStoreInner {
+                profile_override: Some(profile),
+                ignore_process_env: true,
+                offline: true,
+                sops_loaded: RwLock::new(false),
+                ..Default::default()
+            }),
+        }
     }
 
     /// Construct a `SecretStore` bound to an explicit `ProfileConfig` (falling back to process env first).
@@ -275,11 +289,39 @@ impl SecretStore {
         )
     }
 
+    fn bundle_allows_offline_age_decrypt(bundle: &Path) -> bool {
+        let Ok(raw) = std::fs::read_to_string(bundle) else {
+            return false;
+        };
+        let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&raw)
+        else {
+            return false;
+        };
+        let Some(serde_json::Value::Object(sops)) = root.get("sops") else {
+            return false;
+        };
+        let has_age = sops
+            .get("age")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        if !has_age {
+            return false;
+        }
+        for remote_key in ["kms", "gcp_kms", "azure_kv", "hc_vault"] {
+            match sops.get(remote_key) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Array(arr)) if arr.is_empty() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     async fn ensure_sops(&self) -> Result<()> {
         let mut loaded = self.inner.sops_loaded.write().await;
         if !*loaded {
             for bundle in self.bundles().filter(|p| p.is_file()) {
-                self.load_bundle(bundle).await?;
+                let _ = self.load_bundle(bundle).await;
             }
             *loaded = true;
         }
@@ -287,22 +329,53 @@ impl SecretStore {
     }
 
     async fn load_bundle(&self, bundle: PathBuf) -> Result<()> {
-        let sops_bin = resolve_binary_or_name("sops");
-        let mut cmd = Command::new(&sops_bin);
-        sanitize_child_env(&mut cmd);
         let default_age = user_home_dir().map(|h| {
             h.join(".config")
                 .join("sops")
                 .join("age")
                 .join("keys.txt")
         });
-        if let Some(v) = std::env::var("SOPS_AGE_KEY")
+        let env_age_key = std::env::var("SOPS_AGE_KEY")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-        {
+            .filter(|s| !s.trim().is_empty());
+        let env_age_key_file = std::env::var("SOPS_AGE_KEY_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let sops_bin = if self.inner.offline {
+            let Some(bin) = resolve_binary("sops") else {
+                return Ok(());
+            };
+            let has_local_age_key = env_age_key.is_some()
+                || env_age_key_file.as_deref().is_some_and(|p| {
+                    Path::new(p).is_file() || expand_tilde(p).is_file()
+                })
+                || (env_age_key_file.is_none()
+                    && default_age.as_ref().is_some_and(|p| p.is_file()));
+            if !has_local_age_key || !Self::bundle_allows_offline_age_decrypt(&bundle) {
+                return Ok(());
+            }
+            bin.to_string_lossy().to_string()
+        } else {
+            resolve_binary_or_name("sops")
+        };
+
+        let mut cmd = Command::new(&sops_bin);
+        cmd.kill_on_drop(true);
+        sanitize_child_env(&mut cmd);
+        for proxy_var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy_var);
+        }
+        if let Some(v) = env_age_key {
             cmd.env("SOPS_AGE_KEY", v);
         }
-        if let Some(v) = std::env::var("SOPS_AGE_KEY_FILE").ok().filter(|s| !s.trim().is_empty()) {
+        if let Some(v) = env_age_key_file {
             cmd.env("SOPS_AGE_KEY_FILE", v);
         } else if let Some(ref p) = default_age {
             if p.is_file() {
@@ -312,7 +385,10 @@ impl SecretStore {
         cmd.args(["--decrypt", "--output-type", "json"])
             .arg(&bundle);
 
-        let output = cmd.output().await.context("failed to execute sops")?;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+            .await
+            .map_err(|_| anyhow!("sops decrypt timed out"))?
+            .context("failed to execute sops")?;
         if output.status.success() {
             if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&output.stdout) {
                 let mut map = self.inner.sops_map.write().await;
@@ -449,6 +525,7 @@ impl SecretStore {
         vault: &str,
         item_id: &str,
     ) -> Result<Vec<serde_json::Value>> {
+        anyhow::ensure!(!self.inner.offline, "offline configuration only");
         if let Some((vault_override, item_override, fields)) = self.inner.op_item_override.clone()
         {
             if vault_override == vault && item_override == item_id {
@@ -846,12 +923,31 @@ impl SecretStore {
         false
     }
 
-    /// Defense-in-depth redaction so no cached secret ever leaks into errors or JSON output.
+    /// Defense-in-depth redaction so no cached or SOPS-decrypted secret ever leaks into errors or JSON output.
+    /// Secrets are deduplicated and replaced longest-first so shorter prefixes leave no trailing fragments.
     pub async fn redact(&self, input: &str) -> String {
         let mut out = input.to_string();
-        let cache = self.inner.cache.read().await;
-        for val in cache.values() {
-            if val.len() >= 8 && out.contains(val.as_str()) {
+        let mut unique: HashSet<String> = HashSet::new();
+        {
+            let cache = self.inner.cache.read().await;
+            for val in cache.values() {
+                if val.len() >= 8 {
+                    unique.insert(val.clone());
+                }
+            }
+        }
+        {
+            let smap = self.inner.sops_map.read().await;
+            for val in smap.values() {
+                if val.len() >= 8 {
+                    unique.insert(val.clone());
+                }
+            }
+        }
+        let mut secrets: Vec<String> = unique.into_iter().collect();
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for val in secrets {
+            if out.contains(val.as_str()) {
                 out = out.replace(val.as_str(), "<REDACTED>");
             }
         }

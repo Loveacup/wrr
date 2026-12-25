@@ -31,8 +31,8 @@ impl CaptchaRequiredError {
             "status": "error",
             "code": "captcha_required",
             "wall_kind": self.wall_kind,
-            "url": self.url,
-            "message": self.to_string(),
+            "url": crate::telemetry::sanitize_error_text(&self.url),
+            "message": crate::telemetry::sanitize_error_text(&self.to_string()),
         })
     }
 }

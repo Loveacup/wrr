@@ -444,6 +444,54 @@ impl SourceRegistry {
         self.runtime_path.read().ok().and_then(|p| p.clone())
     }
 
+    pub(crate) fn refresh_runtime_readonly(&self) {
+        if let Some(path) = self.runtime_file() {
+            let loaded = Self::load_runtime_locked(&path);
+            if let Ok(mut guard) = self.runtime.write() {
+                *guard = loaded;
+            }
+        }
+    }
+
+    pub(crate) fn blocked_skip_info(
+        &self,
+        id: &str,
+        group: Option<&str>,
+        now_ms: u128,
+    ) -> Option<(&'static str, String, ProviderRuntime, u64)> {
+        use crate::provider::BreakerState;
+        for key in std::iter::once(id).chain(group) {
+            let rt = self.runtime_snapshot(key);
+            if rt.is_breaker_blocking_now(now_ms) {
+                let skip_marker = if matches!(
+                    rt.accounting.last_fault.as_str(),
+                    "quota_exhausted" | "daily_limited"
+                ) {
+                    "skipped:quota_exhausted"
+                } else {
+                    "skipped:breaker_open"
+                };
+                let remaining_ms = match rt.state {
+                    BreakerState::HalfOpen => rt
+                        .opened_at_ms
+                        .map(|t| t.saturating_add(30_000).saturating_sub(now_ms))
+                        .unwrap_or(0),
+                    BreakerState::Open => rt
+                        .opened_at_ms
+                        .map(|t| {
+                            t.saturating_add(rt.config.cooldown.as_millis())
+                                .saturating_sub(now_ms)
+                        })
+                        .unwrap_or(0),
+                    BreakerState::Closed => 0,
+                }
+                .min(u64::MAX as u128) as u64;
+                return Some((skip_marker, key.to_string(), rt, remaining_ms));
+            }
+        }
+        None
+    }
+
     pub(crate) fn breaker_config(id: &str, fault: &str) -> crate::provider::BreakerConfig {
         if id == "hithink" && matches!(fault, "daily_limited" | "rate_limited") {
             crate::provider::BreakerConfig {
@@ -458,7 +506,7 @@ impl SourceRegistry {
         } else if fault == "quota_exhausted" {
             crate::provider::BreakerConfig {
                 failure_threshold: 1,
-                cooldown: std::time::Duration::from_secs(300),
+                cooldown: std::time::Duration::from_secs(21600),
             }
         } else {
             crate::provider::BreakerConfig::default()
@@ -1921,7 +1969,7 @@ mod tests {
         assert_eq!(ordinary.accounting.attempts, 7);
         let quota = &loaded["tavily"];
         assert_eq!(quota.config.failure_threshold, 1);
-        assert_eq!(quota.config.cooldown, std::time::Duration::from_secs(300));
+        assert_eq!(quota.config.cooldown, std::time::Duration::from_secs(21600));
         assert_eq!(quota.consecutive_failures, 1);
         assert_eq!(quota.opened_at_ms, Some(5678));
         assert_eq!(quota.accounting.attempts, 3);
@@ -2240,5 +2288,65 @@ mod runtime_tests {
         assert!(registry.admit("tavily", None));
         assert!(!registry.admit("tavily", None));
         assert_eq!(registry.runtime_snapshot("tavily").state, crate::provider::BreakerState::HalfOpen);
+    }
+
+    #[test]
+    fn blocked_skip_info_classifies_quota_daily_timeout_half_open_and_group() {
+        let dir = tempdir().unwrap();
+        let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        registry.set_cache_dir(dir.path().to_path_buf());
+        let file = dir.path().join("provider_runtime.json");
+        let now = 100_000u128;
+
+        let mut quota = crate::provider::ProviderRuntime::default();
+        quota.state = crate::provider::BreakerState::Open;
+        quota.opened_at_ms = Some(90_000);
+        quota.accounting.last_fault = "quota_exhausted".into();
+
+        let mut daily = crate::provider::ProviderRuntime::default();
+        daily.state = crate::provider::BreakerState::Open;
+        daily.opened_at_ms = None;
+        daily.accounting.last_fault = "daily_limited".into();
+
+        let mut timeout = crate::provider::ProviderRuntime::default();
+        timeout.state = crate::provider::BreakerState::Open;
+        timeout.opened_at_ms = Some(95_000);
+        timeout.accounting.last_fault = "timeout".into();
+
+        let mut half = crate::provider::ProviderRuntime::default();
+        half.state = crate::provider::BreakerState::HalfOpen;
+        half.opened_at_ms = Some(85_000);
+        half.accounting.last_fault = "upstream_error".into();
+
+        let map = HashMap::from([
+            ("tavily".to_string(), quota),
+            ("hithink".to_string(), daily),
+            ("exa".to_string(), timeout),
+            ("@quota:pool".to_string(), half),
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&map).unwrap()).unwrap();
+        registry.refresh_runtime_readonly();
+
+        let (m, k, _, rem) = registry.blocked_skip_info("tavily", None, now).unwrap();
+        assert_eq!(m, "skipped:quota_exhausted");
+        assert_eq!(k, "tavily");
+        assert_eq!(rem, 21_590_000);
+
+        let (m, k, _, rem) = registry.blocked_skip_info("hithink", None, now).unwrap();
+        assert_eq!(m, "skipped:quota_exhausted");
+        assert_eq!(k, "hithink");
+        assert_eq!(rem, 0);
+
+        let (m, k, _, rem) = registry.blocked_skip_info("exa", None, now).unwrap();
+        assert_eq!(m, "skipped:breaker_open");
+        assert_eq!(k, "exa");
+        assert_eq!(rem, 25_000);
+
+        let (m, k, _, rem) = registry
+            .blocked_skip_info("bridge:a", Some("@quota:pool"), now)
+            .unwrap();
+        assert_eq!(m, "skipped:breaker_open");
+        assert_eq!(k, "@quota:pool");
+        assert_eq!(rem, 15_000);
     }
 }

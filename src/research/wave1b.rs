@@ -401,7 +401,7 @@ fn w1b_11_readonly_health() -> Result<()> {
     assert!(entries[0].slow_demoted);
     assert_eq!(entries[0].p90_latency_ms, 9100);
     assert!(entries[1].exploration_candidate);
-    assert!(catalog(&profile, dir, None, false, 300010)[2].half_open_probe_due);
+    assert!(catalog(&profile, dir, None, false, 21_600_010)[2].half_open_probe_due);
     assert_eq!(path.metadata()?.modified()?, mtime);
     assert_eq!(fs::read(&path)?, bytes);
     assert_eq!(fs::read_dir(dir)?.count(), 2);

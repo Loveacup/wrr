@@ -309,6 +309,17 @@ pub fn classify_provider_fault(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
     if lower.contains("quota_exhausted")
         || lower.contains("quota exhausted")
+        || lower.contains("http 402")
+        || lower.contains("status 402")
+        || lower.contains("http 432")
+        || lower.contains("status 432")
+        || lower.contains("payment required")
+        || lower.contains("credit limit")
+        || lower.contains("credits exhausted")
+        || lower.contains("usage limit exceeded")
+        || lower.contains("monthly quota")
+        || lower.contains("insufficient credits")
+        || lower.contains("insufficient balance")
         || (lower.contains("432") && lower.contains("quota"))
     {
         "quota_exhausted"
@@ -321,6 +332,7 @@ pub fn classify_provider_fault(message: &str) -> &'static str {
     } else if lower.contains("429")
         || lower.contains("rate limited")
         || lower.contains("rate_limit")
+        || lower.contains("too many requests")
     {
         "rate_limited"
     } else if lower.contains("404") && lower.contains("nothing was found") {

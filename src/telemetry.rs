@@ -22,10 +22,17 @@ pub fn operations_log_path() -> PathBuf {
     cache_root().join("operations.jsonl")
 }
 
+/// Unified error/log desensitization scrubber backed by `sanitize_feedback_text`.
+pub fn sanitize_error_text(input: &str) -> String {
+    sanitize_feedback_text(input)
+}
+
 /// Strict desensitization scrubber used by both `.cache/operations.jsonl` and `wrr feedback`.
-/// Redacts API keys, Bearer headers, 1Password references/IDs, user/volume paths, LAN IPs,
-/// and Obsidian `.md` vault file names so zero secrets or private info ever leak.
+/// Redacts API keys, Bearer headers, URL credentials/sensitive query+fragment params,
+/// 1Password references/IDs, user/volume paths, LAN IPs, and Obsidian `.md` vault file names
+/// so zero secrets or private info ever leak.
 pub fn sanitize_feedback_text(input: &str) -> String {
+    static RE_URL_CREDS: OnceLock<Regex> = OnceLock::new();
     static RE_AUTH_BEARER: OnceLock<Regex> = OnceLock::new();
     static RE_BEARER: OnceLock<Regex> = OnceLock::new();
     static RE_SK: OnceLock<Regex> = OnceLock::new();
@@ -43,10 +50,13 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     static RE_MD_FILE: OnceLock<Regex> = OnceLock::new();
     static RE_MONID: OnceLock<Regex> = OnceLock::new();
     static RE_SENSITIVE_PARAM: OnceLock<Regex> = OnceLock::new();
-    static RE_XSEC_KV: OnceLock<Regex> = OnceLock::new();
 
-    let re_auth_bearer = RE_AUTH_BEARER
-        .get_or_init(|| Regex::new(r"(?i)Authorization\s*:\s*Bearer\s+[^\s,;'\x22]+").unwrap());
+    let re_url_creds = RE_URL_CREDS.get_or_init(|| {
+        Regex::new(r#"(?i)(https?://)[^\s/:@'"\x22,;)]+:[^\s/@'"\x22,;)]+@"#).unwrap()
+    });
+    let re_auth_bearer = RE_AUTH_BEARER.get_or_init(|| {
+        Regex::new(r"(?i)Authorization\s*:\s*(?:Bearer|Basic|Token)\s+[^\s,;'\x22]+").unwrap()
+    });
     let re_bearer =
         RE_BEARER.get_or_init(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{6,}").unwrap());
     let re_sk = RE_SK.get_or_init(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{8,}\b").unwrap());
@@ -61,9 +71,17 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     let re_op_uri = RE_OP_URI.get_or_init(|| Regex::new(r#"\bop:[\\/]{2}[^\s'"`,;)]+"#).unwrap());
     let re_op_id_kv = RE_OP_ID_KV
         .get_or_init(|| Regex::new(r"(?i)\b(item|item_id|vault_item)\s*[=:]\s*[a-z2-7]{26}\b").unwrap());
+    let re_sensitive_param = RE_SENSITIVE_PARAM.get_or_init(|| {
+        Regex::new(
+            r#"(?i)([?&#])(x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|xsec_token|xsec_source|secret[_-]?key|client_secret|authorization|signature|password|passwd|secret|token|cookie|auth|sig|pwd|key)=[^&#\s'"\x22,;)]+"#,
+        )
+        .unwrap()
+    });
     let re_kv_secret = RE_KV_SECRET.get_or_init(|| {
-        Regex::new(r"(?i)\b(api[_-]?key|access[_-]?token|secret[_-]?key|x-goog-api-key)\s*[=:]\s*[^\s,;'\x22]+")
-            .unwrap()
+        Regex::new(
+            r#"(?i)\b(x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|xsec_token|xsec_source|secret[_-]?key|client_secret|authorization|signature|password|passwd|secret|token|cookie|auth|sig|pwd|key)\s*[=:]\s*[^\s&#'"\x22,;)]+"#,
+        )
+        .unwrap()
     });
     let re_users = RE_USERS_PATH.get_or_init(|| {
         Regex::new(r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)").unwrap()
@@ -75,14 +93,9 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     });
     let re_md_file = RE_MD_FILE.get_or_init(|| Regex::new(r"[^\s/\\'\x22]+\.md\b").unwrap());
     let re_monid = RE_MONID.get_or_init(|| Regex::new(r"\bmonid_[A-Za-z0-9_-]{8,}\b").unwrap());
-    let re_sensitive_param = RE_SENSITIVE_PARAM.get_or_init(|| {
-        Regex::new(r#"(?i)([?&])(xsec_token|xsec_source|access_token|token|sig|signature|cookie)=[^&\s'"\x22,;)]+"#).unwrap()
-    });
-    let re_xsec_kv = RE_XSEC_KV.get_or_init(|| {
-        Regex::new(r#"(?i)\b(xsec_token|xsec_source)\s*[=:]\s*[^\s&'"\x22,;)]+"#).unwrap()
-    });
 
-    let s = re_auth_bearer.replace_all(input, "Authorization: Bearer <REDACTED>");
+    let s = re_url_creds.replace_all(input, "${1}<REDACTED>@");
+    let s = re_auth_bearer.replace_all(&s, "Authorization: <REDACTED>");
     let s = re_bearer.replace_all(&s, "Bearer <REDACTED>");
     let s = re_sk.replace_all(&s, "<REDACTED_KEY>");
     let s = re_gh.replace_all(&s, "<REDACTED_GH_TOKEN>");
@@ -92,14 +105,13 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     let s = re_ops.replace_all(&s, "<REDACTED_OP_TOKEN>");
     let s = re_op_uri.replace_all(&s, "<REDACTED_1P_REF>");
     let s = re_op_id_kv.replace_all(&s, "$1=<REDACTED_OP_ID>");
+    let s = re_sensitive_param.replace_all(&s, "$1$2=<REDACTED>");
     let s = re_kv_secret.replace_all(&s, "$1=<REDACTED>");
     let s = re_users.replace_all(&s, "<HOME>");
     let s = re_volumes.replace_all(&s, "<VOLUME>");
     let s = re_lan_ip.replace_all(&s, "<LAN_IP>");
     let s = re_md_file.replace_all(&s, "<NOTE.md>");
     let s = re_monid.replace_all(&s, "<REDACTED_MONID_KEY>");
-    let s = re_sensitive_param.replace_all(&s, "$1$2=<REDACTED>");
-    let s = re_xsec_kv.replace_all(&s, "$1=<REDACTED>");
     s.into_owned()
 }
 
@@ -114,10 +126,20 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     if low.contains("missing_config") || low.contains("missing ") || low.contains("not installed") {
         return (FaultClass::MissingConfig, "missing_config".to_string());
     }
+    if low.contains("skipped:quota_exhausted") {
+        return (FaultClass::UpstreamDegraded, "skipped:quota_exhausted".to_string());
+    }
+    if low.contains("skipped:breaker_open") {
+        return (FaultClass::UpstreamDegraded, "skipped:breaker_open".to_string());
+    }
     if low.contains("429") || low.contains("rate limit") || low.contains("too many requests") {
         return (FaultClass::UpstreamDegraded, "http_429_rate_limited".to_string());
     }
-    if low.contains("quota_exhausted") {
+    if low.contains("quota_exhausted")
+        || low.contains("quota exhausted")
+        || low.contains("http 402")
+        || low.contains("http 432")
+    {
         return (FaultClass::UpstreamDegraded, "quota_exhausted".to_string());
     }
     if low.starts_with("bridge ") || low.starts_with("invalid bridge ") {
@@ -177,7 +199,7 @@ pub fn record_operation_to(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let clean_summary: String = sanitize_feedback_text(raw_error_summary)
+    let clean_summary: String = sanitize_error_text(raw_error_summary)
         .chars()
         .take(240)
         .collect();

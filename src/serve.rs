@@ -19,6 +19,10 @@ use tokio::sync::Semaphore;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_CONCURRENT_REQUESTS: usize = 16;
 
+fn error_json(msg: impl AsRef<str>) -> Value {
+    json!({"error": crate::telemetry::sanitize_error_text(msg.as_ref())})
+}
+
 /// Fail-closed bind security gate: non-loopback addresses MUST have a non-empty `WRR_SERVE_TOKEN`.
 pub fn validate_serve_bind(addr: SocketAddr, token: Option<&str>) -> Result<()> {
     let has_token = token.map(|t| !t.trim().is_empty()).unwrap_or(false);
@@ -212,7 +216,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else {
                 (400, "Bad Request")
             };
-            audit.respond(&mut stream, code.0, code.1, &json!({"error": e.to_string()}))
+            audit.respond(&mut stream, code.0, code.1, &error_json(e.to_string()))
                 .await?;
             drop(permit);
             return Ok(());
@@ -279,7 +283,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 .any(|kv| kv == "live=1" || kv == "live=true");
             match run_local_doctor(live).await {
                 Ok(rep) => (200, "OK", serde_json::to_value(&rep).unwrap_or_default()),
-                Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
+                Err(e) => (500, "Internal Server Error", error_json(e.to_string())),
             }
         }
         ("POST", "/v1/hithink") => {
@@ -294,7 +298,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             } else if let Ok(payload) = serde_json::from_slice::<Payload>(&req.body) {
                 match bridge::local(state.engine.secrets(), &payload.args).await {
                     Ok(value) => (200, "OK", value),
-                    Err(e) => (400, "Bad Request", json!({"error":e.to_string()})),
+                    Err(e) => (400, "Bad Request", error_json(e.to_string())),
                 }
             } else {
                 (400, "Bad Request", json!({"error":"invalid hithink payload"}))
@@ -310,7 +314,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 &mut stream,
                                 400,
                                 "Bad Request",
-                                &json!({"error": e.to_string()}),
+                                &error_json(e.to_string()),
                             )
                             .await?;
                             drop(permit);
@@ -339,7 +343,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                         if let Some(ce) = e.downcast_ref::<CaptchaRequiredError>() {
                             (422, "Unprocessable Entity", ce.to_error_json())
                         } else {
-                            (422, "Unprocessable Entity", json!({"error": e.to_string()}))
+                            (422, "Unprocessable Entity", error_json(e.to_string()))
                         }
                     }
                 }
@@ -347,7 +351,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
             Err(e) => (
                 400,
                 "Bad Request",
-                json!({"error": format!("invalid JSON body: {}", e)}),
+                error_json(format!("invalid JSON body: {}", e)),
             ),
         },
         ("POST", "/v1/query" | "/v1/query-direct-v1") => match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
@@ -395,13 +399,13 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     Err(e) if e.is::<crate::decision::DirectDenied>() =>
                         (403, "Forbidden", json!({"error":"direct_access_denied"})),
                     Ok(resp) => (200, "OK", serde_json::to_value(&resp).unwrap_or_default()),
-                    Err(e) => (500, "Internal Server Error", json!({"error": e.to_string()})),
+                    Err(e) => (500, "Internal Server Error", error_json(e.to_string())),
                 } }
             }
             Err(e) => (
                 400,
                 "Bad Request",
-                json!({"error": format!("invalid JSON body: {}", e)}),
+                error_json(format!("invalid JSON body: {}", e)),
             ),
         },
         _ => (404, "Not Found", json!({"error": "endpoint not found"})),

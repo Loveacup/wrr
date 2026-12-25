@@ -166,7 +166,7 @@ impl SourceAdapter for Adapter {
         match response.status().as_u16() {
             200 => (),
             429 => anyhow::bail!("bridge HTTP 429"),
-            432 => anyhow::bail!("bridge quota_exhausted"),
+            402 | 432 => anyhow::bail!("bridge quota_exhausted"),
             _ => anyhow::bail!("bridge upstream error"),
         }
         let mut bytes = Vec::new();

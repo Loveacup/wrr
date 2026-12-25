@@ -313,7 +313,7 @@ async fn doctor_with_hub(live: bool, secrets: SecretStore, hub: RemoteHubClient)
     let json = serde_json::to_string_pretty(&report)?;
     let safe_json = secrets.redact(&json).await;
     let _ = atomic_write_bytes(&cache_path, safe_json.as_bytes());
-    Ok(report)
+    Ok(serde_json::from_str(&safe_json).unwrap_or(report))
 }
 
 async fn probe_jev(live: bool) -> ChannelHealth {
