@@ -1,0 +1,308 @@
+#!/bin/bash
+# Daily public-only WRR research entry. Wraps `wrr research` with the
+# authorization limits (budget <= 12 actions) without altering the grant or
+# reading credentials. Fails closed on missing inputs.
+#
+# Limits:
+#   * per-command wall clock: 900 s (timeout)
+#   * cumulative per-question deadline: 900 s from `start`, tracked in
+#     $WRR_CACHE_DIR/daily-deadlines/<session-id> for search/read/resume/answer
+#     actions. status/cite/audit/cancel are readback/stop commands and are not
+#     blocked by the wrapper deadline; the candidate still enforces grant
+#     validity/revocation for status/cite/audit and supports cancel without
+#     loading the grant.
+set -euo pipefail
+
+MAX_ACTIONS=12
+MAX_SECONDS=900
+TIMEOUT_SECONDS="${WRR_DAILY_TIMEOUT_SECONDS:-$MAX_SECONDS}"
+if ! [[ "$TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [ "$TIMEOUT_SECONDS" -lt 1 ] || [ "$TIMEOUT_SECONDS" -gt "$MAX_SECONDS" ]; then
+  echo "wrr-research-daily: WRR_DAILY_TIMEOUT_SECONDS must be 1..$MAX_SECONDS" >&2
+  exit 2
+fi
+
+self_dir="$(cd "$(dirname "$0")" && pwd)"
+WRR_BIN="${WRR_DAILY_WRR_BIN:-}"
+if [ -z "$WRR_BIN" ]; then
+  if [ -x "$self_dir/wrr" ]; then
+    WRR_BIN="$self_dir/wrr"
+  else
+    WRR_BIN="$(command -v wrr || true)"
+  fi
+fi
+if [ -z "$WRR_BIN" ] || [ ! -x "$WRR_BIN" ]; then
+  echo "wrr-research-daily: wrr binary not found" >&2
+  exit 2
+fi
+
+profile_args=()
+if [ "${1:-}" = "--profile" ]; then
+  if [ -z "${2:-}" ]; then
+    echo "wrr-research-daily: --profile requires a path" >&2
+    exit 2
+  fi
+  profile_args=(--profile "$2")
+  shift 2
+fi
+if [ "${1:-}" != "--grant" ] || [ -z "${2:-}" ]; then
+  echo "wrr-research-daily: usage: wrr-research-daily [--profile P] --grant GRANT <research args>" >&2
+  exit 2
+fi
+grant="$2"
+shift 2
+subcommand="${1:-}"
+
+if [ -z "$subcommand" ]; then
+  echo "wrr-research-daily: missing research subcommand" >&2
+  exit 2
+fi
+
+if [ -z "${WRR_PI_RUNTIME:-}" ] && [ -f "$HOME/.local/share/wrr/pi-runtime-1.10.0/package.json" ] && [ -d "$HOME/.local/share/wrr/pi-runtime-1.10.0/node_modules/@earendil-works/pi-durable" ]; then
+  WRR_PI_RUNTIME="$HOME/.local/share/wrr/pi-runtime-1.10.0"
+  export WRR_PI_RUNTIME
+fi
+if [ -z "${WRR_PI_RUNTIME:-}" ]; then
+  echo "wrr-research-daily: set WRR_PI_RUNTIME to a trusted Pi Durable 1.10.0 project (or install it at ~/.local/share/wrr/pi-runtime-1.10.0)" >&2
+  exit 2
+fi
+if [ ! -f "$WRR_PI_RUNTIME/package.json" ] || [ ! -d "$WRR_PI_RUNTIME/node_modules/@earendil-works/pi-durable" ]; then
+  echo "wrr-research-daily: WRR_PI_RUNTIME is not a trusted Pi Durable 1.10.0 project" >&2
+  exit 2
+fi
+if [ -z "${WRR_CACHE_DIR:-}" ]; then
+  echo "wrr-research-daily: set a private WRR_CACHE_DIR for this owner and grant" >&2
+  exit 2
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "wrr-research-daily: node not found on PATH" >&2
+  exit 2
+fi
+if command -v timeout >/dev/null 2>&1; then
+  timeout_bin="$(command -v timeout)"
+elif [ -x /usr/bin/timeout ]; then
+  timeout_bin=/usr/bin/timeout
+else
+  echo "wrr-research-daily: timeout binary required for the 15-minute limit" >&2
+  exit 2
+fi
+
+# `cancel` must remain usable to fence a task when the grant is expired, revoked,
+# or otherwise unusable. It still needs the trusted runtime, Node and cache.
+if [ "$subcommand" != "cancel" ]; then
+  daily_profile="$HOME/.config/wrr/research-profile.json"
+  if [ -n "${WRR_PROFILE_PATH:-}" ] && [ "$WRR_PROFILE_PATH" != "$daily_profile" ]; then exit 2; fi
+  if [ "${#profile_args[@]}" -ne 0 ] && [ "${profile_args[1]}" != "$daily_profile" ]; then exit 2; fi
+  for arg in "$@"; do
+    case "$arg" in --profile|--profile=*) exit 2 ;; esac
+  done
+  profile_args=(--profile "$daily_profile")
+  if [ ! -f "$grant" ] || [ ! -r "$grant" ]; then
+    echo "wrr-research-daily: grant file not readable" >&2
+    exit 2
+  fi
+  # Validate the operator-owned grant limits before starting any command.
+  python3 - "$grant" "$MAX_ACTIONS" <<'PY'
+import json, sys
+path, max_actions = sys.argv[1], int(sys.argv[2])
+try:
+    with open(path, encoding="utf-8") as f:
+        grant = json.load(f)
+except Exception:
+    sys.stderr.write("wrr-research-daily: invalid grant JSON\n")
+    sys.exit(2)
+if not isinstance(grant, dict):
+    sys.stderr.write("wrr-research-daily: invalid grant\n")
+    sys.exit(2)
+budget = grant.get("budget")
+if not isinstance(budget, int) or isinstance(budget, bool) or not (1 <= budget <= max_actions):
+    sys.stderr.write(f"wrr-research-daily: daily grant budget must be 1..{max_actions}\n")
+    sys.exit(2)
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+
+
+def reject(reason):
+    sys.stderr.write(f"wrr-research-daily: {reason}\n")
+    sys.exit(2)
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def timestamp(value):
+    if not text(value):
+        reject("missing or invalid grant timestamp")
+    try:
+        instant = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except (ValueError, OverflowError):
+        reject("invalid grant timestamp")
+    if instant.tzinfo is None:
+        reject("grant timestamp needs an offset")
+    return instant
+
+
+def canonical(value, directory=False):
+    if not text(value):
+        return False
+    p = Path(value)
+    try:
+        return p.is_absolute() and p.resolve(strict=True) == p and (p.is_dir() if directory else p.is_file())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def attribution(a):
+    if a is None:
+        return True
+    if not isinstance(a, dict) or a.keys() - {"source", "published_at", "updated_at", "version", "independent", "disclose"}:
+        return False
+    for key in ("published_at", "updated_at"):
+        if a.get(key) is not None:
+            timestamp(a[key])
+    disclosures = a.get("disclose", [])
+    return (all(a.get(k) is None or isinstance(a[k], str) for k in ("source", "version"))
+            and isinstance(a.get("independent", False), bool) and isinstance(disclosures, list)
+            and all(x in ("group", "independent", "published_at", "updated_at", "version") for x in disclosures))
+
+
+def valid_source(key, s, cutoff):
+    return (text(key) and isinstance(s, dict)
+            and not s.keys() - {"collection", "path", "origin", "attribution", "description", "available_at", "disclose"}
+            and text(s.get("collection")) and isinstance(s.get("description"), str)
+            and (s.get("origin") is None or isinstance(s["origin"], str))
+            and attribution(s.get("attribution")) and s.get("disclose") is True
+            and timestamp(s.get("available_at")) <= cutoff and canonical(s.get("path")))
+
+
+def valid_library(lib):
+    fields = {"collection", "root", "index", "map_sha256", "read", "disclose", "attributions"}
+    if not isinstance(lib, dict) or lib.keys() - fields:
+        return False
+    if not all(text(lib.get(k)) for k in ("collection", "root", "index", "map_sha256")):
+        return False
+    if not re.fullmatch(r"[a-z0-9_]+", lib["collection"]) or not re.fullmatch(r"[0-9a-f]{64}", lib["map_sha256"]):
+        return False
+    root, index = Path(lib["root"]), Path(lib["index"])
+    if not canonical(lib["root"], True) or not index.is_absolute() or ".." in index.parts:
+        return False
+    if index == root or root in index.parents or index in root.parents:
+        return False
+    attrs = lib.get("attributions", {})
+    if not isinstance(attrs, dict) or not all(text(k) and v is not None and attribution(v) for k, v in attrs.items()):
+        return False
+    # Only matching relative parent directories can authorize a row. Leave map
+    # reads to WRR after its profile, revision and disabled-source checks.
+    scopes = []
+    for key in ("read", "disclose"):
+        paths = lib.get(key)
+        if not isinstance(paths, list) or not paths or not all(text(p) and "\0" not in p for p in paths):
+            return False
+        dirs = {Path(p) for p in paths}
+        if any(not p.parts or p.is_absolute() or ".." in p.parts for p in dirs):
+            return False
+        scopes.append(dirs)
+    return bool(scopes[0] & scopes[1])
+
+
+now = datetime.now(timezone.utc)
+if timestamp(grant.get("expires")) <= now or not text(grant.get("owner")):
+    reject("expired grant or missing owner")
+allowed = grant.get("allow_models", False)
+if not isinstance(allowed, bool):
+    reject("invalid model authorization")
+if allowed:
+    if grant.get("planner") != "group/lllm":
+        reject("explicit group/lllm planner required")
+elif grant.get("planner", "h200/qwen") != "h200/qwen":
+    reject("unexpected planner for offline grant")
+cutoff = min(now, timestamp(grant["as_of"])) if grant.get("as_of") is not None else now
+sources, library = grant.get("sources", {}), grant.get("library")
+if not isinstance(sources, dict) or len(sources) > 64:
+    reject("invalid source set")
+if library is not None:
+    if sources or grant.get("reply_review") is not None or not valid_library(library):
+        reject("invalid or mixed library scope")
+elif not sources or not all(valid_source(k, s, cutoff) for k, s in sources.items()):
+    reject("invalid source scope")
+PY
+  if ! command -v dcard >/dev/null 2>&1; then
+    echo "wrr-research-daily: dcard not found on PATH" >&2
+    exit 2
+  fi
+fi
+
+# Find the session UUID among the remaining arguments, if any.
+session_id=""
+for arg in "$@"; do
+  if [[ "$arg" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+    session_id="$arg"
+    break
+  fi
+done
+
+deadline_dir="$WRR_CACHE_DIR/daily-deadlines"
+effective_timeout="$TIMEOUT_SECONDS"
+case "$subcommand" in
+  start|resume|search|read|accept|answer)
+    if [ -n "$session_id" ] && [ -f "$deadline_dir/$session_id" ]; then
+      deadline_value="$(cat "$deadline_dir/$session_id" 2>/dev/null || echo 0)"
+      now="$(date +%s)"
+      if ! [[ "$deadline_value" =~ ^[0-9]+$ ]]; then
+        echo "wrr-research-daily: unreadable cumulative deadline; refusing action" >&2
+        exit 2
+      fi
+      remaining=$((deadline_value - now))
+      if [ "$remaining" -le 0 ]; then
+        echo "wrr-research-daily: cumulative 15-minute limit exceeded for this question; stop and cancel the session" >&2
+        exit 124
+      fi
+      if [ "$remaining" -lt "$effective_timeout" ]; then
+        effective_timeout="$remaining"
+      fi
+    fi
+    ;;
+  status|cite|audit|cancel) ;;
+  *)
+    # Let the candidate report unknown subcommands without inventing a deadline.
+    ;;
+esac
+
+# For `start`, capture stderr briefly to record the cumulative deadline once the
+# candidate prints `research <id>`; stderr is still forwarded unchanged.
+start_stderr=""
+if [ "$subcommand" = "start" ]; then
+  umask 077
+  start_stderr="$(mktemp "${TMPDIR:-/tmp}/wrr-daily-start.XXXXXX")"
+  trap 'rm -f "$start_stderr"' EXIT
+fi
+
+start_epoch="$(date +%s)"
+set +e
+if [ -n "$start_stderr" ]; then
+  "$timeout_bin" --signal=TERM --kill-after=15s "$effective_timeout" \
+    "$WRR_BIN" "${profile_args[@]}" research --grant "$grant" "$@" 2>"$start_stderr"
+  rc=$?
+  cat "$start_stderr" >&2
+else
+  "$timeout_bin" --signal=TERM --kill-after=15s "$effective_timeout" \
+    "$WRR_BIN" "${profile_args[@]}" research --grant "$grant" "$@"
+  rc=$?
+fi
+set -e
+
+if [ -n "$start_stderr" ]; then
+  new_id="$(sed -nE 's/^research ([0-9a-fA-F-]{36})[[:space:]]*$/\1/p' "$start_stderr" | head -n 1)"
+  if [ -n "$new_id" ]; then
+    mkdir -p "$deadline_dir"
+    chmod 700 "$deadline_dir" 2>/dev/null || true
+    printf '%s\n' "$((start_epoch + MAX_SECONDS))" > "$deadline_dir/$new_id"
+    chmod 600 "$deadline_dir/$new_id" 2>/dev/null || true
+  fi
+fi
+
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  echo "wrr-research-daily: 15-minute per-command limit exceeded; stop and cancel the printed id if any" >&2
+fi
+exit "$rc"
