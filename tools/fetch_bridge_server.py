@@ -1639,19 +1639,24 @@ class FreshnessLedger:
     ) -> None:
         now_epoch = time.time()
         schema_hash = compute_schema_hash(schema_data)
-        empty_shell_200 = http_status == 200 and (not core_structure_ok or usable_item_count == 0)
-        field_rate = (
-            0.0
-            if empty_shell_200 or total_slots <= 0
-            else round(min(1.0, max(0.0, non_empty_slots / total_slots)), 4)
-        )
 
         with self._lock:
             prev = self._records.get(adapter_id, {})
             baseline = prev.get("baseline_schema_hash")
-            if not empty_shell_200 and schema_hash is not None and baseline is None:
+            if core_structure_ok and schema_hash is not None and baseline is None:
                 baseline = schema_hash
             schema_drifted = baseline is not None and schema_hash != baseline
+
+            empty_shell_200 = http_status == 200 and (
+                (not core_structure_ok)
+                or (total_slots > 0 and usable_item_count == 0)
+                or (schema_drifted and usable_item_count == 0)
+            )
+            field_rate = (
+                0.0
+                if empty_shell_200 or total_slots <= 0
+                else round(min(1.0, max(0.0, non_empty_slots / total_slots)), 4)
+            )
 
             total_requests = int(prev.get("total_requests", 0)) + 1
             success_count = int(prev.get("success_count", 0))
@@ -1663,12 +1668,12 @@ class FreshnessLedger:
                 empty_count += 1
                 consecutive_empty += 1
                 outcome = "empty_shell_200"
+                stale = (consecutive_empty >= 3) or schema_drifted
             else:
                 success_count += 1
                 consecutive_empty = 0
-                outcome = "ok"
-
-            stale = (consecutive_empty >= 3) or (empty_shell_200 and schema_drifted)
+                outcome = "ok_empty" if (http_status == 200 and usable_item_count == 0) else "ok"
+                stale = False
             self._records[adapter_id] = {
                 "last_checked_at": _utc_rfc3339(now_epoch),
                 "last_http_status": http_status,

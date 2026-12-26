@@ -17,7 +17,16 @@ pub const COOLDOWN_429_SECS: u64 = 30;
 pub const COOLDOWN_OPENALEX_429_SECS: u64 = 60;
 pub const COOLDOWN_QUOTA_EXHAUSTED_SECS: u64 = 21_600;
 pub const COOLDOWN_DAILY_LIMITED_SECS: u64 = 43_200;
+pub const BRIDGE_EMPTY_SHELL_REPROBE_SECS: u64 = 900;
 pub const CONSECUTIVE_FAIL_THRESHOLD: u32 = 3;
+
+pub fn is_non_upstream_error_code(code: &str) -> bool {
+    let norm = sanitize_error_code(code);
+    matches!(
+        norm.as_str(),
+        "missing_config" | "optional_unconfigured" | "local_config" | "skipped"
+    ) || norm.starts_with("skipped:")
+}
 
 /// Single source of truth for per-provider/quota-group 429 cooldown duration.
 pub fn rate_limit_cooldown_secs(id_or_quota_group: &str) -> u64 {
@@ -209,6 +218,25 @@ pub struct BridgeFreshnessRecord {
     pub last_outcome: Option<String>,
 }
 
+impl BridgeFreshnessRecord {
+    /// Returns `true` while an `empty_shell_200` or `stale` record is within its
+    /// `BRIDGE_EMPTY_SHELL_REPROBE_SECS` cooldown window; allows a half-open reprobe once
+    /// elapsed. Fails closed (`true`) when `last_checked_at` is missing or unparseable.
+    pub fn is_blocking_now(&self, now_ms: u64) -> bool {
+        if !(self.empty_shell_200 || self.stale) {
+            return false;
+        }
+        let Some(raw) = self.last_checked_at.as_deref() else {
+            return true;
+        };
+        let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim()) else {
+            return true;
+        };
+        let checked_ms = dt.timestamp_millis().max(0) as u64;
+        now_ms < checked_ms.saturating_add(BRIDGE_EMPTY_SHELL_REPROBE_SECS * 1000)
+    }
+}
+
 pub fn health_ledger_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join("health-ledger.json")
 }
@@ -303,6 +331,13 @@ pub fn record_outcome_at(
     error_code: Option<&str>,
     now_ms: u64,
 ) -> anyhow::Result<()> {
+    if !ok
+        && error_code
+            .map(sanitize_error_code)
+            .is_some_and(|code| is_non_upstream_error_code(&code))
+    {
+        return Ok(());
+    }
     let lock_path = state_dir.join("health-ledger.lock");
     let _guard = acquire_file_lock(&lock_path)?;
     let ledger_p = health_ledger_path(state_dir);

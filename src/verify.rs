@@ -1968,7 +1968,7 @@ impl ResearchEngine {
                 id.starts_with("bridge:")
                     && bridge_freshness
                         .get(id)
-                        .is_some_and(|bf| bf.empty_shell_200 || bf.stale)
+                        .is_some_and(|bf| bf.is_blocking_now(now_ms_u64))
             };
             if opts.explicit_sources.is_none() {
                 selected_source_ids.retain(|id| {

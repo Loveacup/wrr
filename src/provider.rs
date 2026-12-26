@@ -305,9 +305,21 @@ impl ProviderRuntime {
     }
 }
 
+pub fn is_non_upstream_fault(fault: &str) -> bool {
+    let norm = fault.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "local_config" | "missing_config" | "optional_unconfigured" | "skipped"
+    ) || norm.starts_with("skipped:")
+}
+
 pub fn classify_provider_fault(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("quota_exhausted")
+    if lower.contains("skipped:") {
+        "skipped"
+    } else if lower.contains("missing_config") || lower.contains("optional_unconfigured") {
+        "local_config"
+    } else if lower.contains("quota_exhausted")
         || lower.contains("quota exhausted")
         || lower.contains("http 402")
         || lower.contains("status 402")
@@ -344,6 +356,8 @@ pub fn classify_provider_fault(message: &str) -> &'static str {
         "broken_input"
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
+    } else if lower.contains("not configured") || lower.contains("not installed") {
+        "local_config"
     } else {
         "upstream_error"
     }
@@ -489,5 +503,35 @@ mod tests {
             "broken_input"
         );
         assert_eq!(classify_provider_fault("request timed out"), "timeout");
+    }
+
+    #[test]
+    fn non_upstream_local_and_skipped_faults_are_classified_separately() {
+        for msg in [
+            "missing_config: mcporter catalog not found",
+            "optional_unconfigured: COMPOSIO_API_KEY not configured",
+            "TAVILY_API_KEY not configured",
+            "gh CLI not installed",
+        ] {
+            let fault = classify_provider_fault(msg);
+            assert_eq!(fault, "local_config", "msg={msg}");
+            assert!(is_non_upstream_fault(fault), "msg={msg}");
+        }
+        for msg in [
+            "skipped:quota_exhausted",
+            "skipped:breaker_open",
+            "skipped:cooldown_429",
+        ] {
+            let fault = classify_provider_fault(msg);
+            assert_eq!(fault, "skipped", "msg={msg}");
+            assert!(is_non_upstream_fault(fault), "msg={msg}");
+            assert!(is_non_upstream_fault(msg), "msg={msg}");
+        }
+        for fault in ["missing_config", "optional_unconfigured", "local_config", "skipped"] {
+            assert!(is_non_upstream_fault(fault), "fault={fault}");
+        }
+        for fault in ["quota_exhausted", "rate_limited", "timeout", "upstream_error"] {
+            assert!(!is_non_upstream_fault(fault), "fault={fault}");
+        }
     }
 }

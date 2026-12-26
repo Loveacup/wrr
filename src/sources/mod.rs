@@ -680,23 +680,49 @@ impl SourceRegistry {
     // A crashed probe loses its lease after the maximum local adapter timeout.
     pub(crate) fn admit(&self, id: &str, group: Option<&str>) -> bool {
         let Some(path) = self.runtime_file() else { return false };
-        Self::update_file(&path, Some(&self.runtime), |map| {
+        let res: Result<bool> = (|| {
             use crate::provider::BreakerState;
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            #[cfg(any(unix, windows))]
+            let _lock = RuntimeFileLock::acquire(&path.with_extension("json.lock"))?;
+            let mut map = Self::load_runtime_locked(&path);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
             let keys = std::iter::once(id).chain(group);
-            if keys.clone().any(|key| map.get(key).is_some_and(|r| r.is_breaker_blocking_now(now))) {
-                return false;
+            if keys
+                .clone()
+                .any(|key| map.get(key).is_some_and(|r| r.is_breaker_blocking_now(now)))
+            {
+                if let Ok(mut guard) = self.runtime.write() {
+                    *guard = map;
+                }
+                return Ok(false);
             }
+            let mut changed = false;
             for key in keys {
                 if let Some(r) = map.get_mut(key) {
                     if r.state != BreakerState::Closed {
                         r.state = BreakerState::HalfOpen;
                         r.opened_at_ms = Some(now);
+                        changed = true;
                     }
                 }
             }
-            true
-        }).unwrap_or(false)
+            if changed {
+                let tmp = path.with_extension("json.tmp");
+                let mut file = File::create(&tmp)?;
+                file.write_all(&serde_json::to_vec_pretty(&map)?)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(tmp, &path)?;
+            }
+            if let Ok(mut guard) = self.runtime.write() {
+                *guard = map;
+            }
+            Ok(true)
+        })();
+        res.unwrap_or(false)
     }
 
     pub(crate) fn runtime_record(
@@ -705,6 +731,9 @@ impl SourceRegistry {
     ) {
         let Some(path) = self.runtime_file() else { return };
         let fault = result.as_ref().err().map(|e| classify_provider_fault(&e.to_string()));
+        if fault.is_some_and(crate::provider::is_non_upstream_fault) {
+            return;
+        }
         let limited = matches!(fault, Some("rate_limited" | "quota_exhausted"));
         if Self::update_file(&path, Some(&self.runtime), |map| {
             use crate::provider::BreakerState;

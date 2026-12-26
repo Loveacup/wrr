@@ -1696,9 +1696,9 @@ class FreshnessLedgerAndConfigValidatorTests(unittest.TestCase):
     def test_stale_after_three_consecutive_empty_200_and_immediate_on_schema_drift(self) -> None:
         responses = [
             b'{"hits":[{"objectID":"1","title":"T1","url":"https://example.org/1","story_text":"E1"}]}',
-            b'{"hits":[]}',
-            b'{"hits":[]}',
-            b'{"hits":[]}',
+            b'{"hits":[{"objectID":"1"}]}',
+            b'{"hits":[{"objectID":"1"}]}',
+            b'{"hits":[{"objectID":"1"}]}',
         ]
         idx = [0]
 
@@ -1719,17 +1719,24 @@ class FreshnessLedgerAndConfigValidatorTests(unittest.TestCase):
 
                 _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
                 _, f1 = _http_req(port, "GET", "/v1/freshness")
+                self.assertTrue(f1["bridge:hn_algolia"]["empty_shell_200"])
                 self.assertFalse(f1["bridge:hn_algolia"]["stale"])
                 self.assertEqual(f1["bridge:hn_algolia"]["consecutive_empty_200"], 1)
+                self.assertEqual(f1["bridge:hn_algolia"]["last_outcome"], "empty_shell_200")
 
                 _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
                 _, f2 = _http_req(port, "GET", "/v1/freshness")
+                self.assertTrue(f2["bridge:hn_algolia"]["empty_shell_200"])
                 self.assertFalse(f2["bridge:hn_algolia"]["stale"])
+                self.assertEqual(f2["bridge:hn_algolia"]["consecutive_empty_200"], 2)
+                self.assertEqual(f2["bridge:hn_algolia"]["last_outcome"], "empty_shell_200")
 
                 _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
                 _, f3 = _http_req(port, "GET", "/v1/freshness")
+                self.assertTrue(f3["bridge:hn_algolia"]["empty_shell_200"])
                 self.assertTrue(f3["bridge:hn_algolia"]["stale"])
                 self.assertEqual(f3["bridge:hn_algolia"]["consecutive_empty_200"], 3)
+                self.assertEqual(f3["bridge:hn_algolia"]["last_outcome"], "empty_shell_200")
             finally:
                 _stop_test_server(srv, th)
 
@@ -1758,6 +1765,51 @@ class FreshnessLedgerAndConfigValidatorTests(unittest.TestCase):
         self.assertTrue(fd["bridge:hn_algolia"]["empty_shell_200"])
         self.assertTrue(fd["bridge:hn_algolia"]["stale"])
         self.assertEqual(fd["bridge:hn_algolia"]["consecutive_empty_200"], 1)
+
+    def test_valid_zero_hit_structured_200_not_empty_shell_or_stale(self) -> None:
+        cases = [
+            ("bridge:wiki_en", b'{"pages":[]}', None),
+            ("bridge:wiki_zh", b'{"pages":[]}', None),
+            ("bridge:hn_algolia", b'{"hits":[]}', None),
+            (
+                "bridge:wiki_en",
+                b'{"pages":[]}',
+                b'{"pages":[{"key":"Rust","title":"Rust","excerpt":"Systems language."}]}',
+            ),
+        ]
+        for adapter_id, empty_body, seed_body in cases:
+            with self.subTest(adapter=adapter_id, seeded=seed_body is not None):
+                bodies = ([seed_body] if seed_body is not None else []) + [empty_body] * 4
+                idx = [0]
+
+                def handler(rec, payloads=bodies, counter=idx):
+                    body = payloads[counter[0]]
+                    counter[0] += 1
+                    return bridge.UpstreamResponse(200, {"content-type": "application/json"}, body)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    ledger_path = Path(tmp) / "zero_hit.json"
+                    srv, th = _start_test_server(_MockTransport(handler), ledger_path)
+                    port = srv.server_address[1]
+                    try:
+                        for _ in bodies:
+                            status, _ = _post_search(
+                                port,
+                                {"id": adapter_id, "query": "nonexistent_term", "limit": 2},
+                            )
+                            self.assertEqual(status, 200)
+                        fs, freshness = _http_req(port, "GET", "/v1/freshness")
+                    finally:
+                        _stop_test_server(srv, th)
+                    self.assertEqual(fs, 200)
+                    rec = freshness[adapter_id]
+                    self.assertEqual(set(rec.keys()), self.EXPECTED_LEDGER_KEYS)
+                    self.assertFalse(rec["empty_shell_200"])
+                    self.assertFalse(rec["stale"])
+                    self.assertEqual(rec["consecutive_empty_200"], 0)
+                    self.assertEqual(rec["empty_shell_200_count"], 0)
+                    self.assertEqual(rec["last_outcome"], "ok_empty")
+                    self.assertEqual(rec["success_count"], len(bodies))
 
     def test_zero_privacy_ledger_mode_0600_and_no_canary_in_ledger_freshness_or_stderr(self) -> None:
         query_canary = "CANARY_QUERY_7f9a"

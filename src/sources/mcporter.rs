@@ -41,6 +41,9 @@ fn mcporter_bin() -> String {
 
 pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value> {
     let catalog = mcporter_catalog_path();
+    if !catalog.is_file() {
+        return Err(anyhow!("missing_config: mcporter catalog not found"));
+    }
     let catalog_str = catalog.to_string_lossy().to_string();
     let mut cmd = Command::new(mcporter_bin());
     sanitize_child_env(&mut cmd);

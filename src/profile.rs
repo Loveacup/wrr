@@ -761,17 +761,23 @@ pub fn resolved_state_dir() -> PathBuf {
         return expand_tilde(&v);
     }
     let profile = load_profile();
-    if let Some(p) = clean_opt(profile.state_dir) {
+    if let Some(p) = clean_opt(profile.state_dir.clone()) {
         return expand_tilde(&p);
     }
     if is_test_harness() {
         return resolved_cache_dir();
     }
+    let profile_cache = clean_opt(profile.cache_dir.clone());
+    if profile.is_isolated() {
+        if let Some(p) = profile_cache.as_deref() {
+            return expand_tilde(p);
+        }
+    }
     if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
         return expand_tilde(&v);
     }
-    if let Some(p) = clean_opt(profile.cache_dir) {
-        return expand_tilde(&p);
+    if let Some(p) = profile_cache.as_deref() {
+        return expand_tilde(p);
     }
     #[cfg(windows)]
     {
@@ -807,12 +813,18 @@ pub fn resolved_cache_dir() -> PathBuf {
     if let Some(root) = &*TEST_ROOT {
         return root.clone();
     }
+    let profile = load_profile();
+    let profile_cache = clean_opt(profile.cache_dir.clone());
+    if profile.is_isolated() {
+        if let Some(p) = profile_cache.as_deref() {
+            return expand_tilde(p);
+        }
+    }
     if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
         return expand_tilde(&v);
     }
-    let profile = load_profile();
-    if let Some(p) = clean_opt(profile.cache_dir) {
-        return expand_tilde(&p);
+    if let Some(p) = profile_cache.as_deref() {
+        return expand_tilde(p);
     }
     default_platform_cache_dir()
 }
