@@ -1643,8 +1643,6 @@ class FreshnessLedger:
         with self._lock:
             prev = self._records.get(adapter_id, {})
             baseline = prev.get("baseline_schema_hash")
-            if core_structure_ok and schema_hash is not None and baseline is None:
-                baseline = schema_hash
             schema_drifted = baseline is not None and schema_hash != baseline
 
             empty_shell_200 = http_status == 200 and (
@@ -1652,6 +1650,8 @@ class FreshnessLedger:
                 or (total_slots > 0 and usable_item_count == 0)
                 or (schema_drifted and usable_item_count == 0)
             )
+            if not empty_shell_200 and core_structure_ok and schema_hash is not None and baseline is None:
+                baseline = schema_hash
             field_rate = (
                 0.0
                 if empty_shell_200 or total_slots <= 0

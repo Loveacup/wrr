@@ -1811,6 +1811,50 @@ class FreshnessLedgerAndConfigValidatorTests(unittest.TestCase):
                     self.assertEqual(rec["last_outcome"], "ok_empty")
                     self.assertEqual(rec["success_count"], len(bodies))
 
+    def test_cold_start_degraded_empty_shell_does_not_poison_baseline_schema_hash(self) -> None:
+        responses = [
+            b'{"hits":[{"objectID":"1"}],"degraded":true}',
+            b'{"hits":[{"objectID":"1","title":"T1","url":"https://example.org/1","story_text":"E1"}]}',
+            b'{"hits":[]}',
+        ]
+        idx = [0]
+
+        def handler(rec):
+            body = responses[idx[0]]
+            idx[0] += 1
+            return bridge.UpstreamResponse(200, {"content-type": "application/json"}, body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "cold_start.json"
+            srv, th = _start_test_server(_MockTransport(handler), ledger_path)
+            port = srv.server_address[1]
+            try:
+                _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
+                _, f1 = _http_req(port, "GET", "/v1/freshness")
+                r1 = f1["bridge:hn_algolia"]
+                self.assertEqual(set(r1.keys()), self.EXPECTED_LEDGER_KEYS)
+                self.assertTrue(r1["empty_shell_200"])
+                self.assertIsNone(r1["baseline_schema_hash"])
+                self.assertEqual(r1["last_outcome"], "empty_shell_200")
+
+                _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
+                _, f2 = _http_req(port, "GET", "/v1/freshness")
+                r2 = f2["bridge:hn_algolia"]
+                self.assertFalse(r2["empty_shell_200"])
+                self.assertFalse(r2["stale"])
+                self.assertIsNotNone(r2["baseline_schema_hash"])
+                self.assertEqual(r2["last_outcome"], "ok")
+
+                _post_search(port, {"id": "bridge:hn_algolia", "query": "q", "limit": 2})
+                _, f3 = _http_req(port, "GET", "/v1/freshness")
+                r3 = f3["bridge:hn_algolia"]
+                self.assertFalse(r3["empty_shell_200"])
+                self.assertFalse(r3["stale"])
+                self.assertEqual(r3["consecutive_empty_200"], 0)
+                self.assertEqual(r3["last_outcome"], "ok_empty")
+            finally:
+                _stop_test_server(srv, th)
+
     def test_zero_privacy_ledger_mode_0600_and_no_canary_in_ledger_freshness_or_stderr(self) -> None:
         query_canary = "CANARY_QUERY_7f9a"
         title_canary = "CANARY_TITLE_2c4d"
