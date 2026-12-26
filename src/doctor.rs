@@ -2200,6 +2200,23 @@ async fn probe_mcporter(live: bool, disabled: &[String]) -> Vec<ChannelHealth> {
     out
 }
 
+const MCPORTER_CATALOG_REGISTERED_DETAIL: &str =
+    "registered in mcporter catalog (offline injection)";
+const MCPORTER_LIVE_HANDSHAKE_OK_DETAIL: &str =
+    "mcporter live handshake ok (offline injection)";
+
+fn classify_mcporter_error(stderr: &str) -> HealthStatus {
+    if stderr.contains("SOPS")
+        || stderr.contains("401")
+        || stderr.contains("auth")
+        || stderr.contains("blocked ")
+    {
+        HealthStatus::LocalOrAuthFault
+    } else {
+        HealthStatus::UpstreamError
+    }
+}
+
 async fn probe_mcporter_targets(
     live: bool,
     bin: Option<PathBuf>,
@@ -2245,7 +2262,7 @@ async fn probe_mcporter_targets(
                 latency_ms: None,
                 endpoint: Some(catalog_str.clone()),
                 models: vec![],
-                detail: "registered in mcporter catalog (SOPS+age)".to_string(),
+                detail: MCPORTER_CATALOG_REGISTERED_DETAIL.to_string(),
             })
             .collect();
     }
@@ -2266,15 +2283,11 @@ async fn probe_mcporter_targets(
                 latency_ms: Some(t0.elapsed().as_millis() as u64),
                 endpoint: Some(cat_ref.clone()),
                 models: vec![],
-                detail: "mcporter live handshake ok (SOPS+age offline injection)".to_string(),
+                detail: MCPORTER_LIVE_HANDSHAKE_OK_DETAIL.to_string(),
             },
             Ok(Ok(out)) => {
                 let err = String::from_utf8_lossy(&out.stderr);
-                let status = if err.contains("SOPS") || err.contains("401") || err.contains("auth") {
-                    HealthStatus::LocalOrAuthFault
-                } else {
-                    HealthStatus::UpstreamError
-                };
+                let status = classify_mcporter_error(&err);
                 ChannelHealth {
                     id: (*srv).to_string(),
                     category: "primary_source".to_string(),
@@ -2747,5 +2760,69 @@ async fn probe_hindsight(live: bool, lan_client: &reqwest::Client) -> ChannelHea
             models: vec![],
             detail: "Hindsight endpoint unreachable".to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcporter_error_classification_and_neutral_labels() {
+        for err in [
+            "blocked expired",
+            "blocked revoked",
+            "blocked stopped",
+            "blocked offline",
+            "local offline bridge: blocked expired",
+            "SOPS decryption failed",
+            "HTTP 401 Unauthorized",
+            "invalid auth token",
+        ] {
+            assert_eq!(
+                classify_mcporter_error(err),
+                HealthStatus::LocalOrAuthFault,
+                "expected LocalOrAuthFault for: {err}"
+            );
+        }
+
+        for err in ["503 Service Unavailable", "connection reset by peer"] {
+            assert_eq!(
+                classify_mcporter_error(err),
+                HealthStatus::UpstreamError,
+                "expected UpstreamError for: {err}"
+            );
+        }
+
+        assert_eq!(
+            MCPORTER_CATALOG_REGISTERED_DETAIL,
+            "registered in mcporter catalog (offline injection)"
+        );
+        assert!(MCPORTER_CATALOG_REGISTERED_DETAIL.contains("offline injection"));
+        assert!(!MCPORTER_CATALOG_REGISTERED_DETAIL.contains("SOPS+age"));
+
+        assert_eq!(
+            MCPORTER_LIVE_HANDSHAKE_OK_DETAIL,
+            "mcporter live handshake ok (offline injection)"
+        );
+        assert!(MCPORTER_LIVE_HANDSHAKE_OK_DETAIL.contains("offline injection"));
+        assert!(!MCPORTER_LIVE_HANDSHAKE_OK_DETAIL.contains("SOPS+age"));
+    }
+
+    #[tokio::test]
+    async fn probe_mcporter_targets_non_live_uses_neutral_offline_injection_label() {
+        let results = probe_mcporter_targets(
+            false,
+            Some(PathBuf::from("/usr/bin/true")),
+            "/tmp/catalog.json".to_string(),
+            true,
+            &["context7"],
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, HealthStatus::Ok);
+        assert_eq!(results[0].detail, MCPORTER_CATALOG_REGISTERED_DETAIL);
+        assert!(results[0].detail.contains("offline injection"));
+        assert!(!results[0].detail.contains("SOPS+age"));
     }
 }
