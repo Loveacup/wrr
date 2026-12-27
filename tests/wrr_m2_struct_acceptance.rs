@@ -631,6 +631,95 @@ fn write_reddit_catalog(dir: &Path) -> PathBuf {
     path
 }
 
+struct InternalPaidExaStub {
+    open_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SourceAdapter for InternalPaidExaStub {
+    fn id(&self) -> &str { "exa" }
+    fn display_name(&self) -> &str { "InternalPaidExaStub" }
+    fn dialect_hint(&self) -> &str { "web" }
+    fn reserves_paid_attempts_internally(&self) -> bool { true }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        Err(anyhow::anyhow!("exa search must not be invoked; only internal paid auto-open"))
+    }
+    async fn open(
+        &self,
+        locator: &str,
+        _line_range: Option<(usize, usize)>,
+    ) -> anyhow::Result<OpenResponse> {
+        self.open_calls.fetch_add(1, Ordering::SeqCst);
+        let permit = wrr::usage_ledger::reserve_current_paid_call("exa", None)?;
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let content = format!(
+            "FINAL_EXA_OPENED_CONTENT {} ",
+            "substantive internal paid data ".repeat(20)
+        );
+        Ok(OpenResponse {
+            locator: locator.to_string(),
+            canonical_key: locator.to_string(),
+            source: "exa".into(),
+            title: "Opened Exa Article".into(),
+            tier: EvidenceTier::Primary,
+            read_depth: ReadDepth::FullText,
+            line_range: Some((1, 2)),
+            total_lines: 2,
+            content,
+            observed_at: "2026-12-25T00:00:00Z".into(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn auto_open_engine_internal_exa(
+    dir: &Path,
+    channels: &Path,
+    open_calls: Arc<AtomicUsize>,
+) -> ResearchEngine {
+    let thin_url = spawn_thin_html_server().await;
+    let secrets = SecretStore::new();
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_allow_loopback_http(true)
+        .with_adapter(Arc::new(ThinSearchStub {
+            url: thin_url.clone(),
+            search_calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_adapter(Arc::new(InternalPaidExaStub { open_calls }));
+    ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(channels.to_path_buf()))))
+        .with_state_dir(dir.join("state"))
+        .with_cache_dir(dir.join("cache"))
+}
+
+#[tokio::test]
+async fn struct_internal_paid_exa_auto_open_counts_three_attempts_three_rows_and_one_paid_exa() {
+    let dir = tempdir().unwrap();
+    let channels = write_auto_open_channels(dir.path());
+    let open = Arc::new(AtomicUsize::new(0));
+    let engine = auto_open_engine_internal_exa(dir.path(), &channels, open.clone()).await;
+    let resp = engine.run_query(query_auto_open(0.05)).await.unwrap();
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+    assert_auto_open_surfaces(&resp, &dir.path().join("state"), "ok");
+    let events = ledger_events(&dir.path().join("state"));
+    let exa_paid: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.get("provider_id").and_then(Value::as_str) == Some("exa"))
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .collect();
+    assert_eq!(exa_paid.len(), 1, "exa must have exactly one paid/executed row: {events:?}");
+    assert_eq!(exa_paid[0].get("event").and_then(Value::as_str), Some("paid_attempt"));
+    let exa_cost: f64 = exa_paid
+        .iter()
+        .filter_map(|e| e.get("estimated_cost_usd").and_then(Value::as_f64))
+        .sum();
+    assert!(exa_cost > 0.0, "internal Exa commit must carry paid cost: {events:?}");
+}
+
 const TOP_SEVEN: [&str; 7] = [
     "brave",
     "tavily",

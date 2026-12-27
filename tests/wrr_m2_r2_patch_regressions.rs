@@ -18,11 +18,14 @@ use wrr::serve::{serve_listener, ServeState};
 use wrr::sources::composio::{ComposioClient, ComposioRedditAdapter};
 use wrr::sources::exa::ExaDirectAdapter;
 use wrr::sources::mcporter::{run_mcporter_call, TikHubAdapter};
+use wrr::sources::opencli::OpenCliAdapter;
 use wrr::sources::wave_a_apis::ValyuAdapter;
 use wrr::sources::web_extract::CaptchaRequiredError;
 use wrr::sources::{SourceAdapter, SourceRegistry};
 use wrr::status::{build_status_report, StatusView};
-use wrr::types::{DeliveryMode, EvidenceItem, OpenOptions};
+use wrr::types::{
+    DeliveryMode, EvidenceItem, HopTrace, OpenOptions, OpenResponse, QueryResponse,
+};
 use wrr::usage_ledger::{
     current_request_source_metrics, scope_request_source_metrics, with_request_budget, CostBudget,
     CostCapBlocked, UsageLedger,
@@ -2145,4 +2148,414 @@ async fn struct_remote_free_evidence_merges_source_attempt_and_ledger() {
         .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
         .count();
     assert_eq!(executed as u64, attempts, "ledger executed rows must match remote attempts: {events:?}");
+}
+
+fn structured_hop(hop: usize, attempts: u64, cost_usd: f64) -> HopTrace {
+    HopTrace {
+        hop,
+        judge_backend: "heuristic".into(),
+        planner_backend: "heuristic".into(),
+        selected_sources: vec!["stub".into()],
+        dialect_queries: Default::default(),
+        raw_candidates: 0,
+        scout_leads_extracted: 0,
+        primary_fetches: 0,
+        new_primary_families: 0,
+        total_primary_families: 0,
+        open_gaps_remaining: 0,
+        decision: "stop".into(),
+        reason: "ok".into(),
+        latency_ms: 0,
+        plan_ms: 0,
+        fetch_ms: 0,
+        judge_ms: 0,
+        cost_usd,
+        attempts,
+        breaker_state: "closed".into(),
+        actual_model: "unknown".into(),
+        result_class: "observed".into(),
+    }
+}
+
+fn remote_accounting_response(sources: Vec<&str>, attempts: u64, cost_usd: f64) -> QueryResponse {
+    let mut resp = QueryResponse::default();
+    resp.session_id = "remote-accounting".into();
+    resp.question = "q".into();
+    resp.judge_mode = "heuristic".into();
+    resp.status = "ok".into();
+    resp.sources_used = sources.into_iter().map(String::from).collect();
+    resp.estimated_cost_usd = cost_usd;
+    resp.hop_trace = vec![structured_hop(1, attempts, cost_usd)];
+    resp
+}
+
+async fn run_remote_ledger_case(
+    resp: QueryResponse,
+    requested_source: &str,
+) -> (Vec<String>, u64, f64, f64, Vec<Value>) {
+    let dir = tempdir().unwrap();
+    let body = serde_json::to_string(&resp).unwrap();
+    let (base, _requests) = spawn_server(Arc::new(move |_m, _t, _h| (200, body.clone()))).await;
+    let hub = RemoteHubClient::with_urls(vec![base], SecretStore::new());
+    let state = dir.path().join("state");
+    let budget = CostBudget::new(0.05, false, UsageLedger::new(state.clone())).unwrap();
+    let (sources, attempts, reddit_cost, exa_cost) = with_request_budget(budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            let _ = hub.query_source_evidence(requested_source, "q", 4).await;
+            (
+                tracker.sources_used(),
+                tracker.attempts_for_hop(1),
+                tracker.cost_for_provider("composio:reddit"),
+                tracker.cost_for_provider("exa"),
+            )
+        })
+        .await
+    })
+    .await;
+    let events = ledger_events(&state);
+    (sources, attempts, reddit_cost, exa_cost, events)
+}
+
+fn executed_rows_for<'a>(events: &'a [Value], provider: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .filter(|e| e.get("provider_id").and_then(Value::as_str) == Some(provider))
+        .collect()
+}
+
+fn sum_event_cost(rows: &[&Value]) -> f64 {
+    rows.iter()
+        .filter_map(|e| e.get("estimated_cost_usd").and_then(Value::as_f64))
+        .sum()
+}
+
+#[tokio::test]
+async fn item2_remote_no_detail_mixed_and_single_source_conserve_micro_cost() {
+    let mixed = remote_accounting_response(
+        vec!["composio:reddit", "exa"],
+        3,
+        0.010,
+    );
+    let (sources, attempts, reddit_cost, exa_cost, events) =
+        run_remote_ledger_case(mixed, "exa").await;
+    assert!(sources.iter().any(|s| s == "composio:reddit"), "sources={sources:?}");
+    assert!(sources.iter().any(|s| s == "exa"), "sources={sources:?}");
+    assert_eq!(attempts, 3);
+    assert!(reddit_cost.abs() < 1e-12, "mixed free Reddit must carry zero cost, got {reddit_cost}");
+    assert!((exa_cost - 0.010).abs() < 1e-12, "paid Exa must carry full $0.010, got {exa_cost}");
+    let reddit_rows = executed_rows_for(&events, "composio:reddit");
+    let exa_rows = executed_rows_for(&events, "exa");
+    assert_eq!(reddit_rows.len(), 1, "events={events:?}");
+    assert_eq!(exa_rows.len(), 2, "events={events:?}");
+    assert!(sum_event_cost(&reddit_rows).abs() < 1e-12, "events={events:?}");
+    assert!((sum_event_cost(&exa_rows) - 0.010).abs() < 1e-12, "events={events:?}");
+    assert_eq!(events.iter().filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true)).count(), 3);
+    let total_micros = (sum_event_cost(&reddit_rows) * 1_000_000.0).round() as i64
+        + (sum_event_cost(&exa_rows) * 1_000_000.0).round() as i64;
+    assert_eq!(total_micros, 10_000, "micro USD conservation failed: {events:?}");
+
+    let single = remote_accounting_response(vec!["exa"], 2, 0.010);
+    let (sources, attempts, _reddit_cost, exa_cost, events) =
+        run_remote_ledger_case(single, "exa").await;
+    assert_eq!(sources, vec!["exa".to_string()]);
+    assert_eq!(attempts, 2);
+    assert!((exa_cost - 0.010).abs() < 1e-12, "tracker must conserve $0.010, got {exa_cost}");
+    let exa_rows = executed_rows_for(&events, "exa");
+    assert_eq!(exa_rows.len(), 2, "events={events:?}");
+    let row_sum = sum_event_cost(&exa_rows);
+    assert!((row_sum - 0.010).abs() < 1e-12, "two rows must sum $0.010, got {row_sum}: {events:?}");
+    assert_eq!((row_sum * 1_000_000.0).round() as i64, 10_000, "events={events:?}");
+}
+
+fn compile_failing_opencli(dir: &Path) -> PathBuf {
+    let src = dir.join("mock_opencli_fail.rs");
+    std::fs::write(
+        &src,
+        "fn main() { eprintln!(\"mock opencli business failure\"); std::process::exit(1); }\n",
+    )
+    .unwrap();
+    let bin = dir.join(format!("mock-opencli{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("rustc must be available for cross-platform mock OpenCLI helper");
+    assert!(status.success(), "rustc failed to build mock OpenCLI helper");
+    bin
+}
+
+fn write_order_opencli_channels(dir: &Path) -> PathBuf {
+    let path = dir.join("order-opencli-channels.json");
+    std::fs::write(
+        &path,
+        json!({
+            "schema_version": 1,
+            "replace_defaults": true,
+            "default_paid_locked": false,
+            "providers": [{"id": "opencli", "kind": "social", "billing": "free"}],
+            "groups": [{
+                "id": "group/open",
+                "name": "open",
+                "routing": "order",
+                "members": [{"provider_id": "opencli", "priority": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+fn opencli_engine(dir: &Path, bin: &Path, channels: Option<&Path>) -> ResearchEngine {
+    let secrets = SecretStore::new();
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(OpenCliAdapter::with_bin(
+            bin.to_string_lossy().to_string(),
+        )));
+    let manager = match channels {
+        Some(path) => ChannelsManager::from_path(Some(path.to_path_buf())),
+        None => ChannelsManager::builtin_only(),
+    };
+    ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(manager))
+        .with_state_dir(dir.join("state"))
+        .with_cache_dir(dir.join("cache"))
+}
+
+#[tokio::test]
+async fn item3_opencli_launch_failure_zero_and_post_launch_failure_one_for_search_and_escalation() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join(format!("missing-opencli{}", std::env::consts::EXE_SUFFIX));
+    assert!(!missing.exists());
+    let channels = write_order_opencli_channels(dir.path());
+    for (label, explicit, channel_path) in [
+        ("search", "opencli", None),
+        ("escalation", "group/open", Some(channels.as_path())),
+    ] {
+        let case_dir = dir.path().join(format!("launch-fail-{label}"));
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let engine = opencli_engine(&case_dir, &missing, channel_path);
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "hackernews rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Fast,
+                explicit_sources: Some(vec![explicit.into()]),
+                exclude_sources: vec!["__test_no_auto_open__".into()],
+                max_hops: 1,
+                allow_paid_providers: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let events = ledger_events(&case_dir.join("state"));
+        assert_eq!(resp.hop_trace.first().map(|h| h.attempts), Some(0), "{label}: resp={resp:?}");
+        assert!(!resp.sources_used.iter().any(|s| s == "opencli"), "{label}: sources={:?}", resp.sources_used);
+        assert!(events.iter().all(|e| e.get("executed").and_then(Value::as_bool) != Some(true)), "{label}: events={events:?}");
+    }
+
+    let failing = compile_failing_opencli(dir.path());
+    for (label, explicit, channel_path) in [
+        ("search", "opencli", None),
+        ("escalation", "group/open", Some(channels.as_path())),
+    ] {
+        let case_dir = dir.path().join(format!("post-launch-fail-{label}"));
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let engine = opencli_engine(&case_dir, &failing, channel_path);
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "hackernews rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Fast,
+                explicit_sources: Some(vec![explicit.into()]),
+                exclude_sources: vec!["__test_no_auto_open__".into()],
+                max_hops: 1,
+                allow_paid_providers: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let events = ledger_events(&case_dir.join("state"));
+        assert_eq!(resp.hop_trace.first().map(|h| h.attempts), Some(1), "{label}: resp={resp:?}");
+        assert_eq!(resp.sources_used, vec!["opencli".to_string()], "{label}: sources={:?}", resp.sources_used);
+        let rows = executed_rows_for(&events, "opencli");
+        assert_eq!(rows.len(), 1, "{label}: events={events:?}");
+        assert_eq!(events.iter().filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true)).count(), 1, "{label}: events={events:?}");
+    }
+}
+
+#[tokio::test]
+async fn item4_remote_ok_empty_breaker_skip_zero_and_post_execution_source_errors_preserved() {
+    let empty = QueryResponse::default();
+    let dir = tempdir().unwrap();
+    let body = serde_json::to_string(&empty).unwrap();
+    let (base, requests) = spawn_server(Arc::new(move |_m, _t, _h| (200, body.clone()))).await;
+    let hub = RemoteHubClient::with_urls(vec![base], SecretStore::new());
+    let state = dir.path().join("state-empty");
+    let budget = CostBudget::new(0.05, false, UsageLedger::new(state.clone())).unwrap();
+    let (sources, attempts) = with_request_budget(budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            let _ = hub.query_source_evidence("exa", "q", 4).await;
+            (tracker.sources_used(), tracker.attempts_for_hop(1))
+        })
+        .await
+    })
+    .await;
+    assert!(sources.is_empty(), "ok-empty must not invent source: {sources:?}");
+    assert_eq!(attempts, 0);
+    assert_eq!(requests.lock().unwrap().len(), 2, "one health probe plus one query");
+    let events = ledger_events(&state);
+    assert!(events.iter().all(|e| e.get("executed").and_then(Value::as_bool) != Some(true)), "events={events:?}");
+
+    let breaker_dir = tempdir().unwrap();
+    let (auth_base, auth_requests) = spawn_server(Arc::new(move |_m, _t, _h| {
+        (401, json!({"error": "unauthorized"}).to_string())
+    }))
+    .await;
+    let auth_hub = RemoteHubClient::with_urls(vec![auth_base], SecretStore::new());
+    let auth_state = breaker_dir.path().join("state");
+    let auth_budget = CostBudget::new(0.05, false, UsageLedger::new(auth_state.clone())).unwrap();
+    let (sources, attempts) = with_request_budget(auth_budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            let _ = auth_hub.query_source_evidence("exa", "q", 4).await;
+            let _ = auth_hub.query_source_evidence("exa", "q", 4).await;
+            (tracker.sources_used(), tracker.attempts_for_hop(1))
+        })
+        .await
+    })
+    .await;
+    assert!(sources.is_empty(), "breaker-skip must not invent source: {sources:?}");
+    assert_eq!(attempts, 0);
+    assert_eq!(auth_requests.lock().unwrap().len(), 1, "breaker cooldown must skip second upstream HTTP");
+    assert!(ledger_events(&auth_state).iter().all(|e| e.get("executed").and_then(Value::as_bool) != Some(true)));
+
+    let errors_dir = tempdir().unwrap();
+    let mut resp = QueryResponse::default();
+    resp.status = "ok".into();
+    resp.sources_used = vec!["exa".into()];
+    resp.source_errors.insert("exa".into(), "post-execution upstream failure".into());
+    resp.estimated_cost_usd = 0.007;
+    resp.hop_trace = vec![structured_hop(1, 2, 0.007)];
+    let errors_body = serde_json::to_string(&resp).unwrap();
+    let (errors_base, _errors_requests) = spawn_server(Arc::new(move |_m, _t, _h| {
+        (200, errors_body.clone())
+    }))
+    .await;
+    let errors_hub = RemoteHubClient::with_urls(vec![errors_base], SecretStore::new());
+    let errors_state = errors_dir.path().join("state");
+    let errors_budget = CostBudget::new(0.05, false, UsageLedger::new(errors_state.clone())).unwrap();
+    let (result_err, sources, attempts, exa_cost) = with_request_budget(errors_budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            let err = errors_hub.query_source_evidence("exa", "q", 4).await.err();
+            (
+                err,
+                tracker.sources_used(),
+                tracker.attempts_for_hop(1),
+                tracker.cost_for_provider("exa"),
+            )
+        })
+        .await
+    })
+    .await;
+    assert!(result_err.is_some(), "source_errors must still surface as error");
+    assert_eq!(sources, vec!["exa".to_string()]);
+    assert_eq!(attempts, 2);
+    assert!((exa_cost - 0.007).abs() < 1e-12, "cost={exa_cost}");
+    let errors_events = ledger_events(&errors_state);
+    let rows = executed_rows_for(&errors_events, "exa");
+    assert_eq!(rows.len(), 2, "post-execution errors must preserve two rows");
+    let row_sum = sum_event_cost(&rows);
+    assert!((row_sum - 0.007).abs() < 1e-12, "rows must sum $0.007, got {row_sum}");
+    assert_eq!((row_sum * 1_000_000.0).round() as i64, 7_000);
+}
+
+struct SessionProbeStub;
+
+#[async_trait]
+impl SourceAdapter for SessionProbeStub {
+    fn id(&self) -> &str { "probe" }
+    fn display_name(&self) -> &str { "SessionProbeStub" }
+    fn dialect_hint(&self) -> &str { "probe" }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        Ok(Vec::new())
+    }
+    async fn open(&self, _locator: &str, _line_range: Option<(usize, usize)>) -> anyhow::Result<OpenResponse> {
+        Err(anyhow::anyhow!("probe is search only"))
+    }
+}
+
+fn session_reuse_engine(dir: &Path) -> ResearchEngine {
+    let secrets = SecretStore::new();
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(SessionProbeStub));
+    ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_state_dir(dir.join("state"))
+        .with_cache_dir(dir.join("cache"))
+}
+
+async fn run_session_reuse_case(session_id: &str, old_hops: Vec<HopTrace>) -> (QueryResponse, Vec<Value>) {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let session_path = wrr::session::SessionLedger::session_path_in(&cache, session_id);
+    std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    let mut ledger = wrr::session::SessionLedger::new(session_id, "old question");
+    ledger.hop_trace = old_hops;
+    ledger.save_to(&session_path).unwrap();
+    let engine = session_reuse_engine(dir.path());
+    let state = dir.path().join("state");
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust ownership".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            session_id: Some(session_id.into()),
+            explicit_sources: Some(vec!["probe".into()]),
+            exclude_sources: vec!["__test_no_auto_open__".into()],
+            max_hops: 1,
+            allow_paid_providers: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (resp, ledger_events(&state))
+}
+
+#[tokio::test]
+async fn item6_session_reuse_keeps_old_hops_and_aligns_new_trace_with_ledger() {
+    let (resp, events) = run_session_reuse_case("reuse-a", vec![structured_hop(1, 2, 0.010)]).await;
+    let attempts: Vec<u64> = resp.hop_trace.iter().map(|h| h.attempts).collect();
+    assert_eq!(attempts, vec![2, 1], "old hop must stay 2 and new hop must be 1");
+    let new_trace = resp.hop_trace.last().unwrap();
+    let probe_rows = executed_rows_for(&events, "probe");
+    assert_eq!(probe_rows.len(), 1, "events={events:?}");
+    assert_eq!(new_trace.attempts as usize, probe_rows.len());
+    assert_eq!(resp.sources_used, vec!["probe".to_string()]);
+
+    let (resp2, events2) = run_session_reuse_case(
+        "reuse-b",
+        vec![structured_hop(1, 2, 0.010), structured_hop(2, 3, 0.015)],
+    )
+    .await;
+    let attempts2: Vec<u64> = resp2.hop_trace.iter().map(|h| h.attempts).collect();
+    assert_eq!(attempts2, vec![2, 3, 1], "old trailing hops must remain unchanged and new hop appended as 1");
+    let new_trace2 = resp2.hop_trace.last().unwrap();
+    let probe_rows2 = executed_rows_for(&events2, "probe");
+    assert_eq!(probe_rows2.len(), 1, "events={events2:?}");
+    assert_eq!(new_trace2.attempts as usize, probe_rows2.len());
 }
