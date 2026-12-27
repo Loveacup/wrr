@@ -14,6 +14,7 @@ use wrr::channels::{
 };
 use wrr::health_ledger::{is_recently_degraded_24h, HealthSample, ProviderHealthRecord};
 use wrr::profile::ProfileConfig;
+use wrr::provider::ProviderRuntime;
 use wrr::secrets::{sanitize_child_env, sanitize_std_child_env, SecretStore};
 use wrr::sources::academic::{AcademicAdapter, OpenAlexAdapter};
 use wrr::sources::endpoint_guard::{
@@ -2223,6 +2224,39 @@ async fn m1_r2_red_multihop_max_hops_and_linkup_explicit_deep_contract() {
     }
 }
 
+struct EmptyStub {
+    id: String,
+}
+
+#[async_trait]
+impl SourceAdapter for EmptyStub {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn display_name(&self) -> &str {
+        "EmptyStub"
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        Ok(Vec::new())
+    }
+}
+
+fn seed_provider_latency(root: &std::path::Path, id: &str, latencies: Vec<u64>) {
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut runtime = ProviderRuntime::default();
+    runtime.accounting.recent_latencies_ms = latencies;
+    let map = HashMap::from([(id.to_string(), runtime)]);
+    std::fs::write(
+        cache.join("provider_runtime.json"),
+        serde_json::to_vec(&map).unwrap(),
+    )
+    .unwrap();
+}
+
 struct EventStub {
     id: String,
     calls: Arc<AtomicUsize>,
@@ -2459,6 +2493,238 @@ async fn m1_r2_red_heuristic_social_free_first_batched_escalation() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn m1_r3_red_over8_cap_free_first_social_escalation() {
+    // Reproduce the >8 automatic candidate cap with the seven fixed leading providers:
+    // brave, tavily, linkup, bocha, monid:tinyfish_search, obsidian_qmd, github.
+    // Healthy free Monid has [50]ms history while paid TikHub has no history (p90=0ms).
+    // All nine scenarios (3 platforms x free-hit / allowed escalation / paid lock) are
+    // offline, isolated, empty-profile, and cross-platform.
+    let top_seven = [
+        "brave",
+        "tavily",
+        "linkup",
+        "bocha",
+        "monid:tinyfish_search",
+        "obsidian_qmd",
+        "github",
+    ];
+    let platforms = [
+        ("reddit rust", "monid:reddit", "tikhub-reddit"),
+        ("twitter rust", "monid:x", "tikhub-twitter"),
+        ("youtube rust", "monid:youtube", "tikhub-youtube"),
+    ];
+    let synthetic_keys = [
+        ("MONID_API_KEY", "dummy-monid-placeholder"),
+        ("BRAVE_API_KEY", "dummy-brave-placeholder"),
+        ("LINKUP_API_KEY", "dummy-linkup-placeholder"),
+        ("TAVILY_API_KEY", "dummy-tavily-placeholder"),
+        ("BOCHA_API_KEY", "dummy-bocha-placeholder"),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    macro_rules! check {
+        ($cond:expr, $($fmt:tt)*) => {
+            if !$cond {
+                failures.push(format!($($fmt)*));
+            }
+        };
+    }
+    for (question, free_id, paid_id) in platforms {
+        let expected_selected: Vec<String> = top_seven
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain(std::iter::once(free_id.to_string()))
+            .collect();
+        let build_engine = |dir: &std::path::Path,
+                            free_calls: Arc<AtomicUsize>,
+                            paid_calls: Arc<AtomicUsize>,
+                            free_items: bool,
+                            paid_items: bool,
+                            events: Arc<Mutex<Vec<String>>>| {
+            seed_provider_latency(dir, free_id, vec![50]);
+            let mut stubs: Vec<Arc<dyn SourceAdapter>> = top_seven
+                .iter()
+                .map(|id| Arc::new(EmptyStub { id: (*id).to_string() }) as Arc<dyn SourceAdapter>)
+                .collect();
+            stubs.push(Arc::new(EventStub {
+                id: free_id.into(),
+                calls: free_calls,
+                return_items: free_items,
+                events: events.clone(),
+            }));
+            stubs.push(Arc::new(EventStub {
+                id: paid_id.into(),
+                calls: paid_calls,
+                return_items: paid_items,
+                events,
+            }));
+            engine_with_profile_and_stubs(
+                dir,
+                ProfileConfig::default(),
+                secrets(&synthetic_keys),
+                stubs,
+            )
+        };
+
+        // 1) Free hit: paid TikHub must receive zero calls.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let engine = build_engine(
+                dir.path(),
+                free_calls.clone(),
+                paid_calls.clone(),
+                true,
+                true,
+                events.clone(),
+            );
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: true,
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("over-8 free-hit social query must succeed");
+            let selected = &resp.hop_trace[0].selected_sources;
+            check!(
+                selected == &expected_selected,
+                "{question} [free-hit]: capped window expected {:?}, got {:?}",
+                expected_selected,
+                selected
+            );
+            let fc = free_calls.load(Ordering::SeqCst);
+            let pc = paid_calls.load(Ordering::SeqCst);
+            check!(fc == 1, "{question} [free-hit]: free calls expected 1, got {fc}");
+            check!(pc == 0, "{question} [free-hit]: paid calls expected 0, got {pc}");
+            check!(
+                resp.evidence.iter().any(|e| e.source == free_id),
+                "{question} [free-hit]: free evidence missing, evidence={:?}",
+                resp.evidence
+            );
+            check!(
+                !resp.evidence.iter().any(|e| e.source == paid_id),
+                "{question} [free-hit]: paid evidence must be absent"
+            );
+        }
+
+        // 2) Free exhausted: --allow-paid escalates to paid TikHub only after free completes.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let engine = build_engine(
+                dir.path(),
+                free_calls.clone(),
+                paid_calls.clone(),
+                false,
+                true,
+                events.clone(),
+            );
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: true,
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("over-8 paid escalation after free failure must not fail query");
+            let selected = &resp.hop_trace[0].selected_sources;
+            check!(
+                selected == &expected_selected,
+                "{question} [escalate]: capped window expected {:?}, got {:?}",
+                expected_selected,
+                selected
+            );
+            let fc = free_calls.load(Ordering::SeqCst);
+            let pc = paid_calls.load(Ordering::SeqCst);
+            check!(fc == 1, "{question} [escalate]: free calls expected 1, got {fc}");
+            check!(pc == 1, "{question} [escalate]: paid calls expected 1, got {pc}");
+            let ev = events.lock().unwrap().clone();
+            match (
+                ev.iter().position(|e| e == &format!("end:{free_id}")),
+                ev.iter().position(|e| e == &format!("start:{paid_id}")),
+            ) {
+                (Some(free_end), Some(paid_start)) => check!(
+                    free_end < paid_start,
+                    "{question} [escalate]: paid must launch after free finishes: {ev:?}"
+                ),
+                _ => failures.push(format!(
+                    "{question} [escalate]: missing free-end/paid-start events: {ev:?}"
+                )),
+            }
+            check!(
+                resp.evidence.iter().any(|e| e.source == paid_id),
+                "{question} [escalate]: paid evidence missing, evidence={:?}",
+                resp.evidence
+            );
+        }
+
+        // 3) Paid lock: without --allow-paid none of the paid social sources run.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let engine = build_engine(
+                dir.path(),
+                free_calls.clone(),
+                paid_calls.clone(),
+                false,
+                true,
+                events.clone(),
+            );
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: false,
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("paid-locked query must still complete");
+            let selected = &resp.hop_trace[0].selected_sources;
+            check!(
+                !selected.iter().any(|id| id == paid_id),
+                "{question} [locked]: paid {paid_id} in selection {selected:?}"
+            );
+            check!(
+                !selected.iter().any(|id| id.starts_with("tikhub-")),
+                "{question} [locked]: paid social source in selection {selected:?}"
+            );
+            let fc = free_calls.load(Ordering::SeqCst);
+            let pc = paid_calls.load(Ordering::SeqCst);
+            check!(fc == 1, "{question} [locked]: free calls expected 1, got {fc}");
+            check!(pc == 0, "{question} [locked]: paid calls expected 0, got {pc}");
+            check!(
+                !resp.source_metadata.contains_key(paid_id),
+                "{question} [locked]: paid metadata must be absent"
+            );
+            check!(
+                !resp.evidence.iter().any(|e| e.source == paid_id),
+                "{question} [locked]: paid evidence must be absent"
+            );
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "m1 over-8 social free-first scenario failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[tokio::test]

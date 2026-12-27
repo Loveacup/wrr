@@ -310,6 +310,7 @@ fn order_automatic_sources(
     sources: &mut Vec<String>,
     descriptors: &[SourceDescriptor],
     registry: &SourceRegistry,
+    channels_cfg: &crate::channels::ChannelsConfig,
     now_ms: u128,
 ) {
     // Blocked scouts must not displace available scouts under the two-scout cap.
@@ -321,9 +322,14 @@ fn order_automatic_sources(
     sources.sort_by(|a, b| {
         let ar = registry.runtime_snapshot(a);
         let br = registry.runtime_snapshot(b);
+        let apaid = channels_cfg.provider_billing(a) == crate::channels::BillingMode::Paid;
+        let bpaid = channels_cfg.provider_billing(b) == crate::channels::BillingMode::Paid;
         let ascout = descriptors.iter().find(|d| d.id == *a).map(|d| d.is_scout).unwrap_or(false);
         let bscout = descriptors.iter().find(|d| d.id == *b).map(|d| d.is_scout).unwrap_or(false);
-        ar.slow_penalty_tier(now_ms).cmp(&br.slow_penalty_tier(now_ms))
+        // Free lanes sort strictly before paid upgrade lanes, so an unmeasured 0ms paid
+        // provider can never displace a healthy measured free peer out of the cap window.
+        apaid.cmp(&bpaid)
+            .then_with(|| ar.slow_penalty_tier(now_ms).cmp(&br.slow_penalty_tier(now_ms)))
             .then_with(|| ascout.cmp(&bscout))
             .then_with(|| ar.accounting.p90_latency_ms().cmp(&br.accounting.p90_latency_ms()))
             .then_with(|| original[a].cmp(&original[b]))
@@ -2075,6 +2081,7 @@ impl ResearchEngine {
                     &mut selected_source_ids,
                     &all_descriptors,
                     &self.sources,
+                    channels_cfg,
                     now_ms,
                 );
                 enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
@@ -2225,10 +2232,31 @@ impl ResearchEngine {
                     });
                 if let Some(a) = candidate { selected_source_ids.insert(0, a.id().to_owned()); }
             }
+            let social_lanes = [
+                ("reddit", &["monid:reddit", "composio:reddit"][..], "tikhub-reddit"),
+                ("twitter", &["monid:x", "composio:twitter"][..], "tikhub-twitter"),
+                ("youtube", &["monid:youtube", "composio:youtube"][..], "tikhub-youtube"),
+            ];
+            let uncapped_source_ids = selected_source_ids.clone();
             selected_source_ids = cap_automatic_hop_provider_fanout(
                 selected_source_ids,
                 opts.explicit_sources.is_some(),
             );
+            // Paid social escalation is sequential (ordered lane after its free peer), not
+            // parallel fan-out. Preserve a ready paid tail beyond the parallel cap only when
+            // its free peer survived the cap; cap size itself remains unchanged.
+            let mut social_escalation_tail_ids: HashSet<String> = HashSet::new();
+            if opts.explicit_sources.is_none() {
+                for &(_, free_ids, paid_id) in &social_lanes {
+                    let free_selected = free_ids
+                        .iter()
+                        .any(|free_id| selected_source_ids.iter().any(|id| id == free_id));
+                    let paid_ready = uncapped_source_ids.iter().any(|id| id == paid_id);
+                    if free_selected && paid_ready {
+                        social_escalation_tail_ids.insert(paid_id.to_string());
+                    }
+                }
+            }
 
             let mut selected_descs: Vec<SourceDescriptor> = all_descriptors
                 .iter()
@@ -2248,6 +2276,15 @@ impl ResearchEngine {
                             is_scout: adapter.is_scout(),
                             health: crate::types::HealthStatus::Ok,
                         });
+                    }
+                }
+            }
+            for id in &social_escalation_tail_ids {
+                if !selected_source_ids.iter().any(|selected| selected == id)
+                    && !selected_descs.iter().any(|d| &d.id == id)
+                {
+                    if let Some(desc) = all_descriptors.iter().find(|d| &d.id == id) {
+                        selected_descs.push(desc.clone());
                     }
                 }
             }
@@ -2294,7 +2331,9 @@ impl ResearchEngine {
             let mut novel_queries = BTreeMap::new();
             for (source, queries) in dialect_queries {
                 // A planner may return extra keys, including sources excluded by cooldown.
-                if !selected_source_ids.contains(&source) {
+                if !selected_source_ids.contains(&source)
+                    && !social_escalation_tail_ids.contains(&source)
+                {
                     continue;
                 }
                 let novel: Vec<String> = queries
@@ -2335,12 +2374,10 @@ impl ResearchEngine {
             // paid TikHub only after the free lane is exhausted (never same-batch fan-out).
             let mut hop_order_group_plans = order_group_plans.clone();
             if opts.explicit_sources.is_none() {
-                for (platform, free_ids, paid_id) in [
-                    ("reddit", &["monid:reddit", "composio:reddit"][..], "tikhub-reddit"),
-                    ("twitter", &["monid:x", "composio:twitter"][..], "tikhub-twitter"),
-                    ("youtube", &["monid:youtube", "composio:youtube"][..], "tikhub-youtube"),
-                ] {
-                    if !selected_source_ids.iter().any(|id| id == paid_id) {
+                for &(platform, free_ids, paid_id) in &social_lanes {
+                    if !selected_source_ids.iter().any(|id| id == paid_id)
+                        && !social_escalation_tail_ids.contains(paid_id)
+                    {
                         continue;
                     }
                     let mut lane: Vec<String> = Vec::new();
