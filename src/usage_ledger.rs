@@ -1047,52 +1047,324 @@ pub async fn with_request_budget<F: std::future::Future>(budget: CostBudget, fut
     REQUEST_COST_BUDGET.scope(budget, fut).await
 }
 
+/// Request execution phase for a single appended attempt. Phases are bookkeeping only; every
+/// record shares the same append-only request tracker so later skips can never erase history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptPhase {
+    Search,
+    Escalation,
+    AutoOpen,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptRecord {
+    pub phase: AttemptPhase,
+    pub hop: usize,
+    pub provider_id: String,
+    pub attempts: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Default)]
+struct AttemptTrackerState {
+    current_hop: usize,
+    records: Vec<AttemptRecord>,
+}
+
+/// The sole per-request append-only execution record. Every real upstream submission is
+/// appended exactly once (paid after permit commit, free after the call executes); attempts,
+/// sources_used and hop runtime_metrics are derived from this history at finalization.
+#[derive(Debug, Default)]
+pub struct AttemptTracker {
+    state: Mutex<AttemptTrackerState>,
+}
+
+impl AttemptTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_current_hop(&self, hop: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.current_hop = hop;
+    }
+
+    pub fn current_hop(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_hop
+    }
+
+    pub fn record(
+        &self,
+        phase: AttemptPhase,
+        provider_id: &str,
+        attempts: u64,
+        cost_usd: f64,
+    ) {
+        if attempts == 0 {
+            return;
+        }
+        let hop = self.current_hop();
+        self.record_at_hop(phase, hop, provider_id, attempts, cost_usd);
+    }
+
+    pub fn record_at_hop(
+        &self,
+        phase: AttemptPhase,
+        hop: usize,
+        provider_id: &str,
+        attempts: u64,
+        cost_usd: f64,
+    ) {
+        if attempts == 0 {
+            return;
+        }
+        let safe_id = sanitized_provider(provider_id);
+        let cost = if cost_usd.is_finite() && cost_usd > 0.0 {
+            cost_usd
+        } else {
+            0.0
+        };
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records.push(AttemptRecord {
+            phase,
+            hop,
+            provider_id: safe_id,
+            attempts,
+            cost_usd: cost,
+        });
+    }
+
+    pub fn records(&self) -> Vec<AttemptRecord> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .records
+            .clone()
+    }
+
+    /// Unique committed source IDs in first-commit order (never removed by later skips).
+    pub fn sources_used(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::new();
+        for rec in &st.records {
+            if rec.attempts == 0 {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == &rec.provider_id) {
+                out.push(rec.provider_id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn attempts_for_hop(&self, hop: usize) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records
+            .iter()
+            .filter(|r| r.hop == hop)
+            .map(|r| r.attempts)
+            .sum()
+    }
+
+    pub fn cost_for_hop(&self, hop: usize) -> f64 {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records
+            .iter()
+            .filter(|r| r.hop == hop)
+            .map(|r| r.cost_usd)
+            .sum()
+    }
+
+    pub fn attempts_for_provider_hop(&self, provider_id: &str, hop: usize) -> u64 {
+        let key = sanitized_provider(provider_id);
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records
+            .iter()
+            .filter(|r| r.hop == hop && r.provider_id == key)
+            .map(|r| r.attempts)
+            .sum()
+    }
+
+    pub fn attempts_by_source_for_hop(&self, hop: usize) -> BTreeMap<String, u64> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = BTreeMap::new();
+        for rec in &st.records {
+            if rec.hop == hop {
+                *out.entry(rec.provider_id.clone()).or_insert(0) += rec.attempts;
+            }
+        }
+        out
+    }
+
+    pub fn attempts_for_provider(&self, provider_id: &str) -> u64 {
+        let key = sanitized_provider(provider_id);
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records
+            .iter()
+            .filter(|r| r.provider_id == key)
+            .map(|r| r.attempts)
+            .sum()
+    }
+
+    pub fn cost_for_provider(&self, provider_id: &str) -> f64 {
+        let key = sanitized_provider(provider_id);
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records
+            .iter()
+            .filter(|r| r.provider_id == key)
+            .map(|r| r.cost_usd)
+            .sum()
+    }
+}
+
 tokio::task_local! {
-    /// Per-request source attempt/cost counters (actual issued calls only). Historical health
-    /// metrics stay in the provider runtime file; hop traces report this request's metrics.
-    static REQUEST_SOURCE_METRICS: Arc<std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>>>;
+    /// Per-request append-only attempt history shared by search/escalation/auto-open/remote.
+    static REQUEST_ATTEMPT_TRACKER: Arc<AttemptTracker>;
+    static REQUEST_ATTEMPT_PHASE: AttemptPhase;
 }
 
 pub async fn scope_request_source_metrics<F: std::future::Future>(fut: F) -> F::Output {
-    REQUEST_SOURCE_METRICS
-        .scope(std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), fut)
+    REQUEST_ATTEMPT_TRACKER
+        .scope(Arc::new(AttemptTracker::new()), fut)
         .await
 }
 
+pub async fn with_attempt_phase<F: std::future::Future>(
+    phase: AttemptPhase,
+    fut: F,
+) -> F::Output {
+    REQUEST_ATTEMPT_PHASE.scope(phase, fut).await
+}
+
+pub fn current_attempt_phase() -> AttemptPhase {
+    REQUEST_ATTEMPT_PHASE
+        .try_with(|phase| *phase)
+        .unwrap_or(AttemptPhase::Search)
+}
+
+pub fn current_attempt_tracker() -> Option<Arc<AttemptTracker>> {
+    REQUEST_ATTEMPT_TRACKER.try_with(Arc::clone).ok()
+}
+
+pub fn record_current_attempt(provider_id: &str, attempts: u64, cost_usd: f64) {
+    if let Some(tracker) = current_attempt_tracker() {
+        tracker.record(
+            current_attempt_phase(),
+            provider_id,
+            attempts,
+            cost_usd,
+        );
+    }
+}
+
 pub fn record_request_source_metric(provider_id: &str, attempted: bool, cost_usd: f64) {
-    let safe_id = sanitized_provider(provider_id);
-    let cost = if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 };
-    let _ = REQUEST_SOURCE_METRICS.try_with(|map| {
-        if let Ok(mut guard) = map.lock() {
-            let entry = guard.entry(safe_id).or_insert((0, 0.0));
-            if attempted {
-                entry.0 = entry.0.saturating_add(1);
-            }
-            entry.1 += cost;
+    if attempted {
+        record_current_attempt(provider_id, 1, cost_usd);
+    }
+}
+
+/// Records a free provider attempt only after the actual call completed/issued. It appends the
+/// matching executed ledger line and the tracker record; launch skips never call this helper.
+pub fn record_free_attempt(provider_id: &str) {
+    record_free_attempt_phase(current_attempt_phase(), provider_id);
+}
+
+pub fn record_free_attempt_phase(phase: AttemptPhase, provider_id: &str) {
+    if let Some(tracker) = current_attempt_tracker() {
+        tracker.record(phase, provider_id, 1, 0.0);
+    }
+    if let Some(budget) = current_request_budget() {
+        budget.ledger().record_event(
+            provider_id,
+            0.0,
+            budget.cap_usd(),
+            budget.deep(),
+            "free_attempt",
+            true,
+            "executed",
+        );
+    }
+}
+
+/// Merge a successful remote response into the local request history and ledger. Every remote
+/// source (requested, reported, or returned in evidence) gets at least one attempt; extra
+/// reported attempts are assigned deterministically while preserving the total.
+pub fn record_remote_attempts(sources: &[String], total_attempts: u64, total_cost_usd: f64) {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in sources {
+        let id = sanitized_provider(raw);
+        if id == "unknown" {
+            continue;
         }
-    });
+        if !unique.iter().any(|existing| existing == &id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return;
+    }
+    let attempts = total_attempts.max(unique.len() as u64);
+    let cost = if total_cost_usd.is_finite() && total_cost_usd > 0.0 {
+        total_cost_usd
+    } else {
+        0.0
+    };
+    if let Some(tracker) = current_attempt_tracker() {
+        let mut remaining = attempts;
+        for (idx, source) in unique.iter().enumerate() {
+            let is_last = idx + 1 == unique.len();
+            let count = if is_last {
+                remaining.max(1)
+            } else {
+                remaining.min(1)
+            };
+            remaining = remaining.saturating_sub(count);
+            let share = if idx == 0 { cost } else { 0.0 };
+            tracker.record(AttemptPhase::Remote, source, count, share);
+        }
+    }
+    if let Some(budget) = current_request_budget() {
+        let mut remaining = attempts;
+        for (idx, source) in unique.iter().enumerate() {
+            let is_last = idx + 1 == unique.len();
+            let count = if is_last {
+                remaining.max(1)
+            } else {
+                remaining.min(1)
+            };
+            remaining = remaining.saturating_sub(count);
+            for _ in 0..count {
+                budget.ledger().record_event(
+                    source,
+                    if idx == 0 { cost } else { 0.0 },
+                    budget.cap_usd(),
+                    budget.deep(),
+                    "remote_attempt",
+                    true,
+                    "executed",
+                );
+            }
+        }
+    }
 }
 
 pub fn current_request_source_metrics(ids: &[String]) -> Option<(u64, f64)> {
+    let tracker = current_attempt_tracker()?;
     if ids.is_empty() {
         return Some((0, 0.0));
     }
-    REQUEST_SOURCE_METRICS
-        .try_with(|map| {
-            let mut attempts = 0u64;
-            let mut cost = 0.0f64;
-            if let Ok(guard) = map.lock() {
-                for id in ids {
-                    let key = sanitized_provider(id);
-                    if let Some((a, c)) = guard.get(&key) {
-                        attempts = attempts.saturating_add(*a);
-                        cost += *c;
-                    }
-                }
-            }
-            (attempts, cost)
-        })
-        .ok()
+    let mut attempts = 0u64;
+    let mut cost = 0.0f64;
+    for id in ids {
+        attempts = attempts.saturating_add(tracker.attempts_for_provider(id));
+        cost += tracker.cost_for_provider(id);
+    }
+    Some((attempts, cost))
 }
 
 pub fn current_request_budget() -> Option<CostBudget> {
@@ -1136,6 +1408,70 @@ pub fn reserve_configured_paid_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn attempt_tracker_is_append_only_and_derives_sources_hops_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "wrr-tracker-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ledger = UsageLedger::new(dir.clone());
+        let budget = CostBudget::new(0.05, false, ledger).unwrap();
+        let summary = with_request_budget(budget.clone(), async {
+            scope_request_source_metrics(async {
+                let tracker = current_attempt_tracker().unwrap();
+                tracker.set_current_hop(1);
+                with_attempt_phase(AttemptPhase::Search, async {
+                    record_free_attempt("seed");
+                    reserve_current_paid_call("exa", Some(0.005))
+                        .unwrap()
+                        .unwrap()
+                        .commit();
+                })
+                .await;
+                tracker.set_current_hop(2);
+                // A later skip/cap must never deduct prior hop records.
+                record_free_attempt("seed");
+                record_remote_attempts(
+                    &["composio:reddit".to_string()],
+                    1,
+                    0.0,
+                );
+                (
+                    tracker.sources_used(),
+                    tracker.attempts_for_hop(1),
+                    tracker.attempts_for_hop(2),
+                    tracker.cost_for_hop(1),
+                )
+            })
+            .await
+        })
+        .await;
+        assert_eq!(
+            summary.0,
+            vec![
+                "seed".to_string(),
+                "exa".to_string(),
+                "composio:reddit".to_string()
+            ]
+        );
+        assert_eq!(summary.1, 2);
+        assert_eq!(summary.2, 2);
+        assert!((summary.3 - 0.005).abs() < 1e-9);
+        let raw = std::fs::read_to_string(dir.join(USAGE_LEDGER_FILENAME)).unwrap();
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4, "one executed row per tracked attempt: {raw}");
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["executed"].as_bool() == Some(true))
+                .count(),
+            4
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn config_defaults_and_explicit_validation() {

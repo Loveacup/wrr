@@ -1614,8 +1614,10 @@ impl SourceRegistry {
         let route_id = classify_open_route_id(loc, opts.l0_only)?;
         self.reject_disabled([&route_id])?;
         if route_id == "hithink" {
-            return self.get("hithink").ok_or_else(|| disabled_source_error("hithink"))?
+            let res = self.get("hithink").ok_or_else(|| disabled_source_error("hithink"))?
                 .open(loc, line_range).await;
+            if res.is_ok() { crate::usage_ledger::record_free_attempt("hithink"); }
+            return res;
         }
         let is_http_url = loc.starts_with("http://") || loc.starts_with("https://");
         if !is_http_url
@@ -1624,17 +1626,23 @@ impl SourceRegistry {
                 || loc.ends_with(".md"))
         {
             if let Some(obs) = self.routed_adapter("obsidian_qmd")? {
-                return obs.open(loc, line_range).await;
+                let res = obs.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("obsidian_qmd"); }
+                return res;
             }
         }
         if linear::LinearAdapter::is_linear_locator(loc) {
             if let Some(lin) = self.routed_adapter("linear")? {
-                return lin.open(loc, line_range).await;
+                let res = lin.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("linear"); }
+                return res;
             }
         }
         if packages::PackagesAdapter::is_package_locator(loc) {
             if let Some(pkg) = self.routed_adapter("packages")? {
-                return pkg.open(loc, line_range).await;
+                let res = pkg.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("packages"); }
+                return res;
             }
         }
         if !is_http_url {
@@ -1717,6 +1725,7 @@ impl SourceRegistry {
                 if let Some(gh) = self.get("github") {
                     match gh.open(&effective_url, line_range).await {
                         Ok(res) => {
+                            crate::usage_ledger::record_free_attempt("github");
                             return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
                         Err(e) => {
@@ -1737,6 +1746,7 @@ impl SourceRegistry {
                     if let Some(ac) = self.get(preferred_id) {
                         match ac.open(&effective_url, line_range).await {
                             Ok(res) => {
+                                crate::usage_ledger::record_free_attempt("academic");
                                 return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                             Err(e) => {
@@ -1756,6 +1766,7 @@ impl SourceRegistry {
                     if let Some(ac) = self.get("academic") {
                         match ac.open(&effective_url, line_range).await {
                             Ok(res) => {
+                                crate::usage_ledger::record_free_attempt("academic");
                                 return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                             Err(e) => {
@@ -1776,7 +1787,10 @@ impl SourceRegistry {
                         && !ch_cfg.is_group_member_disabled(&extract_group, "x_public")
                     {
                         match self.x_public.open_x(&rec, &opts).await {
-                            Ok(res) => return Ok(res),
+                            Ok(res) => {
+                                crate::usage_ledger::record_free_attempt("x_public");
+                                return Ok(res);
+                            }
                             Err(e) => push_open_error_or_abort(e, &mut upstream_errors, "x_public")?,
                         }
                     }
@@ -1800,7 +1814,10 @@ impl SourceRegistry {
                         && !ch_cfg.is_group_member_disabled(&extract_group, "bilibili_public")
                     {
                         match self.bilibili_public.open_bilibili(&rec, &opts).await {
-                            Ok(res) => return Ok(res),
+                            Ok(res) => {
+                                crate::usage_ledger::record_free_attempt("bilibili_public");
+                                return Ok(res);
+                            }
                             Err(e) => push_open_error_or_abort(e, &mut upstream_errors, "bilibili_public")?,
                         }
                     }
@@ -1919,11 +1936,16 @@ impl SourceRegistry {
                     {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
+                            let paid_reserved = permit.is_some();
                             if let Some(permit) = permit {
                                 permit.commit();
                             }
+                            let reddit_res = reddit.open(&reddit_loc, line_range).await;
+                            if reddit_res.is_ok() && !paid_reserved {
+                                crate::usage_ledger::record_free_attempt("composio:reddit");
+                            }
                             if let Some(res) = absorb_open_upstream(
-                                reddit.open(&reddit_loc, line_range).await,
+                                reddit_res,
                                 &mut upstream_errors,
                                 "composio:reddit",
                             )? {
@@ -2010,11 +2032,16 @@ impl SourceRegistry {
                         if caller_allow_paid || composio_reddit_free {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
+                            let paid_reserved = permit.is_some();
                             if let Some(permit) = permit {
                                 permit.commit();
                             }
+                            let reddit_res = reddit.open(&safe_loc, line_range).await;
+                            if reddit_res.is_ok() && !paid_reserved {
+                                crate::usage_ledger::record_free_attempt("composio:reddit");
+                            }
                             if let Some(res) = absorb_open_upstream(
-                                reddit.open(&safe_loc, line_range).await,
+                                reddit_res,
                                 &mut upstream_errors,
                                 "composio:reddit",
                             )? {
@@ -2192,7 +2219,9 @@ impl SourceRegistry {
         let mut http_fallback: Option<OpenResponse> = None;
 
         // Stage 1: Direct HTTP fetch (fast & zero extra quota)
-        match self.fetch_stage1_http(url).await {
+        let stage1_result = self.fetch_stage1_http(url).await;
+        crate::usage_ledger::record_free_attempt("http_fetch");
+        match stage1_result {
             Ok((status, final_url, content_type_header, raw)) => {
                 let mime = content_type_header
                     .split(';')
@@ -2408,7 +2437,11 @@ impl SourceRegistry {
             && self.monid.has_api_key().await
         {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
-            match self.monid.tinyfish_fetch(url, line_range, &tf_policy).await {
+            let tf_result = self.monid.tinyfish_fetch(url, line_range, &tf_policy).await;
+            if tf_result.is_ok() {
+                crate::usage_ledger::record_free_attempt("monid:tinyfish_fetch");
+            }
+            match tf_result {
                 Ok(tf_resp) => {
                     if let Some(captcha_err) =
                         web_extract::detect_verification_wall(&tf_resp.content, url, 200)
@@ -2464,10 +2497,15 @@ impl SourceRegistry {
         if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
             if let Some(exa) = self.get("exa") {
                 let permit = reserve_open_adapter(exa.as_ref(), "exa", None)?;
+                let paid_reserved = permit.is_some();
                 if let Some(permit) = permit {
                     permit.commit();
                 }
-                match exa.open(url, line_range).await {
+                let exa_result = exa.open(url, line_range).await;
+                if exa_result.is_ok() && !paid_reserved {
+                    crate::usage_ledger::record_free_attempt("exa");
+                }
+                match exa_result {
                     Ok(exa_resp) => {
                         if let Some(captcha_err) =
                             web_extract::detect_verification_wall(&exa_resp.content, url, 200)
@@ -2505,7 +2543,13 @@ impl SourceRegistry {
             && !ch_cfg.is_group_member_disabled(&extract_group, "composio:firecrawl")
         {
             // composio:firecrawl reserves/commits internally inside execute_tool per attempt.
-            match self.composio.firecrawl_scrape(url, line_range).await {
+            let fc_paid = ch_cfg.provider_billing("composio:firecrawl")
+                == crate::channels::BillingMode::Paid;
+            let fc_result = self.composio.firecrawl_scrape(url, line_range).await;
+            if fc_result.is_ok() && !fc_paid {
+                crate::usage_ledger::record_free_attempt("composio:firecrawl");
+            }
+            match fc_result {
                 Ok(fc_resp) => {
                     if let Some(captcha_err) =
                         web_extract::detect_verification_wall(&fc_resp.content, url, 200)

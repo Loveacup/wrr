@@ -1888,12 +1888,12 @@ async fn patch_item7_full_status_underscore_adjacent_private_ipv4_masked_cli_htt
         );
     }
     assert!(
-        cli_text.contains("foo_[redacted-ip]_bar"),
-        "CLI full status must keep non-IP label prefix while masking underscore-adjacent IPv4: {cli_text}"
+        cli_text.contains("[redacted]"),
+        "CLI full status must redact the whole unsafe label: {cli_text}"
     );
     assert!(
-        cli_text.contains("net_[redacted-ip]"),
-        "CLI full status must mask net_192.168.1.5: {cli_text}"
+        !cli_text.contains("foo_") && !cli_text.contains("net_"),
+        "CLI full status must not retain unsafe label fragments: {cli_text}"
     );
 
     let channels_str = channels.to_string_lossy().to_string();
@@ -1919,12 +1919,12 @@ async fn patch_item7_full_status_underscore_adjacent_private_ipv4_masked_cli_htt
         );
     }
     assert!(
-        http_text.contains("foo_[redacted-ip]_bar"),
-        "HTTP full status must mask underscore-adjacent IPv4: {http_text}"
+        http_text.contains("[redacted]"),
+        "HTTP full status must redact the whole unsafe label: {http_text}"
     );
     assert!(
-        http_text.contains("net_[redacted-ip]"),
-        "HTTP full status must mask net_192.168.1.5: {http_text}"
+        !http_text.contains("foo_") && !http_text.contains("net_"),
+        "HTTP full status must not retain unsafe label fragments: {http_text}"
     );
 }
 
@@ -1987,4 +1987,157 @@ async fn patch_item7_full_status_url_with_ip_rejected_whole_cli_http() {
         !http_text.contains(url_ip) && !http_text.contains("[redacted-ip]:8080"),
         "HTTP full status must reject the entire IP-bearing URL label, not mask only host: {http_text}"
     );
+}
+
+struct EmptyExaStub {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SourceAdapter for EmptyExaStub {
+    fn id(&self) -> &str {
+        "exa"
+    }
+    fn display_name(&self) -> &str {
+        "EmptyExaStub"
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn struct_shared_exa_two_groups_keeps_first_commit_across_later_cap_skip() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let channels_path = dir.path().join("shared-exa-channels.json");
+    std::fs::write(
+        &channels_path,
+        json!({
+            "schema_version": 1,
+            "providers": [{"id": "exa", "kind": "search", "billing": "paid"}],
+            "groups": [
+                {"id": "group/a", "routing": "order", "members": [{"provider_id": "exa", "priority": 10}]},
+                {"id": "group/b", "routing": "order", "members": [{"provider_id": "exa", "priority": 10}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let secrets = SecretStore::new();
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(EmptyExaStub {
+            calls: calls.clone(),
+        }));
+    let state = dir.path().join("state");
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(
+            channels_path,
+        ))))
+        .with_state_dir(state.clone())
+        .with_cache_dir(dir.path().join("cache"));
+    let response = engine
+        .run_query(QueryOptions {
+            question: "rust ownership".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["group/a".into(), "group/b".into()]),
+            max_hops: 1,
+            allow_paid_providers: true,
+            max_cost_usd: Some(0.006),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "second shared exa call must be cap-blocked");
+    assert_eq!(response.sources_used, vec!["exa".to_string()]);
+    assert_eq!(response.hop_trace.first().map(|h| h.attempts), Some(1));
+    let events = ledger_events(&state);
+    let executed = events
+        .iter()
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .count();
+    assert_eq!(executed, 1, "one executed ledger row for one commit: {events:?}");
+}
+
+#[tokio::test]
+async fn struct_remote_free_evidence_merges_source_attempt_and_ledger() {
+    let dir = tempdir().unwrap();
+    let mut resp = wrr::types::QueryResponse::default();
+    resp.session_id = "remote-s".into();
+    resp.question = "q".into();
+    resp.judge_mode = "heuristic".into();
+    resp.sources_used = vec!["composio:reddit".into()];
+    resp.evidence = vec![EvidenceItem::new(
+        "composio:reddit",
+        "https://example.invalid/r",
+        "Remote Reddit",
+        "remote free evidence body",
+        wrr::types::EvidenceTier::Primary,
+        wrr::types::ReadDepth::SnippetOnly,
+    )];
+    resp.hop_trace = vec![wrr::types::HopTrace {
+        hop: 1,
+        judge_backend: "heuristic".into(),
+        planner_backend: "heuristic".into(),
+        selected_sources: vec!["composio:reddit".into()],
+        dialect_queries: Default::default(),
+        raw_candidates: 1,
+        scout_leads_extracted: 0,
+        primary_fetches: 1,
+        new_primary_families: 1,
+        total_primary_families: 1,
+        open_gaps_remaining: 0,
+        decision: "stop".into(),
+        reason: "ok".into(),
+        latency_ms: 1,
+        plan_ms: 0,
+        fetch_ms: 1,
+        judge_ms: 0,
+        cost_usd: 0.0,
+        attempts: 1,
+        breaker_state: "closed".into(),
+        actual_model: "unknown".into(),
+        result_class: "observed".into(),
+    }];
+    let body = serde_json::to_string(&resp).unwrap();
+    let (base, _requests) = spawn_server(Arc::new(move |_m, _t, _h| (200, body.clone()))).await;
+    let secrets = SecretStore::new();
+    let hub = RemoteHubClient::with_urls(vec![base], secrets);
+    let state = dir.path().join("state");
+    let ledger = UsageLedger::new(state.clone());
+    let budget = CostBudget::new(0.05, false, ledger).unwrap();
+    let (items, sources, attempts) = with_request_budget(budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            let items = hub
+                .query_source_evidence("composio:reddit", "q", 4)
+                .await
+                .unwrap();
+            (
+                items.len(),
+                tracker.sources_used(),
+                tracker.attempts_for_hop(1),
+            )
+        })
+        .await
+    })
+    .await;
+    assert_eq!(items, 1);
+    assert!(sources.iter().any(|s| s == "composio:reddit"));
+    assert!(attempts >= 1);
+    let events = ledger_events(&state);
+    let executed = events
+        .iter()
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .count();
+    assert_eq!(executed as u64, attempts, "ledger executed rows must match remote attempts: {events:?}");
 }

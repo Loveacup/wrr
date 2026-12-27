@@ -154,87 +154,85 @@ pub struct StatusReport {
 }
 
 
-static RE_STATUS_URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-static RE_STATUS_EMBEDDED_IPV4: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-/// Mask embedded IPv4 literals only when neither adjacent character is a digit.
-/// Unlike regex `\b`, underscore-adjacent literals (`foo_10.0.0.1_bar`, `net_192.168.1.5`)
-/// are recognized and fully masked.
-fn mask_embedded_ipv4_non_digit(raw: &str) -> Option<String> {
-    let ipv4_re = RE_STATUS_EMBEDDED_IPV4
-        .get_or_init(|| regex::Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").unwrap());
-    let mut out = String::with_capacity(raw.len());
-    let mut last = 0usize;
-    let mut found = false;
-    for m in ipv4_re.find_iter(raw) {
-        let prev_digit = raw[..m.start()]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_digit());
-        let next_digit = raw[m.end()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit());
-        if prev_digit || next_digit {
-            continue;
-        }
-        out.push_str(&raw[last..m.start()]);
-        out.push_str("[redacted-ip]");
-        last = m.end();
-        found = true;
-    }
-    if !found {
-        return None;
-    }
-    out.push_str(&raw[last..]);
-    Some(out)
-}
-
-fn sanitize_status_text(raw: &str) -> String {
-    let url_re = RE_STATUS_URL.get_or_init(|| {
-        regex::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+|op://[^\s\"'<>]+"#).unwrap()
-    });
-    let mut s = url_re.replace_all(raw, "[redacted-url]").into_owned();
-    // Generic absolute/vault path patterns (including URL-less endpoints and local vault paths).
-    let path_re = regex::Regex::new(r#"(?i)(?:/Users/[^\s\"'<>]+|/home/[^\s\"'<>]+|/Volumes/[^\s\"'<>]+|~/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+|[^\s\"'<>]+\.md\b)"#).unwrap();
-    s = path_re.replace_all(&s, "[redacted-path]").into_owned();
-    // Emails and bare IPv4 literals (including private/LAN and loopback labels) never echo.
-    let email_re = regex::Regex::new(r#"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"#).unwrap();
-    s = email_re.replace_all(&s, "[redacted-email]").into_owned();
-    if let Some(masked) = mask_embedded_ipv4_non_digit(&s) {
-        s = masked;
-    }
-    crate::telemetry::sanitize_error_text(&s)
-}
-
-/// Only URL-like / path-like configured labels are replaced; ordinary IDs remain unchanged.
-fn privacy_safe_label(raw: &str) -> String {
+/// Pure whitelist sanitizer for every display label in CLI/HTTP full status. The entire label
+/// is accepted verbatim only when it is a bounded safe identifier/group slug/built-in
+/// adapter:subtool form and contains no URL, path, credential, percent/base64 marker, traversal,
+/// or embedded IPv4-like dotted quad (including underscore/prefix/suffix adjacent quads).
+/// Anything else is redacted as a whole string.
+pub fn sanitize_display_label(raw: &str) -> String {
+    const REDACTED: &str = "[redacted]";
     let t = raw.trim();
-    let no_ws = !t.chars().any(char::is_whitespace);
-    let url_or_path = t.contains("://")
-        || t.to_ascii_lowercase().starts_with("op://")
-        || t.starts_with('/')
-        || t.starts_with("~/")
-        || t.contains('\\')
-        || t.contains('@')
-        || t.to_ascii_lowercase().ends_with(".md")
-        || (no_ws
-            && t.contains('.')
-            && (t.contains('/') || t.contains('?') || t.contains('=') || t.contains(':')));
-    let is_ip = t.parse::<std::net::IpAddr>().is_ok()
-        || t.trim_matches(|c| c == '[' || c == ']')
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok();
-    // Reject any URL/path-shaped label as a whole before embedded-IP masking; masking an IP
-    // inside a URL would leave host/port/path fragments exposed.
-    if url_or_path || is_ip {
-        return "[redacted]".to_string();
+    if t.is_empty() || t.len() > 64 {
+        return REDACTED.to_string();
     }
-    // Custom group/provider/quota labels may embed a private/LAN IPv4 inside ordinary-looking
-    // text (e.g. `custom-10.0.0.5`, `foo_10.0.0.1_bar`). Mask the literal using non-digit
-    // boundaries so underscore-adjacent addresses are not missed.
-    if let Some(masked) = mask_embedded_ipv4_non_digit(t) {
-        return masked;
+    if t.contains("://")
+        || t.contains('\\')
+        || t.contains("..")
+        || t.contains('?')
+        || t.contains('#')
+        || t.contains('@')
+        || t.contains('%')
+        || t.starts_with('~')
+        || t.starts_with('/')
+    {
+        return REDACTED.to_string();
+    }
+    let is_safe_component = |part: &str| -> bool {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    let form_ok = if let Some(slug) = t.strip_prefix("group/") {
+        is_safe_component(slug)
+    } else if t.contains('/') {
+        false
+    } else if let Some((adapter, subtool)) = t.split_once(':') {
+        if subtool.contains(':') || subtool.starts_with('/') || subtool.starts_with(|c: char| c.is_ascii_digit()) {
+            false
+        } else {
+            is_safe_component(adapter) && is_safe_component(subtool)
+        }
+    } else {
+        is_safe_component(t)
+    };
+    if !form_ok {
+        return REDACTED.to_string();
+    }
+    // Reject any dotted IPv4 wherever it appears inside the label. Split on '.', slide a
+    // 4-segment window, trim leading non-digits from the first segment and trailing non-digits
+    // from the last segment; if all four numeric values are 0..=255 reject the whole label.
+    let segments: Vec<&str> = t.split('.').collect();
+    if segments.len() >= 4 {
+        for window in segments.windows(4) {
+            let first = window[0].trim_start_matches(|c: char| !c.is_ascii_digit());
+            let last = window[3].trim_end_matches(|c: char| !c.is_ascii_digit());
+            if first.is_empty()
+                || last.is_empty()
+                || !first.chars().all(|c| c.is_ascii_digit())
+                || !last.chars().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let mut values = [0u16; 4];
+            let mut ok = true;
+            for (idx, part) in [first, window[1], window[2], last].iter().enumerate() {
+                if idx > 0 && idx < 3 && !part.chars().all(|c| c.is_ascii_digit()) {
+                    ok = false;
+                    break;
+                }
+                match part.parse::<u16>() {
+                    Ok(v) if v <= 255 => values[idx] = v,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && values.iter().all(|v| *v <= 255) {
+                return REDACTED.to_string();
+            }
+        }
     }
     t.to_string()
 }
@@ -427,8 +425,8 @@ pub fn build_status_report(
         let kind = pcfg.map(|p| p.kind.clone()).unwrap_or_else(|| "search".to_string());
         let billing = billing_str(channels_state.config.provider_billing(&pid));
         let qg_raw = channels_state.config.provider_quota_group(&pid);
-        let qg = privacy_safe_label(&qg_raw);
-        let pid_out = privacy_safe_label(&pid);
+        let qg = sanitize_display_label(&qg_raw);
+        let pid_out = sanitize_display_label(&pid);
         let qkey = format!("@quota:{}", qg_raw);
 
         let academic_family = matches!(
@@ -625,7 +623,7 @@ pub fn build_status_report(
             pid.clone(),
             ProviderStatus {
                 id: pid_out,
-                kind: privacy_safe_label(&kind),
+                kind: sanitize_display_label(&kind),
                 billing,
                 quota_group: qg,
                 state: state.to_string(),
@@ -672,7 +670,7 @@ pub fn build_status_report(
                     .unwrap_or_else(|| "missing_config".to_string())
             };
             members_out.push(GroupMemberStatus {
-                provider_id: privacy_safe_label(&mem.provider_id),
+                provider_id: sanitize_display_label(&mem.provider_id),
                 state: member_state,
                 priority: mem.priority,
             });
@@ -685,11 +683,11 @@ pub fn build_status_report(
             _ => down_groups += 1,
         }
         groups_out.push(GroupStatus {
-            id: privacy_safe_label(&grp.id),
-            name: sanitize_status_text(&grp.name),
+            id: sanitize_display_label(&grp.id),
+            name: sanitize_display_label(&grp.name),
             routing: routing_str.to_string(),
             state: gstate,
-            active_primary: active_primary.map(|p| privacy_safe_label(&p)),
+            active_primary: active_primary.map(|p| sanitize_display_label(&p)),
             members: members_out,
         });
     }
@@ -796,7 +794,7 @@ pub fn build_status_report(
         config_reload_error: channels_state
             .last_reload_error
             .as_deref()
-            .map(sanitize_status_text),
+            .map(sanitize_display_label),
         summary,
         groups: is_full.then_some(groups_out),
         providers: is_full.then_some(providers_out),
@@ -836,6 +834,46 @@ mod tests {
             } else {
                 std::env::remove_var(self.key);
             }
+        }
+    }
+
+    #[test]
+    fn test_sanitize_display_label_whitelist_and_ipv4_sliding_rejection() {
+        for raw in [
+            "group/web",
+            "group/cn-social",
+            "opencli:mdn",
+            "composio:reddit",
+            "tikhub-wechat",
+            "monid:x",
+            "obsidian_qmd",
+            "model_search:gpt",
+        ] {
+            assert_eq!(sanitize_display_label(raw), raw, "must preserve {raw}");
+        }
+        for raw in [
+            "10.0.0.1",
+            "_10.0.0.1",
+            "foo_192.168.1.5_bar",
+            "2026.10.0.0.1",
+            "v1.172.16.0.1.suffix",
+            "v2.192.168.1.9",
+            "foo_10.0.0.1_bar",
+            "127.0.0.1",
+            "team_https://10.0.0.1:8080/secret/path",
+            "team_http://internal.corp:8443/admin",
+            "https://10.0.0.1/x",
+            "corp.local/secret",
+            "foo:12",
+            "foo:/x",
+            "a/b",
+            "~home",
+            "foo..bar",
+            "alice@example.com",
+            "percent%20value",
+            "",
+        ] {
+            assert_eq!(sanitize_display_label(raw), "[redacted]", "must redact {raw}");
         }
     }
 

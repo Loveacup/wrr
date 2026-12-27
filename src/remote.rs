@@ -468,6 +468,14 @@ impl RemoteHubClient {
 
     /// Forward a full `POST /v1/query` request to the first reachable remote `wrr serve` hub.
     pub async fn query(&self, payload: &RemoteQueryRequest) -> Result<QueryResponse> {
+        self.query_inner(payload, true).await
+    }
+
+    async fn query_inner(
+        &self,
+        payload: &RemoteQueryRequest,
+        track_remote: bool,
+    ) -> Result<QueryResponse> {
         let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let direct = direct_protocol() && payload.judge.as_deref() != Some("heuristic");
@@ -534,6 +542,11 @@ impl RemoteHubClient {
                 resp.capped_estimated_cost_usd,
                 resp.cost_cap_reason.clone(),
             );
+        }
+        if track_remote {
+            let mut sources: Vec<String> = payload.sources.clone().unwrap_or_default();
+            sources.extend(response_display_sources(&resp));
+            record_remote_query_result(&sources, &resp);
         }
         Ok(resp)
     }
@@ -655,6 +668,13 @@ impl RemoteHubClient {
         if !existing_taint.is_empty() {
             crate::types::apply_open_restrictions(&mut opened, existing_taint);
         }
+        if !opened.cost_capped && !opened.source.trim().is_empty() && opened.source != "cost_capped" {
+            crate::usage_ledger::record_remote_attempts(
+                &[opened.source.clone()],
+                1,
+                opened.estimated_cost_usd,
+            );
+        }
         Ok(opened)
     }
 
@@ -690,7 +710,7 @@ impl RemoteHubClient {
         }
         let started = Instant::now();
         let result: Result<Vec<EvidenceItem>> = async {
-            let resp = self.query(&payload).await?;
+            let resp = self.query_inner(&payload, false).await?;
             let advisory_checkpoint = resp.status == "checkpoint"
                 && matches!(
                     resp.checkpoint,
@@ -702,6 +722,9 @@ impl RemoteHubClient {
             if !resp.source_errors.is_empty() || (resp.status != "ok" && !advisory_checkpoint) {
                 anyhow::bail!("hub source {source_id} failed or requires authorization");
             }
+            let mut sources: Vec<String> = vec![source_id.to_string()];
+            sources.extend(response_display_sources(&resp));
+            record_remote_query_result(&sources, &resp);
             Ok(map_remote_query_response_to_evidence(
                 source_id,
                 resp,
@@ -717,6 +740,32 @@ impl RemoteHubClient {
             .await;
         result
     }
+}
+
+fn response_display_sources(resp: &QueryResponse) -> Vec<String> {
+    let mut sources: Vec<String> = resp.sources_used.clone();
+    for item in &resp.evidence {
+        if !item.source.trim().is_empty() {
+            sources.push(item.source.clone());
+        }
+    }
+    sources
+}
+
+fn record_remote_query_result(sources: &[String], resp: &QueryResponse) {
+    let has_work = !resp.sources_used.is_empty()
+        || !resp.evidence.is_empty()
+        || !resp.citations.is_empty();
+    if resp.cost_capped && !has_work {
+        return;
+    }
+    let attempts: u64 = resp
+        .hop_trace
+        .iter()
+        .map(|trace| trace.attempts)
+        .sum::<u64>();
+    let cost = resp.estimated_cost_usd.max(0.0);
+    crate::usage_ledger::record_remote_attempts(sources, attempts, cost);
 }
 
 fn normalize_preserved_source_family(
