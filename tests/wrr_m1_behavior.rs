@@ -31,7 +31,9 @@ use wrr::sources::web_apis::BochaAdapter;
 use wrr::sources::{SourceAdapter, SourceRegistry};
 use wrr::sources::github::GitHubAdapter;
 use wrr::types::{DeliveryMode, EvidenceItem, EvidenceTier, HealthStatus, ReadDepth};
-use wrr::decision::JudgeMode;
+use wrr::decision::heuristic_judge::HeuristicJudge;
+use wrr::decision::local_judge::LocalOpenAiJudge;
+use wrr::decision::{DecisionJudge, DecisionRouter, JudgeMode, SourceDescriptor};
 use wrr::verify::{QueryOptions, ResearchEngine};
 
 #[derive(Clone, Debug)]
@@ -1601,14 +1603,15 @@ async fn m1_b3_linkup_depth_only_explicit_deep_for_direct_and_group_multi_hop() 
         }
     }
 
-    // Jev multi-hop and max_hops>1 never set deep implicitly; only explicit deep does.
+    // Restored legacy multi-hop routing semantics: max_hops>1 and Jev set `.deep` for
+    // planning/quick-gate purposes, but provider depth stays standard unless --deep was explicit.
     let hops_only = QueryOptions {
         judge_mode: JudgeMode::Auto,
         delivery_mode: DeliveryMode::Batch,
         ..Default::default()
     }
     .with_depth(false, Some(2));
-    assert!(!hops_only.deep);
+    assert!(hops_only.deep && hops_only.implicit_deep);
     assert_eq!(hops_only.max_hops, 2);
     let jev = QueryOptions {
         judge_mode: JudgeMode::Jev,
@@ -1616,7 +1619,7 @@ async fn m1_b3_linkup_depth_only_explicit_deep_for_direct_and_group_multi_hop() 
         ..Default::default()
     }
     .with_depth(false, None);
-    assert!(!jev.deep, "Jev multi-hop without --deep must stay non-deep");
+    assert!(jev.deep && jev.implicit_deep, "Jev keeps legacy multi-hop deep semantics");
     assert!(jev.max_hops > 1);
     let explicit_deep = QueryOptions {
         judge_mode: JudgeMode::Auto,
@@ -1624,7 +1627,7 @@ async fn m1_b3_linkup_depth_only_explicit_deep_for_direct_and_group_multi_hop() 
         ..Default::default()
     }
     .with_depth(true, Some(2));
-    assert!(explicit_deep.deep, "explicit --deep sets deep");
+    assert!(explicit_deep.deep && !explicit_deep.implicit_deep, "explicit --deep sets deep");
 }
 
 #[tokio::test]
@@ -1883,12 +1886,15 @@ async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok
         assert!(profile.is_isolated());
         assert!(profile.effective_github_public_only());
         let dir = tempfile::tempdir().unwrap();
-        let (gh_base, _gh_cap) = spawn_http_stub(vec![
+        let (gh_base, gh_cap) = spawn_http_stub(vec![
             ResponseSpec::json(200, private_repo_response.clone()),
             ResponseSpec::json(200, private_repo_response.clone()),
         ])
         .await;
-        let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+        let sec = secrets(&[
+            ("BRAVE_API_KEY", "dummy-brave"),
+            ("GITHUB_TOKEN", "mock-github-token-isolated-seat"),
+        ]);
         let gh = GitHubAdapter::with_api_base(sec.clone(), gh_base, None).with_profile(profile.clone());
         let brave_calls = Arc::new(AtomicUsize::new(0));
         let mut stubs: Vec<Arc<dyn SourceAdapter>> = vec![
@@ -1931,7 +1937,8 @@ async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok
             assert!(res.is_err(), "{tenant}: private source {private_id} must be rejected");
         }
 
-        // 2) Actual private GitHub stub response produces no evidence.
+        // 2) Actual private GitHub stub response produces no evidence; loopback must be hit
+        // anonymously with exact call count and errors must never be swallowed.
         {
             let resp = engine
                 .run_query(QueryOptions {
@@ -1942,15 +1949,27 @@ async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok
                     max_hops: 1,
                     ..Default::default()
                 })
-                .await;
-            if let Ok(resp) = resp {
+                .await
+                .unwrap_or_else(|e| panic!("{tenant}: isolated github query must not swallow error: {e}"));
+            assert!(
+                !resp.evidence.iter().any(|e| e.source == "github"
+                    || e.title.contains("private-secret")
+                    || e.snippet.contains("PRIVATE_STUB_SECRET")
+                    || e.locator.contains("private-secret")),
+                "{tenant}: private GitHub stub response must not produce results: {:?}",
+                resp.evidence
+            );
+            let reqs = gh_cap.lock().unwrap();
+            assert_eq!(
+                reqs.len(),
+                2,
+                "{tenant}: isolated github must hit repos+issues loopback stub exactly twice (code skipped)"
+            );
+            for req in reqs.iter() {
                 assert!(
-                    !resp.evidence.iter().any(|e| e.source == "github"
-                        || e.title.contains("private-secret")
-                        || e.snippet.contains("PRIVATE_STUB_SECRET")
-                        || e.locator.contains("private-secret")),
-                    "{tenant}: private GitHub stub response must not produce results: {:?}",
-                    resp.evidence
+                    !req.headers.contains_key("authorization"),
+                    "{tenant}: isolated github must never forward token: {}",
+                    req.line
                 );
             }
         }
@@ -2000,5 +2019,673 @@ async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R2 targeted-fix cross-platform red/green contracts (no cfg(unix)).
+// ---------------------------------------------------------------------------
+
+fn planner_response(queries: serde_json::Value) -> ResponseSpec {
+    let content = json!({ "queries": queries }).to_string();
+    ResponseSpec::json(
+        200,
+        json!({
+            "model": "mock-planner",
+            "choices": [{"message": {"role": "assistant", "content": content}}]
+        }),
+    )
+}
+
+fn generic_judge_response() -> ResponseSpec {
+    let content = json!({
+        "queries": {"opencli": ["wiki rust"]},
+        "selected_sources": ["opencli"],
+        "scores": {},
+        "dropped_injection_ids": [],
+        "answerable": 0.9,
+        "claims": [],
+        "leads": [],
+        "gaps": [],
+        "supported": true,
+        "contradicted": false,
+        "confidence": 0.9,
+        "rationale": "stub",
+        "action": "stop",
+        "next_queries": []
+    })
+    .to_string();
+    ResponseSpec::json(
+        200,
+        json!({
+            "model": "mock-judge",
+            "choices": [{"message": {"role": "assistant", "content": content}}]
+        }),
+    )
+}
+
+fn engine_with_planner_stub(
+    dir: &std::path::Path,
+    profile: ProfileConfig,
+    sec: SecretStore,
+    opencli_bin: String,
+    planner_base: &str,
+) -> ResearchEngine {
+    let mut reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
+        .with_profile(profile.clone());
+    reg = reg.with_adapter(Arc::new(OpenCliAdapter::with_bin(opencli_bin)));
+    let mut router = DecisionRouter::new(JudgeMode::Auto, sec.clone());
+    router.planner = Arc::new(LocalOpenAiJudge::with_endpoint(
+        planner_base.to_string(),
+        "mock-planner",
+        Some("planner-stub-key".into()),
+        sec.clone(),
+    ));
+    router.local = Arc::new(LocalOpenAiJudge::with_endpoint(
+        planner_base.to_string(),
+        "mock-judge",
+        Some("planner-stub-key".into()),
+        sec.clone(),
+    ));
+    ResearchEngine::with_components(JudgeMode::Auto, sec, reg)
+        .with_router(router)
+        .with_profile(profile)
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_cache_dir(dir.join("cache"))
+        .with_state_dir(dir.join("state"))
+}
+
+#[tokio::test]
+async fn m1_r2_red_generic_opencli_multiquery_site_filter_all_orders() {
+    let orders: Vec<(&str, Vec<&str>, bool)> = vec![
+        ("pubmed_only", vec!["pubmed rust"], false),
+        ("pubmed_then_wiki", vec!["pubmed rust", "wiki rust"], true),
+        ("wiki_then_pubmed", vec!["wiki rust", "pubmed rust"], true),
+    ];
+    for (label, queries, expect_wiki) in orders {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = mock_opencli_spawn_log(dir.path(), "mock-opencli-req");
+        let (planner_base, planner_cap) = spawn_http_stub(vec![
+            planner_response(json!({ "opencli": queries.clone() })),
+            generic_judge_response(),
+        ])
+        .await;
+        let profile = ProfileConfig {
+            disabled_sources: vec!["academic".into()],
+            ..Default::default()
+        };
+        let sec = secrets(&[]);
+        let engine = engine_with_planner_stub(
+            dir.path(),
+            profile,
+            sec,
+            bin,
+            &planner_base,
+        );
+        let res = engine
+            .run_query(QueryOptions {
+                question: "rust research".into(),
+                judge_mode: JudgeMode::Auto,
+                explicit_sources: Some(vec!["opencli".into()]),
+                delivery_mode: DeliveryMode::Batch,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(res.is_ok(), "{label}: query must complete without swallowed error: {res:?}");
+        assert!(
+            !planner_cap.lock().unwrap().is_empty(),
+            "{label}: formal planner stub must have been called"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !logged.contains("pubmed"),
+            "{label}: disabled academic site pubmed must have ZERO child process calls, log={logged:?}"
+        );
+        if expect_wiki {
+            assert!(
+                logged.contains("wikipedia"),
+                "{label}: non-disabled wiki site must still execute, log={logged:?}"
+            );
+        } else {
+            assert!(
+                !log.exists(),
+                "{label}: all-disabled plan must spawn zero opencli processes"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_r2_red_multihop_max_hops_and_linkup_explicit_deep_contract() {
+    // Restored legacy contract: max_hops>1 and Jev keep multi-hop planning active, while
+    // actual Linkup `deep` requests remain gated strictly by explicit --deep.
+    let hops_only = QueryOptions {
+        judge_mode: JudgeMode::Auto,
+        delivery_mode: DeliveryMode::Fast,
+        explicit_sources: Some(vec!["linkup".into()]),
+        ..Default::default()
+    }
+    .with_depth(false, Some(2));
+    assert!(hops_only.deep, "--max-hops 2 must preserve legacy deep multi-hop semantics");
+    assert_eq!(hops_only.max_hops, 2);
+    assert_ne!(hops_only.delivery_mode, DeliveryMode::Fast);
+
+    let jev = QueryOptions {
+        judge_mode: JudgeMode::Jev,
+        delivery_mode: DeliveryMode::Fast,
+        explicit_sources: Some(vec!["linkup".into()]),
+        ..Default::default()
+    }
+    .with_depth(false, None);
+    assert!(jev.deep && jev.max_hops > 1 && jev.delivery_mode != DeliveryMode::Fast);
+
+    // Actual Linkup request depth: standard when `--deep` was not explicitly passed, deep only
+    // when explicitly passed, even though legacy `.deep` is true for multi-hop routing.
+    for (explicit_deep, expected_depth) in [(false, "standard"), (true, "deep")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, captured) = spawn_http_stub(vec![ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Hit", "url": "https://example.com/hit", "snippet": "ok"}]}),
+        )])
+        .await;
+        let sec = secrets(&[("LINKUP_API_KEY", "linkup-contract-key")]);
+        let linkup = LinkupAdapter::with_api_base(sec.clone(), format!("{}/v1", base));
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            ProfileConfig::default(),
+            sec,
+            vec![Arc::new(linkup)],
+        );
+        let res = engine
+            .run_query(
+                QueryOptions {
+                    question: "rust async multi hop".into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    explicit_sources: Some(vec!["linkup".into()]),
+                    delivery_mode: DeliveryMode::Batch,
+                    max_hops: 2,
+                    ..Default::default()
+                }
+                .with_depth(explicit_deep, Some(2)),
+            )
+            .await;
+        assert!(res.is_ok(), "linkup query failed: {res:?}");
+        let reqs = captured.lock().unwrap();
+        assert!(!reqs.is_empty(), "linkup loopback stub must be called");
+        for req in reqs.iter() {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(
+                body["depth"], expected_depth,
+                "explicit_deep={explicit_deep} must control Linkup request depth"
+            );
+        }
+    }
+}
+
+struct EventStub {
+    id: String,
+    calls: Arc<AtomicUsize>,
+    return_items: bool,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl SourceAdapter for EventStub {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn display_name(&self) -> &str {
+        "EventStub"
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push(format!("start:{}", self.id));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        self.events.lock().unwrap().push(format!("end:{}", self.id));
+        if self.return_items {
+            Ok(vec![evidence(&self.id, &format!("{}-result", self.id))])
+        } else {
+            Err(anyhow::anyhow!("stub exhaustion"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_r2_red_heuristic_social_free_first_batched_escalation() {
+    // Heuristic ordering rationale and free-before-paid selection for all three platforms.
+    let platforms = [
+        ("reddit discussion", "monid:reddit", "tikhub-reddit", "composio:reddit"),
+        ("twitter thread", "monid:x", "tikhub-twitter", "composio:twitter"),
+        ("youtube video", "monid:youtube", "tikhub-youtube", "composio:youtube"),
+    ];
+    for (question, free_id, paid_id, comp_id) in platforms {
+        let descs = vec![
+            SourceDescriptor {
+                id: paid_id.to_string(),
+                display_name: paid_id.to_string(),
+                dialect_hint: "social".into(),
+                is_scout: false,
+                health: HealthStatus::Ok,
+            },
+            SourceDescriptor {
+                id: free_id.to_string(),
+                display_name: free_id.to_string(),
+                dialect_hint: "social".into(),
+                is_scout: false,
+                health: HealthStatus::Ok,
+            },
+            SourceDescriptor {
+                id: comp_id.to_string(),
+                display_name: comp_id.to_string(),
+                dialect_hint: "social".into(),
+                is_scout: false,
+                health: HealthStatus::OptionalUnconfigured,
+            },
+        ];
+        let sel = HeuristicJudge::new()
+            .select_sources(question, None, &descs)
+            .await
+            .unwrap();
+        let pos_free = sel
+            .selected_sources
+            .iter()
+            .position(|s| s == free_id)
+            .unwrap_or_else(|| panic!("{question}: free {free_id} must be selected: {:?}", sel.selected_sources));
+        let pos_paid = sel
+            .selected_sources
+            .iter()
+            .position(|s| s == paid_id)
+            .unwrap_or_else(|| panic!("{question}: paid {paid_id} must be selected: {:?}", sel.selected_sources));
+        assert!(
+            pos_free < pos_paid,
+            "{question}: free {free_id} must precede paid {paid_id}: {:?}",
+            sel.selected_sources
+        );
+        assert!(
+            !sel.rationale.contains("Exa #1"),
+            "{question}: stale Exa #1 rationale must be corrected: {}",
+            sel.rationale
+        );
+
+        // 1) Free hit: paid TikHub must receive ZERO calls.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sec = secrets(&[("MONID_API_KEY", "monid-test-key")]);
+            let engine = engine_with_profile_and_stubs(
+                dir.path(),
+                ProfileConfig::default(),
+                sec,
+                vec![
+                    Arc::new(EventStub {
+                        id: free_id.into(),
+                        calls: free_calls.clone(),
+                        return_items: true,
+                        events: events.clone(),
+                    }),
+                    Arc::new(EventStub {
+                        id: paid_id.into(),
+                        calls: paid_calls.clone(),
+                        return_items: true,
+                        events: events.clone(),
+                    }),
+                ],
+            );
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: true,
+                    delivery_mode: DeliveryMode::Batch,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("automatic social query must succeed");
+            assert_eq!(free_calls.load(Ordering::SeqCst), 1, "{question}: free lane runs once");
+            assert_eq!(
+                paid_calls.load(Ordering::SeqCst),
+                0,
+                "{question}: free hit must skip paid TikHub entirely"
+            );
+            assert!(
+                resp.evidence.iter().any(|e| e.source == free_id),
+                "{question}: free evidence expected, evidence={:?}",
+                resp.evidence
+            );
+            assert!(!resp.evidence.iter().any(|e| e.source == paid_id));
+        }
+
+        // 2) Free exhausted/fails: only then escalate to paid TikHub, strictly after free completes.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sec = secrets(&[("MONID_API_KEY", "monid-test-key")]);
+            let engine = engine_with_profile_and_stubs(
+                dir.path(),
+                ProfileConfig::default(),
+                sec,
+                vec![
+                    Arc::new(EventStub {
+                        id: free_id.into(),
+                        calls: free_calls.clone(),
+                        return_items: false,
+                        events: events.clone(),
+                    }),
+                    Arc::new(EventStub {
+                        id: paid_id.into(),
+                        calls: paid_calls.clone(),
+                        return_items: true,
+                        events: events.clone(),
+                    }),
+                ],
+            );
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: true,
+                    delivery_mode: DeliveryMode::Batch,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("paid escalation after free failure must not fail query");
+            assert_eq!(free_calls.load(Ordering::SeqCst), 1, "{question}: free lane attempted");
+            assert_eq!(
+                paid_calls.load(Ordering::SeqCst),
+                1,
+                "{question}: paid escalation runs only after free exhaustion"
+            );
+            let ev = events.lock().unwrap().clone();
+            let free_end = ev.iter().position(|e| e == &format!("end:{free_id}")).expect("free end recorded");
+            let paid_start = ev.iter().position(|e| e == &format!("start:{paid_id}")).expect("paid start recorded");
+            assert!(
+                free_end < paid_start,
+                "{question}: paid must not launch in the same batch before free completes: {ev:?}"
+            );
+            assert!(resp.evidence.iter().any(|e| e.source == paid_id));
+        }
+
+        // 3) Existing paid lock remains: without --allow-paid TikHub gets zero calls.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let free_calls = Arc::new(AtomicUsize::new(0));
+            let paid_calls = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sec = secrets(&[("MONID_API_KEY", "monid-test-key")]);
+            let engine = engine_with_profile_and_stubs(
+                dir.path(),
+                ProfileConfig::default(),
+                sec,
+                vec![
+                    Arc::new(EventStub {
+                        id: free_id.into(),
+                        calls: free_calls.clone(),
+                        return_items: false,
+                        events: events.clone(),
+                    }),
+                    Arc::new(EventStub {
+                        id: paid_id.into(),
+                        calls: paid_calls.clone(),
+                        return_items: true,
+                        events: events.clone(),
+                    }),
+                ],
+            );
+            let _ = engine
+                .run_query(QueryOptions {
+                    question: question.into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    allow_paid_providers: false,
+                    delivery_mode: DeliveryMode::Batch,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(free_calls.load(Ordering::SeqCst), 1, "{question}: free lane still runs");
+            assert_eq!(
+                paid_calls.load(Ordering::SeqCst),
+                0,
+                "{question}: paid lock must zero TikHub calls without --allow-paid"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_r2_red_github_authorized_private_vs_public_only_fail_closed() {
+    let private_repo = json!({
+        "full_name": "tenant/private-secret",
+        "html_url": "https://github.com/tenant/private-secret",
+        "private": true,
+        "description": "PRIVATE_REPO_DESCRIPTION_SECRET",
+        "stargazers_count": 7
+    });
+    let private_code = json!({
+        "items": [{
+            "html_url": "https://github.com/tenant/private-secret/blob/main/src/lib.rs",
+            "path": "src/lib.rs",
+            "repository": {
+                "full_name": "tenant/private-secret",
+                "private": true,
+                "description": "PRIVATE_CODE_REPO_SECRET"
+            }
+        }]
+    });
+    let private_issue = json!({
+        "items": [{
+            "html_url": "https://github.com/tenant/private-secret/issues/1",
+            "title": "PRIVATE_ISSUE_TITLE_SECRET",
+            "body": "PRIVATE_ISSUE_BODY_SECRET",
+            "private": true,
+            "repository": {"private": true}
+        }]
+    });
+
+    // 1) Non-isolated authorized query must send token and retain private repositories/code/issues.
+    {
+        let (base, captured) = spawn_http_stub(vec![
+            ResponseSpec::json(200, json!({"items": [private_repo.clone()]})),
+            ResponseSpec::json(200, private_code.clone()),
+            ResponseSpec::json(200, private_issue.clone()),
+        ])
+        .await;
+        let sec = secrets(&[("GITHUB_TOKEN", "mock-github-token-authorized")]);
+        let adapter = GitHubAdapter::with_api_base(sec, base, None)
+            .with_profile(ProfileConfig::default());
+        assert!(!adapter.is_public_only(), "default non-isolated profile is authorized");
+        let items = adapter
+            .search("rust tokio", 8)
+            .await
+            .expect("authorized private search result must not be swallowed as error");
+        assert!(
+            items.iter().any(|i| i.locator.contains("tenant/private-secret") && i.metadata["kind"] == json!("repository")),
+            "authorized search must retain private repository result: {items:?}"
+        );
+        assert!(
+            items.iter().any(|i| i.metadata["kind"] == json!("code")),
+            "authorized search must retain private code result: {items:?}"
+        );
+        assert!(
+            items.iter().any(|i| i.title == "PRIVATE_ISSUE_TITLE_SECRET"),
+            "authorized search must retain private issue result: {items:?}"
+        );
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "authorized search must hit repos+code+issues loopback stub exactly");
+        for req in reqs.iter() {
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer mock-github-token-authorized"),
+                "authorized query must authenticate every REST call: {}",
+                req.line
+            );
+        }
+    }
+
+    // 2) Isolated/public-only mode remains strict fail-closed anonymous REST with private filtering.
+    {
+        let (base, captured) = spawn_http_stub(vec![
+            ResponseSpec::json(200, json!({"items": [private_repo.clone()]})),
+            ResponseSpec::json(200, private_issue.clone()),
+        ])
+        .await;
+        let sec = secrets(&[("GITHUB_TOKEN", "mock-github-token-public-only")]);
+        let adapter = GitHubAdapter::with_api_base(sec, base, None).with_profile(ProfileConfig {
+            github_public_only: true,
+            ..Default::default()
+        });
+        assert!(adapter.is_public_only());
+        let items = adapter
+            .search("rust tokio", 8)
+            .await
+            .expect("public-only search with private-only stub must succeed without swallowing errors");
+        assert!(items.is_empty(), "public-only mode must drop private results: {items:?}");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "public-only search hits repos+issues only (code endpoint skipped)");
+        for req in reqs.iter() {
+            assert!(
+                !req.headers.contains_key("authorization"),
+                "public-only request must never forward token: {}",
+                req.line
+            );
+        }
+    }
+}
+
+fn cli_command_with_empty_home(root: &std::path::Path, profile: &Value) -> tokio::process::Command {
+    let config = root.join("profile.json");
+    std::fs::write(&config, profile.to_string()).unwrap();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_wrr"));
+    let mut paths = vec![root.to_path_buf()];
+    if let Some(p) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&p));
+    }
+    let path_val = std::env::join_paths(paths).unwrap();
+    cmd.env_clear()
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("PATH", path_val)
+        .env("WRR_CACHE_DIR", root.join("cache"))
+        .env("WRR_PROFILE_PATH", config);
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT", "COMSPEC"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd
+}
+
+#[tokio::test]
+async fn m1_r2_cli_formal_entry_opencli_multiquery_orders() {
+    let orders: Vec<(&str, Vec<&str>, bool)> = vec![
+        ("cli_pubmed_only", vec!["pubmed rust"], false),
+        ("cli_pubmed_then_wiki", vec!["pubmed rust", "wiki rust"], true),
+        ("cli_wiki_then_pubmed", vec!["wiki rust", "pubmed rust"], true),
+    ];
+    for (label, queries, expect_wiki) in orders {
+        let root = tempfile::tempdir().unwrap();
+        let (_bin, log) = mock_opencli_spawn_log(root.path(), "opencli");
+        let (planner_base, planner_cap) = spawn_http_stub(vec![
+            planner_response(json!({ "opencli": queries.clone() })),
+            generic_judge_response(),
+        ])
+        .await;
+        let profile = json!({
+            "disabled_sources": ["academic"],
+            "planner_url": planner_base,
+            "planner_model": "mock-planner",
+            "local_judge_url": planner_base,
+            "local_judge_model": "mock-judge"
+        });
+        let out = cli_command_with_empty_home(root.path(), &profile)
+            .args([
+                "query",
+                "rust research",
+                "--sources",
+                "opencli",
+                "--mode",
+                "batch",
+                "--max-hops",
+                "1",
+                "--judge",
+                "auto",
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label}: formal CLI failed status={:?} stderr={} stdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report.is_object(), "{label}: JSON report expected");
+        assert!(
+            !planner_cap.lock().unwrap().is_empty(),
+            "{label}: formal CLI must call loopback planner"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !logged.contains("pubmed"),
+            "{label}: formal CLI disabled pubmed must have ZERO child calls, log={logged:?}"
+        );
+        if expect_wiki {
+            assert!(
+                logged.contains("wikipedia"),
+                "{label}: formal CLI non-disabled wiki must still run, log={logged:?}"
+            );
+        } else {
+            assert!(!log.exists(), "{label}: formal CLI all-disabled plan must not spawn, log={logged:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_r2_cli_formal_entry_preserves_max_hops_two() {
+    for (label, sources) in [
+        ("cli_linkup_hops2", "linkup"),
+        ("cli_tavily_exa_hops2", "tavily,exa"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let profile = json!({});
+        let out = cli_command_with_empty_home(root.path(), &profile)
+            .args([
+                "query",
+                "aurora",
+                "--sources",
+                sources,
+                "--max-hops",
+                "2",
+                "--judge",
+                "heuristic",
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label}: formal CLI failed status={:?} stderr={} stdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["max_hops"], 2,
+            "{label}: formal CLI must keep max_hops=2 (no degradation to 1): {report}"
+        );
     }
 }

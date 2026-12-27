@@ -373,6 +373,9 @@ pub struct QueryOptions {
     pub delivery_mode: DeliveryMode,
     pub explicit_sources: Option<Vec<String>>,
     pub deep: bool,
+    /// True when `deep` was derived from max_hops>1/Jev rather than explicit `--deep`.
+    /// Used only to keep provider depth flags (e.g. Linkup) standard unless --deep was explicit.
+    pub implicit_deep: bool,
     pub exclude_sources: Vec<String>,
     pub tags: Vec<String>,
     pub max_hops: usize,
@@ -414,7 +417,10 @@ pub fn is_explicit_fast_sources(explicit: Option<&[String]>) -> bool {
 
 impl QueryOptions {
     pub fn with_depth(mut self, deep: bool, hops: Option<usize>) -> Self {
-        self.deep = deep;
+        let implicit = !deep
+            && (hops.is_some_and(|v| v > 1) || self.judge_mode == JudgeMode::Jev);
+        self.implicit_deep = implicit;
+        self.deep = deep || implicit;
         self.max_hops = hops.unwrap_or(3);
         if self.deep && self.delivery_mode == DeliveryMode::Fast {
             self.delivery_mode = DeliveryMode::Auto;
@@ -444,6 +450,7 @@ impl Default for QueryOptions {
             delivery_mode: DeliveryMode::Auto,
             explicit_sources: None,
             deep: false,
+            implicit_deep: false,
             exclude_sources: Vec::new(),
             tags: Vec::new(),
             max_hops: 3,
@@ -1357,16 +1364,6 @@ impl ResearchEngine {
                     {
                         continue;
                     }
-                    if pid.eq_ignore_ascii_case("opencli")
-                        && generic_opencli_final_site_blocked(
-                            &self.sources,
-                            channels_cfg,
-                            &opts.exclude_sources,
-                            &opts.question,
-                        )
-                    {
-                        continue;
-                    }
                     if !source_allowed_by_groups(pid, opts.allowed_groups.as_deref(), channels_cfg) {
                         continue;
                     }
@@ -1516,16 +1513,6 @@ impl ResearchEngine {
                 return false;
             }
             if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) {
-                return false;
-            }
-            if id.eq_ignore_ascii_case("opencli")
-                && generic_opencli_final_site_blocked(
-                    &self.sources,
-                    channels_cfg,
-                    &opts.exclude_sources,
-                    &opts.question,
-                )
-            {
                 return false;
             }
             if id.eq_ignore_ascii_case("academic")
@@ -2344,10 +2331,37 @@ impl ResearchEngine {
             // 3. Concurrent source search fan-out (+ sequential failover for `order` groups)
             let plan_ms = plan_t0.elapsed().as_millis() as u64;
             let fetch_t0 = Instant::now();
-            let order_member_set: HashSet<String> = order_group_plans
+            // Automatic social lanes escalate in ordered batches: free Monid/Composio first,
+            // paid TikHub only after the free lane is exhausted (never same-batch fan-out).
+            let mut hop_order_group_plans = order_group_plans.clone();
+            if opts.explicit_sources.is_none() {
+                for (platform, free_ids, paid_id) in [
+                    ("reddit", &["monid:reddit", "composio:reddit"][..], "tikhub-reddit"),
+                    ("twitter", &["monid:x", "composio:twitter"][..], "tikhub-twitter"),
+                    ("youtube", &["monid:youtube", "composio:youtube"][..], "tikhub-youtube"),
+                ] {
+                    if !selected_source_ids.iter().any(|id| id == paid_id) {
+                        continue;
+                    }
+                    let mut lane: Vec<String> = Vec::new();
+                    for free_id in free_ids {
+                        if selected_source_ids.iter().any(|id| id == free_id)
+                            && !lane.iter().any(|id| id == free_id)
+                        {
+                            lane.push((*free_id).to_string());
+                        }
+                    }
+                    if !lane.is_empty() {
+                        lane.push(paid_id.to_string());
+                        hop_order_group_plans.push((format!("social:{platform}"), lane));
+                    }
+                }
+            }
+            let order_member_set: HashSet<String> = hop_order_group_plans
                 .iter()
                 .flat_map(|(_, members)| members.iter().cloned())
                 .collect();
+            let explicit_deep = opts.deep && !opts.implicit_deep;
             let resolve_adapter = |src_id: &str| -> Option<Arc<dyn SourceAdapter>> {
                 self.sources
                     .get(src_id)
@@ -2373,21 +2387,30 @@ impl ResearchEngine {
                 {
                     continue;
                 }
-                if src_id.eq_ignore_ascii_case("opencli")
-                    && qs.iter().all(|q| {
-                        generic_opencli_final_site_blocked(
-                            &self.sources,
-                            channels_cfg,
-                            &opts.exclude_sources,
-                            q,
-                        )
-                    })
-                {
-                    continue;
-                }
+                let filtered_queries: Vec<String>;
+                let candidate_queries: &[String] = if src_id.eq_ignore_ascii_case("opencli") {
+                    filtered_queries = qs
+                        .iter()
+                        .filter(|q| {
+                            !generic_opencli_final_site_blocked(
+                                &self.sources,
+                                channels_cfg,
+                                &opts.exclude_sources,
+                                q,
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    if filtered_queries.is_empty() {
+                        continue;
+                    }
+                    &filtered_queries
+                } else {
+                    qs
+                };
                 if let Some(adapter) = resolve_adapter(src_id) {
                     let query_limit = if src_id == "obsidian_qmd" { 2 } else { 1 };
-                    let queries: Vec<String> = qs.iter().take(query_limit).cloned().collect();
+                    let queries: Vec<String> = candidate_queries.iter().take(query_limit).cloned().collect();
                     if let Some(first) = queries.first() {
                         ledger.record_query(first);
                     }
@@ -2409,7 +2432,7 @@ impl ResearchEngine {
                                     group_key.as_deref(),
                                     &quota_label,
                                     is_remote_cascade,
-                                    opts.deep,
+                                    explicit_deep,
                                 )
                                 .await;
                             let elapsed = st0.elapsed().as_millis() as u64;
@@ -2442,7 +2465,7 @@ impl ResearchEngine {
             search_outputs.extend(parallel_outputs);
 
             // Execute `order` groups sequentially with automatic failover to the next ready member.
-            for (_gid, members) in &order_group_plans {
+            for (_gid, members) in &hop_order_group_plans {
                 for src_id in members {
                     if let Some(&got) = parallel_ran_got_items.get(src_id) {
                         if got {
@@ -2456,19 +2479,17 @@ impl ResearchEngine {
                     let Some(adapter) = resolve_adapter(src_id) else {
                         continue;
                     };
-                    let Some(query) = qs.first() else {
+                    let Some(query) = qs.iter().find(|q| {
+                        !(src_id.eq_ignore_ascii_case("opencli")
+                            && generic_opencli_final_site_blocked(
+                                &self.sources,
+                                channels_cfg,
+                                &opts.exclude_sources,
+                                q,
+                            ))
+                    }) else {
                         continue;
                     };
-                    if src_id.eq_ignore_ascii_case("opencli")
-                        && generic_opencli_final_site_blocked(
-                            &self.sources,
-                            channels_cfg,
-                            &opts.exclude_sources,
-                            query,
-                        )
-                    {
-                        continue;
-                    }
                     ledger.record_query(query);
                     let (group_key, quota_label) = resolve_quota_key(src_id);
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
@@ -2481,7 +2502,7 @@ impl ResearchEngine {
                             group_key.as_deref(),
                             &quota_label,
                             is_remote_cascade,
-                            opts.deep,
+                            explicit_deep,
                         )
                         .await;
                     let elapsed = st0.elapsed().as_millis() as u64;

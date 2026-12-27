@@ -364,6 +364,15 @@ async fn w11_multi_hop_preserved_for_four_sources_scouts_deep_modes_and_open_que
             .with_depth(true, None),
         ),
         (
+            "max_hops_2",
+            QueryOptions {
+                question: "aurora".into(),
+                explicit_sources: Some(vec!["tavily".into(), "exa".into()]),
+                ..Default::default()
+            }
+            .with_depth(false, Some(2)),
+        ),
+        (
             "batch_mode",
             QueryOptions {
                 question: "aurora".into(),
@@ -528,7 +537,7 @@ async fn w11_judge_local_keeps_terminal_judge_and_direct_denied_propagates() {
         ..Default::default()
     }
     .with_depth(false, None);
-    assert!(!jev_opts.deep && jev_opts.max_hops > 1, "only explicit --deep sets deep");
+    assert!(jev_opts.deep && jev_opts.max_hops > 1 && jev_opts.delivery_mode != DeliveryMode::Fast);
 }
 
 #[tokio::test]

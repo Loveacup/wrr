@@ -401,14 +401,14 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("社区讨论")
         {
             matched_social_platform = true;
-            if has("tikhub-reddit") {
-                push_unique(&mut selected, "tikhub-reddit");
+            if has("monid:reddit") {
+                push_unique(&mut selected, "monid:reddit");
             }
             if has("composio:reddit") {
                 push_unique(&mut selected, "composio:reddit");
             }
-            if has("monid:reddit") {
-                push_unique(&mut selected, "monid:reddit");
+            if has("tikhub-reddit") {
+                push_unique(&mut selected, "tikhub-reddit");
             }
         }
         if combined.contains("twitter")
@@ -417,14 +417,14 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("tweet")
         {
             matched_social_platform = true;
-            if has("tikhub-twitter") {
-                push_unique(&mut selected, "tikhub-twitter");
+            if has("monid:x") {
+                push_unique(&mut selected, "monid:x");
             }
             if has("composio:twitter") {
                 push_unique(&mut selected, "composio:twitter");
             }
-            if has("monid:x") {
-                push_unique(&mut selected, "monid:x");
+            if has("tikhub-twitter") {
+                push_unique(&mut selected, "tikhub-twitter");
             }
         }
         if combined.contains("youtube")
@@ -434,14 +434,14 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("video demo")
         {
             matched_social_platform = true;
-            if has("tikhub-youtube") {
-                push_unique(&mut selected, "tikhub-youtube");
+            if has("monid:youtube") {
+                push_unique(&mut selected, "monid:youtube");
             }
             if has("composio:youtube") {
                 push_unique(&mut selected, "composio:youtube");
             }
-            if has("monid:youtube") {
-                push_unique(&mut selected, "monid:youtube");
+            if has("tikhub-youtube") {
+                push_unique(&mut selected, "tikhub-youtube");
             }
         }
         if combined.contains("tiktok")
@@ -476,6 +476,23 @@ impl DecisionJudge for HeuristicJudge {
             || combined.contains("网友")
             || combined.contains("社区");
         if broad_social_cue && !matched_social_platform {
+            for free_social in [
+                "monid:reddit",
+                "monid:x",
+                "monid:youtube",
+                "monid:tiktok",
+                "monid:instagram",
+                "monid:linkedin",
+            ] {
+                if has(free_social) {
+                    push_unique(&mut selected, free_social);
+                }
+            }
+            for comp_social in ["composio:reddit", "composio:youtube", "composio:twitter"] {
+                if has(comp_social) {
+                    push_unique(&mut selected, comp_social);
+                }
+            }
             for paid_social in [
                 "tikhub-twitter",
                 "tikhub-reddit",
@@ -486,11 +503,6 @@ impl DecisionJudge for HeuristicJudge {
             ] {
                 if has(paid_social) {
                     push_unique(&mut selected, paid_social);
-                }
-            }
-            for comp_social in ["composio:reddit", "composio:youtube", "composio:twitter"] {
-                if has(comp_social) {
-                    push_unique(&mut selected, comp_social);
                 }
             }
         }
@@ -531,7 +543,7 @@ impl DecisionJudge for HeuristicJudge {
         Ok(SourceSelection {
             backend: "heuristic".to_string(),
             selected_sources: selected,
-            rationale: "heuristic domain + paid Exa #1 web + TikHub primary social + equal-rights internal/external routing".to_string(),
+            rationale: "heuristic domain + free-first web lanes + free Monid before paid TikHub social escalation + equal-rights internal/external routing".to_string(),
         })
     }
 

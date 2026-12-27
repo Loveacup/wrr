@@ -316,8 +316,13 @@ impl GitHubAdapter {
         }
     }
 
-    fn repo_json_to_evidence(r: &Value, is_trending: bool, provider: &str) -> Option<EvidenceItem> {
-        if r.get("private").and_then(|v| v.as_bool()) == Some(true) {
+    fn repo_json_to_evidence(
+        r: &Value,
+        is_trending: bool,
+        provider: &str,
+        public_only: bool,
+    ) -> Option<EvidenceItem> {
+        if public_only && r.get("private").and_then(|v| v.as_bool()) == Some(true) {
             return None;
         }
         let url = r
@@ -444,7 +449,7 @@ impl GitHubAdapter {
                 Ok(val) => {
                     any_request_ok = true;
                     if let Some(mut item) =
-                        Self::repo_json_to_evidence(&val, false, provider_label)
+                        Self::repo_json_to_evidence(&val, false, provider_label, public_only)
                     {
                         annotate_public_item(&mut item);
                         items.push(item);
@@ -533,7 +538,7 @@ impl GitHubAdapter {
                     if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                         for r in arr {
                             if let Some(mut item) =
-                                Self::repo_json_to_evidence(r, true, provider_label)
+                                Self::repo_json_to_evidence(r, true, provider_label, public_only)
                             {
                                 annotate_public_item(&mut item);
                                 if !items.iter().any(|x| x.locator == item.locator) {
@@ -563,7 +568,7 @@ impl GitHubAdapter {
                     if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                         for r in arr {
                             if let Some(mut item) =
-                                Self::repo_json_to_evidence(r, false, provider_label)
+                                Self::repo_json_to_evidence(r, false, provider_label, public_only)
                             {
                                 annotate_public_item(&mut item);
                                 if !items.iter().any(|x| x.locator == item.locator) {
@@ -596,10 +601,11 @@ impl GitHubAdapter {
                 any_request_ok = true;
                 if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                     for hit in arr {
-                        if hit
-                            .pointer("/repository/private")
-                            .and_then(|v| v.as_bool())
-                            == Some(true)
+                        if public_only
+                            && hit
+                                .pointer("/repository/private")
+                                .and_then(|v| v.as_bool())
+                                == Some(true)
                         {
                             continue;
                         }
@@ -658,11 +664,12 @@ impl GitHubAdapter {
                         any_request_ok = true;
                         if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                             for iss in arr {
-                                if iss.get("private").and_then(|v| v.as_bool()) == Some(true)
-                                    || iss
-                                        .pointer("/repository/private")
-                                        .and_then(|v| v.as_bool())
-                                        == Some(true)
+                                if public_only
+                                    && (iss.get("private").and_then(|v| v.as_bool()) == Some(true)
+                                        || iss
+                                            .pointer("/repository/private")
+                                            .and_then(|v| v.as_bool())
+                                            == Some(true))
                                 {
                                     continue;
                                 }
@@ -1248,7 +1255,7 @@ impl GitHubAdapter {
         let mut items = Vec::new();
         if let Ok(Value::Array(arr)) = serde_json::from_str(&raw) {
             for r in arr {
-                if let Some(item) = Self::repo_json_to_evidence(&r, true, "gh_cli") {
+                if let Some(item) = Self::repo_json_to_evidence(&r, true, "gh_cli", false) {
                     items.push(item);
                 }
             }
@@ -1441,7 +1448,7 @@ impl SourceAdapter for GitHubAdapter {
             {
                 if let Ok(Value::Array(arr)) = serde_json::from_str(&out) {
                     for r in arr {
-                        if let Some(item) = Self::repo_json_to_evidence(&r, false, "gh_cli") {
+                        if let Some(item) = Self::repo_json_to_evidence(&r, false, "gh_cli", false) {
                             if !items.iter().any(|x| x.locator == item.locator) {
                                 items.push(item);
                             }
