@@ -2674,12 +2674,16 @@ impl ResearchEngine {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
                                     Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
                                     if !is_paid_source && !is_remote_cascade && !is_skip_or_cap_result(&res) && !is_remote_hub_result(&res) {
-                                        for _ in 0..free_executed {
-                                            crate::usage_ledger::record_free_attempt_phase(
-                                                crate::usage_ledger::AttemptPhase::Search,
-                                                &id,
-                                            );
-                                        }
+                                        let record_budget = search_budget.clone();
+                                        let record_id = id.to_string();
+                                        crate::usage_ledger::with_request_budget(record_budget, async move {
+                                            for _ in 0..free_executed {
+                                                crate::usage_ledger::record_free_attempt_phase(
+                                                    crate::usage_ledger::AttemptPhase::Search,
+                                                    &record_id,
+                                                );
+                                            }
+                                        }).await;
                                     }
                                     return (id.to_owned(), res);
                                 }
@@ -2700,12 +2704,16 @@ impl ResearchEngine {
                             && !is_skip_or_cap_result(&final_res)
                             && !is_remote_hub_result(&final_res)
                         {
-                            for _ in 0..free_executed {
-                                crate::usage_ledger::record_free_attempt_phase(
-                                    crate::usage_ledger::AttemptPhase::Search,
-                                    &id,
-                                );
-                            }
+                            let record_budget = search_budget.clone();
+                            let record_id = id.to_string();
+                            crate::usage_ledger::with_request_budget(record_budget, async move {
+                                for _ in 0..free_executed {
+                                    crate::usage_ledger::record_free_attempt_phase(
+                                        crate::usage_ledger::AttemptPhase::Search,
+                                        &record_id,
+                                    );
+                                }
+                            }).await;
                         }
                         (id.to_owned(), final_res)
                     });
@@ -2805,10 +2813,14 @@ impl ResearchEngine {
                         && !is_skip_or_cap_result(&res)
                         && !is_remote_hub_result(&res)
                     {
-                        crate::usage_ledger::record_free_attempt_phase(
-                            crate::usage_ledger::AttemptPhase::Escalation,
-                            src_id,
-                        );
+                        let record_budget = cost_budget.clone();
+                        let record_id = src_id.to_string();
+                        crate::usage_ledger::with_request_budget(record_budget, async move {
+                            crate::usage_ledger::record_free_attempt_phase(
+                                crate::usage_ledger::AttemptPhase::Escalation,
+                                &record_id,
+                            );
+                        }).await;
                     }
                     let elapsed = st0.elapsed().as_millis() as u64;
                     let got_items = matches!(&res, Ok((items, _)) if !items.is_empty());
