@@ -81,13 +81,31 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Verification walls are classified before status-code handling and before any retry,
-    // key switch, or fallback: both streams are scanned for exit 0 and non-zero exits.
-    let combined = format!("{}\n{}", stdout, stderr);
-    if crate::sources::web_extract::looks_like_captcha_error_text(&combined) {
+    // key switch, paid follow-up tool, or fallback: scan both streams with the full classifier
+    // (including HTML walls on stdout) and reject stderr HTTP 429 explicitly.
+    let exit_code = output.status.code().unwrap_or(1);
+    let status_code = u16::try_from(exit_code.max(0)).unwrap_or(1);
+    for stream in [stdout.as_ref(), stderr.as_ref()] {
+        if let Some(wall) = crate::sources::web_extract::classify_verification_wall_text(
+            stream,
+            tool_ref,
+            status_code,
+        ) {
+            return Err(wall.into());
+        }
+    }
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let stderr_http_429 = stderr_lower.contains("http 429")
+        || stderr_lower
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair[0] == "http" && pair[1] == "429");
+    if stderr_http_429 {
         return Err(crate::sources::web_extract::CaptchaRequiredError {
-            wall_kind: "mcporter_verification".to_string(),
+            wall_kind: "mcporter_http_429".to_string(),
             url: tool_ref.to_string(),
-            reason: "verification wall marker detected in mcporter output".to_string(),
+            reason: "HTTP 429 verification wall detected in mcporter stderr".to_string(),
         }
         .into());
     }

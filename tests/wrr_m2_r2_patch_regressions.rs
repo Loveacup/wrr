@@ -1,7 +1,9 @@
 //! M2 R2 targeted patch regression tests (items 1-7).
 //! Every test is intended to run on both macOS and Windows MSVC with no hidden platform gates.
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +14,7 @@ use wrr::decision::JudgeMode;
 use wrr::profile::ProfileConfig;
 use wrr::remote::{RemoteHubClient, RemoteQueryRequest};
 use wrr::secrets::SecretStore;
+use wrr::serve::{serve_listener, ServeState};
 use wrr::sources::composio::{ComposioClient, ComposioRedditAdapter};
 use wrr::sources::exa::ExaDirectAdapter;
 use wrr::sources::mcporter::{run_mcporter_call, TikHubAdapter};
@@ -19,7 +22,7 @@ use wrr::sources::wave_a_apis::ValyuAdapter;
 use wrr::sources::web_extract::CaptchaRequiredError;
 use wrr::sources::{SourceAdapter, SourceRegistry};
 use wrr::status::{build_status_report, StatusView};
-use wrr::types::{DeliveryMode, OpenOptions};
+use wrr::types::{DeliveryMode, EvidenceItem, OpenOptions};
 use wrr::usage_ledger::{
     current_request_source_metrics, scope_request_source_metrics, with_request_budget, CostBudget,
     CostCapBlocked, UsageLedger,
@@ -1056,4 +1059,932 @@ async fn patch_item7_full_status_masks_embedded_private_ipv4_labels() {
             "full status leaked embedded private IPv4 {ip}: {serialized}"
         );
     }
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Final M2 R2 narrow patch regressions (items 2, 4, 7; cross-platform)      */
+/* ------------------------------------------------------------------------- */
+
+struct ZeroCommitStub {
+    id: String,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SourceAdapter for ZeroCommitStub {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn display_name(&self) -> &str {
+        "ZeroCommitStub"
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(anyhow::anyhow!(
+            "missing_config: simulated preflight refusal before launch"
+        ))
+    }
+}
+
+fn ledger_events(state: &Path) -> Vec<Value> {
+    std::fs::read_to_string(state.join("usage-ledger.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid ledger jsonl"))
+        .collect()
+}
+
+fn write_logging_mcporter_program(
+    dir: &Path,
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    log_path: &Path,
+) -> PathBuf {
+    let out_path = dir.join("log-out.txt");
+    let err_path = dir.join("log-err.txt");
+    std::fs::write(&out_path, stdout).unwrap();
+    std::fs::write(&err_path, stderr).unwrap();
+    let log = log_path.to_string_lossy().to_string();
+    #[cfg(not(windows))]
+    {
+        let _ = (&out_path, &err_path);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nprintf '%s' {}\nprintf '%s' {} >&2\nexit {}\n",
+            quote_sh(&log),
+            quote_sh(stdout),
+            quote_sh(stderr),
+            exit_code
+        );
+        let path = dir.join("mcporter");
+        std::fs::write(&path, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "@echo off\r\n(echo %*)>>\"{}\"\r\ntype \"{}\"\r\ntype \"{}\" 1>&2\r\nexit /b {}\r\n",
+            log_path.display(),
+            out_path.display(),
+            err_path.display(),
+            exit_code
+        );
+        let path = dir.join("mcporter.cmd");
+        std::fs::write(&path, script).unwrap();
+        path
+    }
+}
+
+fn install_fake_mcporter(dir: &Path, program: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let dest = bin.join(program.file_name().unwrap());
+    std::fs::copy(program, &dest).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dest, perms).unwrap();
+    }
+    bin
+}
+
+fn read_log_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn write_order_catalog(dir: &Path) -> PathBuf {
+    let path = dir.join("order-catalog.json");
+    std::fs::write(
+        &path,
+        json!({"mcpServers": {"tikhub-reddit": {}, "tikhub-youtube": {}, "context7": {}}})
+            .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+fn write_order_channels(dir: &Path) -> PathBuf {
+    let path = dir.join("channels.json");
+    std::fs::write(
+        &path,
+        json!({
+            "schema_version": 1,
+            "groups": [{
+                "id": "group/captcha",
+                "name": "Captcha Order",
+                "routing": "order",
+                "members": [
+                    {"provider_id": "tikhub-reddit", "priority": 10},
+                    {"provider_id": "tikhub-youtube", "priority": 20}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+fn wrr_cli_output(
+    dir: &Path,
+    profile: &Path,
+    channels: &Path,
+    fake_bin: &Path,
+    catalog: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    let _ = std::fs::create_dir_all(dir.join("state"));
+    let _ = std::fs::create_dir_all(dir.join("cache"));
+    let _ = std::fs::create_dir_all(dir.join("appdata"));
+    let _ = std::fs::create_dir_all(dir.join("localappdata"));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_wrr"));
+    cmd.args(args);
+    cmd.env_clear();
+    cmd.env("PATH", fake_bin)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("APPDATA", dir.join("appdata"))
+        .env("LOCALAPPDATA", dir.join("localappdata"))
+        .env("TEMP", dir)
+        .env("TMP", dir)
+        .env("WRR_PROFILE_PATH", profile)
+        .env("WRR_CHANNELS_FILE", channels)
+        .env("WRR_STATE_DIR", dir.join("state"))
+        .env("WRR_CACHE_DIR", dir.join("cache"))
+        .env("WRR_MCPORTER_CATALOG", catalog);
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR", "ComSpec", "COMSPEC", "PATHEXT"] {
+            if let Ok(v) = std::env::var(key) {
+                cmd.env(key, v);
+            }
+        }
+    }
+    cmd.output().expect("spawn wrr")
+}
+
+fn local_engine_with_channels(
+    dir: &Path,
+    profile: ProfileConfig,
+    channels_path: &Path,
+) -> ResearchEngine {
+    let secrets = SecretStore::new();
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(profile.clone());
+    ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(profile)
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(
+            channels_path.to_path_buf(),
+        ))))
+        .with_state_dir(dir.join("state"))
+        .with_cache_dir(dir.join("cache"))
+}
+
+async fn spawn_inprocess_serve(engine: ResearchEngine) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(ServeState::with_engine(engine, None));
+    let handle = tokio::spawn(async move {
+        let _ = serve_listener(listener, state).await;
+    });
+    (addr, handle)
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let raw = if payload.is_empty() {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    };
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).await.unwrap();
+    let (head, rest) = out.split_once("\r\n\r\n").unwrap();
+    let code: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(rest).unwrap_or_else(|_| json!({"raw": rest}));
+    (code, parsed)
+}
+
+#[tokio::test]
+async fn patch_item2_final_response_ninth_source_launch_failure_counts_only_committed_delta() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let providers: Vec<Value> = (1..=8)
+        .map(|i| {
+            json!({
+                "id": format!("s{i}"),
+                "kind": "search",
+                "billing": "paid",
+                "url": format!("https://example.invalid/s{i}")
+            })
+        })
+        .collect();
+    let channels_path = dir.path().join("channels.json");
+    std::fs::write(
+        &channels_path,
+        json!({"schema_version": 1, "providers": providers, "groups": []}).to_string(),
+    )
+    .unwrap();
+    let catalog = write_catalog(dir.path());
+    let broken = write_mcporter_broken_program(dir.path());
+    assert!(broken.is_file());
+    let dir_str = dir.path().to_string_lossy().to_string();
+    let catalog_str = catalog.to_string_lossy().to_string();
+    let _env = EnvGuard::set(&[("WRR_MCPORTER_CATALOG", &catalog_str), ("PATH", &dir_str)]);
+
+    let secrets = SecretStore::new();
+    let mut registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default());
+    let mut counts = Vec::new();
+    for i in 1..=8 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        counts.push(calls.clone());
+        registry = registry.with_adapter(Arc::new(ZeroCommitStub {
+            id: format!("s{i}"),
+            calls,
+        }));
+    }
+    let state = dir.path().join("state");
+    let cache = dir.path().join("cache");
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(
+            channels_path.clone(),
+        ))))
+        .with_state_dir(state.clone())
+        .with_cache_dir(cache);
+    let mut explicit: Vec<String> = (1..=8).map(|i| format!("s{i}")).collect();
+    explicit.push("tikhub-youtube".to_string());
+    let response = engine
+        .run_query(QueryOptions {
+            question: "rust ownership".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(explicit),
+            max_hops: 1,
+            allow_paid_providers: true,
+            max_cost_usd: Some(0.05),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (idx, calls) in counts.iter().enumerate() {
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "preflight stub s{} must be invoked exactly once",
+            idx + 1
+        );
+    }
+    assert_eq!(
+        response.hop_trace.first().map(|h| h.attempts).unwrap_or(999),
+        0,
+        "ninth-source launch failure is uncommitted and must not increment attempts"
+    );
+    assert!(
+        !response.sources_used.iter().any(|s| s == "tikhub-youtube"),
+        "uncommitted launch failure must not enter sources_used: {:?}",
+        response.sources_used
+    );
+    assert!(
+        response.sources_used.is_empty(),
+        "no source committed an attempt, so sources_used must be empty: {:?}",
+        response.sources_used
+    );
+    let events = ledger_events(&state);
+    let executed = events
+        .iter()
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .count();
+    assert_eq!(
+        executed, 0,
+        "uncommitted launch failure must leave zero executed ledger rows: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn patch_item2_final_response_valyu_double_commit_counts_two_and_aligns_ledger_sources() {
+    let dir = tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let (base, requests) = spawn_server(Arc::new(move |_m, _t, _h| {
+        let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (429, json!({"error": "rate_limited"}).to_string())
+        } else {
+            (
+                200,
+                json!({"results": [{"title": "ok", "url": "", "snippet": "ok result"}]})
+                    .to_string(),
+            )
+        }
+    }))
+    .await;
+    let secrets = SecretStore::from_in_memory(HashMap::from([
+        ("VALYU_API_KEY_WORK".to_string(), "valyu-work-key".to_string()),
+        (
+            "VALYU_API_KEY_PERSONAL".to_string(),
+            "valyu-personal-key".to_string(),
+        ),
+    ]));
+    let channels_path = dir.path().join("valyu-channels.json");
+    std::fs::write(
+        &channels_path,
+        json!({
+            "schema_version": 1,
+            "providers": [{"id": "valyu", "kind": "search", "billing": "paid"}],
+            "groups": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let adapter = ValyuAdapter::with_api_base(secrets.clone(), &base);
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(adapter));
+    let state = dir.path().join("state");
+    let cache = dir.path().join("cache");
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(channels_path))))
+        .with_state_dir(state.clone())
+        .with_cache_dir(cache);
+    let response = engine
+        .run_query(QueryOptions {
+            question: "rust ownership".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["valyu".into()]),
+            exclude_sources: vec!["__test_no_auto_open__".into()],
+            max_hops: 1,
+            allow_paid_providers: true,
+            max_cost_usd: Some(0.05),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "both Valyu key slots must hit the offline stub");
+    assert_eq!(requests.lock().unwrap().len(), 2, "real offline stub call count must be 2");
+    assert_eq!(
+        response.hop_trace.first().map(|h| h.attempts).unwrap_or(999),
+        2,
+        "two committed Valyu key attempts must report attempts == 2"
+    );
+    assert_eq!(
+        response.sources_used.iter().filter(|s| *s == "valyu").count(),
+        1,
+        "sources_used must include valyu exactly once: {:?}",
+        response.sources_used
+    );
+    assert_eq!(
+        response.sources_used,
+        vec!["valyu".to_string()],
+        "sources_used must align exactly with the committed Valyu source: {:?}",
+        response.sources_used
+    );
+    let events = ledger_events(&state);
+    let executed: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+        .collect();
+    assert_eq!(executed.len(), 2, "two Valyu commits must have two executed ledger rows: {events:?}");
+    assert!(executed.iter().all(|e| {
+        e.get("provider_id").and_then(Value::as_str) == Some("valyu")
+            && e.get("event").and_then(Value::as_str) == Some("paid_attempt")
+    }));
+}
+
+#[tokio::test]
+async fn patch_item2_final_response_commit_then_cap_skip_keeps_source_and_counts_one() {
+    let dir = tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let (base, requests) = spawn_server(Arc::new(move |_m, _t, _h| {
+        let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (429, json!({"error": "rate_limited"}).to_string())
+        } else {
+            (
+                200,
+                json!({"results": [{"title": "ok", "url": "", "snippet": "ok result"}]})
+                    .to_string(),
+            )
+        }
+    }))
+    .await;
+    let secrets = SecretStore::from_in_memory(HashMap::from([
+        ("VALYU_API_KEY_WORK".to_string(), "valyu-work-key".to_string()),
+        (
+            "VALYU_API_KEY_PERSONAL".to_string(),
+            "valyu-personal-key".to_string(),
+        ),
+    ]));
+    let channels_path = dir.path().join("valyu-channels.json");
+    std::fs::write(
+        &channels_path,
+        json!({
+            "schema_version": 1,
+            "providers": [{"id": "valyu", "kind": "search", "billing": "paid"}],
+            "groups": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let adapter = ValyuAdapter::with_api_base(secrets.clone(), &base);
+    let registry = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(adapter));
+    let state = dir.path().join("state");
+    let cache = dir.path().join("cache");
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(channels_path))))
+        .with_state_dir(state.clone())
+        .with_cache_dir(cache);
+    let response = engine
+        .run_query(QueryOptions {
+            question: "rust ownership".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["valyu".into()]),
+            exclude_sources: vec!["__test_no_auto_open__".into()],
+            max_hops: 1,
+            allow_paid_providers: true,
+            max_cost_usd: Some(0.005),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1, "second key must be blocked before send");
+    assert_eq!(
+        response.hop_trace.first().map(|h| h.attempts).unwrap_or(999),
+        1,
+        "first commit followed by same-hop cap skip must report attempts == 1"
+    );
+    assert!(
+        response.sources_used.iter().any(|s| s == "valyu"),
+        "source committed before cap skip must remain in sources_used: {:?}",
+        response.sources_used
+    );
+    let events = ledger_events(&state);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+            .count(),
+        1,
+        "expected one executed ledger row: {events:?}"
+    );
+    let skipped_rows: Vec<&Value> = events
+        .iter()
+        .filter(|e| {
+            e.get("executed").and_then(Value::as_bool) == Some(false)
+                && e.get("event").and_then(Value::as_str) == Some("cost_capped")
+        })
+        .collect();
+    assert_eq!(
+        skipped_rows.len(),
+        1,
+        "expected one skipped cost_capped ledger row: {events:?}"
+    );
+    assert_eq!(
+        skipped_rows[0].get("status").and_then(Value::as_str),
+        Some("skipped_cost_capped"),
+        "same-hop cap block must be recorded as skipped_cost_capped: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn patch_item4_nonzero_stdout_html_wall_cli_exit2_http422_zero_fallback() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let catalog = write_order_catalog(dir.path());
+    let log = dir.path().join("mcporter.log");
+    let html_wall = "<html><head><title>Just a moment...</title></head><body><script src=\"challenge-platform\"></script><div id=\"_cf_chl_opt\"></div></body></html>";
+    let program = write_logging_mcporter_program(dir.path(), html_wall, "", 1, &log);
+    let bin = install_fake_mcporter(dir.path(), &program);
+    let channels = write_order_channels(dir.path());
+    let profile_path = dir.path().join("profile.json");
+    std::fs::write(
+        &profile_path,
+        json!({"allow_paid_providers": true, "disable_remote_fallback": true}).to_string(),
+    )
+    .unwrap();
+
+    let cli = wrr_cli_output(
+        dir.path(),
+        &profile_path,
+        &channels,
+        &bin,
+        &catalog,
+        &[
+            "query",
+            "rust",
+            "--sources",
+            "group/captcha",
+            "--judge",
+            "heuristic",
+            "--mode",
+            "fast",
+            "--max-hops",
+            "1",
+            "--allow-paid",
+            "--max-cost-usd",
+            "0.05",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        cli.status.code(),
+        Some(2),
+        "CLI HTML wall must exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli.stdout).expect("captcha error json stdout");
+    assert_eq!(cli_json.get("code").and_then(Value::as_str), Some("captcha_required"));
+    let cli_lines = read_log_lines(&log);
+    assert_eq!(cli_lines.len(), 1, "CLI wall must not trigger fallback calls: {cli_lines:?}");
+    assert!(cli_lines[0].contains("tikhub-reddit"), "expected first order source: {cli_lines:?}");
+
+    let _ = std::fs::remove_file(&log);
+    let bin_str = bin.to_string_lossy().to_string();
+    let catalog_str = catalog.to_string_lossy().to_string();
+    let channels_str = channels.to_string_lossy().to_string();
+    let profile_str = profile_path.to_string_lossy().to_string();
+    let state_str = dir.path().join("http-state").to_string_lossy().to_string();
+    let cache_str = dir.path().join("http-cache").to_string_lossy().to_string();
+    let _env = EnvGuard::set(&[
+        ("PATH", &bin_str),
+        ("WRR_MCPORTER_CATALOG", &catalog_str),
+        ("WRR_CHANNELS_FILE", &channels_str),
+        ("WRR_PROFILE_PATH", &profile_str),
+        ("WRR_STATE_DIR", &state_str),
+        ("WRR_CACHE_DIR", &cache_str),
+    ]);
+    let http_dir = dir.path().join("http-run");
+    std::fs::create_dir_all(&http_dir).unwrap();
+    let engine = local_engine_with_channels(
+        &http_dir,
+        ProfileConfig {
+            disable_remote_fallback: true,
+            allow_paid_providers: Some(true),
+            ..Default::default()
+        },
+        &channels,
+    );
+    let (addr, handle) = spawn_inprocess_serve(engine).await;
+    let (code, body) = http_json(
+        addr,
+        "POST",
+        "/v1/query",
+        Some(json!({
+            "question": "rust",
+            "sources": ["group/captcha"],
+            "judge": "heuristic",
+            "mode": "fast",
+            "max_hops": 1,
+            "max_cost_usd": 0.05
+        })),
+    )
+    .await;
+    handle.abort();
+    assert_eq!(code, 422, "HTTP HTML wall must return 422, body={body}");
+    assert_eq!(body.get("code").and_then(Value::as_str), Some("captcha_required"));
+    let http_lines = read_log_lines(&log);
+    assert_eq!(http_lines.len(), 1, "HTTP wall must not trigger fallback calls: {http_lines:?}");
+    assert!(http_lines[0].contains("tikhub-reddit"), "expected first order source: {http_lines:?}");
+}
+
+#[tokio::test]
+async fn patch_item4_nonzero_stderr_http429_fail_closed_before_paid_comments_and_fallback() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let catalog = write_order_catalog(dir.path());
+    let log = dir.path().join("mcporter.log");
+    let program = write_logging_mcporter_program(dir.path(), "", "upstream HTTP 429 Too Many Requests", 1, &log);
+    let bin = install_fake_mcporter(dir.path(), &program);
+    let channels = write_order_channels(dir.path());
+    let profile_path = dir.path().join("profile.json");
+    std::fs::write(
+        &profile_path,
+        json!({"allow_paid_providers": true, "disable_remote_fallback": true}).to_string(),
+    )
+    .unwrap();
+    let bin_str = bin.to_string_lossy().to_string();
+    let catalog_str = catalog.to_string_lossy().to_string();
+    let channels_str = channels.to_string_lossy().to_string();
+    let profile_str = profile_path.to_string_lossy().to_string();
+    let state_str = dir.path().join("http-state").to_string_lossy().to_string();
+    let cache_str = dir.path().join("http-cache").to_string_lossy().to_string();
+    let _env = EnvGuard::set(&[
+        ("PATH", &bin_str),
+        ("WRR_MCPORTER_CATALOG", &catalog_str),
+        ("WRR_CHANNELS_FILE", &channels_str),
+        ("WRR_PROFILE_PATH", &profile_str),
+        ("WRR_STATE_DIR", &state_str),
+        ("WRR_CACHE_DIR", &cache_str),
+    ]);
+
+    let reddit_url = "https://www.reddit.com/r/rust/comments/abc123/async_patterns/";
+    let open_err = TikHubAdapter::reddit()
+        .open(reddit_url, None)
+        .await
+        .expect_err("stderr HTTP 429 must fail closed");
+    assert!(
+        open_err.downcast_ref::<CaptchaRequiredError>().is_some(),
+        "stderr HTTP 429 must be typed CaptchaRequiredError: {open_err:#}"
+    );
+    let open_lines = read_log_lines(&log);
+    assert_eq!(
+        open_lines.len(),
+        1,
+        "details failure must abort before paid comments call: {open_lines:?}"
+    );
+    assert!(open_lines[0].contains("reddit_app_fetch_post_details"));
+    assert!(
+        !open_lines.iter().any(|l| l.contains("reddit_app_fetch_post_comments")),
+        "paid comments tool must never be invoked: {open_lines:?}"
+    );
+
+    let _ = std::fs::remove_file(&log);
+    let cli = wrr_cli_output(
+        dir.path(),
+        &profile_path,
+        &channels,
+        &bin,
+        &catalog,
+        &[
+            "query",
+            "rust",
+            "--sources",
+            "group/captcha",
+            "--judge",
+            "heuristic",
+            "--mode",
+            "fast",
+            "--max-hops",
+            "1",
+            "--allow-paid",
+            "--max-cost-usd",
+            "0.05",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        cli.status.code(),
+        Some(2),
+        "CLI stderr HTTP 429 must exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli.stdout).expect("captcha error json stdout");
+    assert_eq!(cli_json.get("code").and_then(Value::as_str), Some("captcha_required"));
+    let cli_lines = read_log_lines(&log);
+    assert_eq!(cli_lines.len(), 1, "CLI HTTP 429 must not trigger fallback: {cli_lines:?}");
+    assert!(cli_lines[0].contains("tikhub-reddit"));
+
+    let _ = std::fs::remove_file(&log);
+    let http_dir = dir.path().join("http-run");
+    std::fs::create_dir_all(&http_dir).unwrap();
+    let engine = local_engine_with_channels(
+        &http_dir,
+        ProfileConfig {
+            disable_remote_fallback: true,
+            allow_paid_providers: Some(true),
+            ..Default::default()
+        },
+        &channels,
+    );
+    let (addr, handle) = spawn_inprocess_serve(engine).await;
+    let (code, body) = http_json(
+        addr,
+        "POST",
+        "/v1/query",
+        Some(json!({
+            "question": "rust",
+            "sources": ["group/captcha"],
+            "judge": "heuristic",
+            "mode": "fast",
+            "max_hops": 1,
+            "max_cost_usd": 0.05
+        })),
+    )
+    .await;
+    handle.abort();
+    assert_eq!(code, 422, "HTTP stderr HTTP 429 must return 422, body={body}");
+    assert_eq!(body.get("code").and_then(Value::as_str), Some("captcha_required"));
+    let http_lines = read_log_lines(&log);
+    assert_eq!(http_lines.len(), 1, "HTTP stderr HTTP 429 must not trigger fallback: {http_lines:?}");
+    assert!(http_lines[0].contains("tikhub-reddit"));
+}
+
+fn write_status_privacy_channels(dir: &Path) -> PathBuf {
+    let path = dir.join("status-channels.json");
+    std::fs::write(
+        &path,
+        json!({
+            "schema_version": 1,
+            "providers": [
+                {
+                    "id": "foo_10.0.0.1_bar",
+                    "kind": "net_192.168.1.5",
+                    "billing": "free",
+                    "quota_group": "foo_10.0.0.1_bar"
+                },
+                {
+                    "id": "url_provider",
+                    "kind": "https://10.0.0.1:8080/internal/path",
+                    "billing": "free",
+                    "quota_group": "https://10.0.0.1:8080/internal/path"
+                }
+            ],
+            "groups": [{
+                "id": "group/private",
+                "name": "Team foo_10.0.0.1_bar net_192.168.1.5 https://10.0.0.1:8080/internal/path",
+                "routing": "order",
+                "members": [
+                    {"provider_id": "foo_10.0.0.1_bar", "priority": 10},
+                    {"provider_id": "url_provider", "priority": 20}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn patch_item7_full_status_underscore_adjacent_private_ipv4_masked_cli_http() {
+    let dir = tempdir().unwrap();
+    let channels = write_status_privacy_channels(dir.path());
+    let profile_path = dir.path().join("profile.json");
+    std::fs::write(&profile_path, "{}").unwrap();
+    let empty_bin = dir.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let catalog = write_catalog(dir.path());
+
+    let cli = wrr_cli_output(
+        dir.path(),
+        &profile_path,
+        &channels,
+        &empty_bin,
+        &catalog,
+        &["status", "--view", "full", "--json"],
+    );
+    assert!(
+        cli.status.success(),
+        "status CLI failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_val: Value = serde_json::from_slice(&cli.stdout).expect("status json");
+    let cli_text = serde_json::to_string(&cli_val).unwrap();
+    for forbidden in ["10.0.0.1", "192.168.1.5", "8080", "internal/path"] {
+        assert!(
+            !cli_text.contains(forbidden),
+            "CLI full status leaked {forbidden}: {cli_text}"
+        );
+    }
+    assert!(
+        cli_text.contains("foo_[redacted-ip]_bar"),
+        "CLI full status must keep non-IP label prefix while masking underscore-adjacent IPv4: {cli_text}"
+    );
+    assert!(
+        cli_text.contains("net_[redacted-ip]"),
+        "CLI full status must mask net_192.168.1.5: {cli_text}"
+    );
+
+    let channels_str = channels.to_string_lossy().to_string();
+    let profile_str = profile_path.to_string_lossy().to_string();
+    let state_str = dir.path().join("http-state").to_string_lossy().to_string();
+    let cache_str = dir.path().join("http-cache").to_string_lossy().to_string();
+    let _env = EnvGuard::set(&[
+        ("WRR_CHANNELS_FILE", &channels_str),
+        ("WRR_PROFILE_PATH", &profile_str),
+        ("WRR_STATE_DIR", &state_str),
+        ("WRR_CACHE_DIR", &cache_str),
+    ]);
+    let engine = local_engine_with_channels(dir.path(), ProfileConfig::default(), &channels);
+    let (addr, handle) = spawn_inprocess_serve(engine).await;
+    let (code, body) = http_json(addr, "GET", "/v1/status?view=full", None).await;
+    handle.abort();
+    assert_eq!(code, 200, "HTTP full status failed: body={body}");
+    let http_text = serde_json::to_string(&body).unwrap();
+    for forbidden in ["10.0.0.1", "192.168.1.5", "8080", "internal/path"] {
+        assert!(
+            !http_text.contains(forbidden),
+            "HTTP full status leaked {forbidden}: {http_text}"
+        );
+    }
+    assert!(
+        http_text.contains("foo_[redacted-ip]_bar"),
+        "HTTP full status must mask underscore-adjacent IPv4: {http_text}"
+    );
+    assert!(
+        http_text.contains("net_[redacted-ip]"),
+        "HTTP full status must mask net_192.168.1.5: {http_text}"
+    );
+}
+
+#[tokio::test]
+async fn patch_item7_full_status_url_with_ip_rejected_whole_cli_http() {
+    let dir = tempdir().unwrap();
+    let channels = write_status_privacy_channels(dir.path());
+    let profile_path = dir.path().join("profile.json");
+    std::fs::write(&profile_path, "{}").unwrap();
+    let empty_bin = dir.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let catalog = write_catalog(dir.path());
+    let url_ip = "https://10.0.0.1:8080/internal/path";
+
+    let cli = wrr_cli_output(
+        dir.path(),
+        &profile_path,
+        &channels,
+        &empty_bin,
+        &catalog,
+        &["status", "--view", "full", "--json"],
+    );
+    assert!(cli.status.success());
+    let cli_val: Value = serde_json::from_slice(&cli.stdout).expect("status json");
+    let cli_text = serde_json::to_string(&cli_val).unwrap();
+    for forbidden in ["10.0.0.1", ":8080", "8080", "/internal/path", "internal/path"] {
+        assert!(
+            !cli_text.contains(forbidden),
+            "CLI full status leaked URL fragment {forbidden}: {cli_text}"
+        );
+    }
+    assert!(
+        !cli_text.contains(url_ip) && !cli_text.contains("[redacted-ip]:8080"),
+        "CLI full status must reject the entire IP-bearing URL label, not mask only host: {cli_text}"
+    );
+
+    let channels_str = channels.to_string_lossy().to_string();
+    let profile_str = profile_path.to_string_lossy().to_string();
+    let state_str = dir.path().join("http-state").to_string_lossy().to_string();
+    let cache_str = dir.path().join("http-cache").to_string_lossy().to_string();
+    let _env = EnvGuard::set(&[
+        ("WRR_CHANNELS_FILE", &channels_str),
+        ("WRR_PROFILE_PATH", &profile_str),
+        ("WRR_STATE_DIR", &state_str),
+        ("WRR_CACHE_DIR", &cache_str),
+    ]);
+    let engine = local_engine_with_channels(dir.path(), ProfileConfig::default(), &channels);
+    let (addr, handle) = spawn_inprocess_serve(engine).await;
+    let (code, body) = http_json(addr, "GET", "/v1/status?view=full", None).await;
+    handle.abort();
+    assert_eq!(code, 200, "HTTP full status failed: body={body}");
+    let http_text = serde_json::to_string(&body).unwrap();
+    for forbidden in ["10.0.0.1", ":8080", "8080", "/internal/path", "internal/path"] {
+        assert!(
+            !http_text.contains(forbidden),
+            "HTTP full status leaked URL fragment {forbidden}: {http_text}"
+        );
+    }
+    assert!(
+        !http_text.contains(url_ip) && !http_text.contains("[redacted-ip]:8080"),
+        "HTTP full status must reject the entire IP-bearing URL label, not mask only host: {http_text}"
+    );
 }

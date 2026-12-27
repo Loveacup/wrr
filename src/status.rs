@@ -155,6 +155,40 @@ pub struct StatusReport {
 
 
 static RE_STATUS_URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+static RE_STATUS_EMBEDDED_IPV4: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+/// Mask embedded IPv4 literals only when neither adjacent character is a digit.
+/// Unlike regex `\b`, underscore-adjacent literals (`foo_10.0.0.1_bar`, `net_192.168.1.5`)
+/// are recognized and fully masked.
+fn mask_embedded_ipv4_non_digit(raw: &str) -> Option<String> {
+    let ipv4_re = RE_STATUS_EMBEDDED_IPV4
+        .get_or_init(|| regex::Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").unwrap());
+    let mut out = String::with_capacity(raw.len());
+    let mut last = 0usize;
+    let mut found = false;
+    for m in ipv4_re.find_iter(raw) {
+        let prev_digit = raw[..m.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        let next_digit = raw[m.end()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+        if prev_digit || next_digit {
+            continue;
+        }
+        out.push_str(&raw[last..m.start()]);
+        out.push_str("[redacted-ip]");
+        last = m.end();
+        found = true;
+    }
+    if !found {
+        return None;
+    }
+    out.push_str(&raw[last..]);
+    Some(out)
+}
 
 fn sanitize_status_text(raw: &str) -> String {
     let url_re = RE_STATUS_URL.get_or_init(|| {
@@ -167,8 +201,9 @@ fn sanitize_status_text(raw: &str) -> String {
     // Emails and bare IPv4 literals (including private/LAN and loopback labels) never echo.
     let email_re = regex::Regex::new(r#"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"#).unwrap();
     s = email_re.replace_all(&s, "[redacted-email]").into_owned();
-    let ipv4_re = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
-    s = ipv4_re.replace_all(&s, "[redacted-ip]").into_owned();
+    if let Some(masked) = mask_embedded_ipv4_non_digit(&s) {
+        s = masked;
+    }
     crate::telemetry::sanitize_error_text(&s)
 }
 
@@ -190,20 +225,18 @@ fn privacy_safe_label(raw: &str) -> String {
         || t.trim_matches(|c| c == '[' || c == ']')
             .parse::<std::net::Ipv6Addr>()
             .is_ok();
-    if is_ip {
+    // Reject any URL/path-shaped label as a whole before embedded-IP masking; masking an IP
+    // inside a URL would leave host/port/path fragments exposed.
+    if url_or_path || is_ip {
         return "[redacted]".to_string();
     }
     // Custom group/provider/quota labels may embed a private/LAN IPv4 inside ordinary-looking
-    // text (e.g. `custom-10.0.0.5`). Mask any embedded IPv4 literal before echoing the label.
-    let embedded_ipv4 = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
-    if embedded_ipv4.is_match(t) {
-        return embedded_ipv4.replace_all(t, "[redacted-ip]").into_owned();
+    // text (e.g. `custom-10.0.0.5`, `foo_10.0.0.1_bar`). Mask the literal using non-digit
+    // boundaries so underscore-adjacent addresses are not missed.
+    if let Some(masked) = mask_embedded_ipv4_non_digit(t) {
+        return masked;
     }
-    if url_or_path {
-        "[redacted]".to_string()
-    } else {
-        t.to_string()
-    }
+    t.to_string()
 }
 
 fn masked_remote_endpoint(raw: &str) -> String {

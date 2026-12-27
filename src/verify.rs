@@ -37,22 +37,10 @@ use uuid::Uuid;
 pub const MAX_AUTOMATIC_HOP_PROVIDER_FANOUT: usize = 8;
 const MAX_DELTA_RERANK_CANDIDATES: usize = 8;
 
-fn result_is_actual_attempt<T>(res: &Result<T>) -> bool {
-    match res {
-        Ok(_) => true,
-        Err(e) => {
-            if e.downcast_ref::<BreakerSkippedError>().is_some()
-                || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-            {
-                return false;
-            }
-            let msg = e.to_string();
-            !(msg.starts_with("optional_unconfigured:")
-                || msg.starts_with("missing_config:")
-                || msg.contains("monid_sft_quota_guard:")
-                || msg.contains("monid_quota_exceeded"))
-        }
-    }
+fn current_request_attempts_for(id: &str) -> u64 {
+    crate::usage_ledger::current_request_source_metrics(&[id.to_string()])
+        .map(|(attempts, _)| attempts)
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -2054,7 +2042,7 @@ impl ResearchEngine {
             .collect();
         ledger.explicit_sources = opts.explicit_sources.clone();
 
-        let mut request_attempts: HashMap<String, u64> = HashMap::new();
+        let mut committed_sources_used: Vec<String> = Vec::new();
         for hop in 1..=effective_max_hops {
             let mut hop_paid_tail_sources: Vec<String> = Vec::new();
             let hop_t0 = Instant::now();
@@ -2596,12 +2584,34 @@ impl ResearchEngine {
                 }
             };
 
-            let mut hop_metric_candidate_ids = selected_source_ids.clone();
-            hop_metric_candidate_ids.extend(social_escalation_tail_ids.iter().cloned());
-            hop_metric_candidate_ids.extend(explicit_skipped_metric_ids.iter().cloned());
-            let runtime_baseline = self
-                .sources
-                .runtime_metric_baseline(&hop_metric_candidate_ids);
+            let mut hop_metric_ids: Vec<String> = selected_source_ids.clone();
+            for tail_id in &social_escalation_tail_ids {
+                if !hop_metric_ids.iter().any(|id| id == tail_id) {
+                    hop_metric_ids.push(tail_id.clone());
+                }
+            }
+            for (_, members) in &hop_order_group_plans {
+                for member in members {
+                    if !hop_metric_ids.iter().any(|id| id == member) {
+                        hop_metric_ids.push(member.clone());
+                    }
+                }
+            }
+            for id in dialect_queries.keys() {
+                if !hop_metric_ids.iter().any(|existing| existing == id) {
+                    hop_metric_ids.push(id.clone());
+                }
+            }
+            for id in &explicit_skipped_metric_ids {
+                if !hop_metric_ids.iter().any(|existing| existing == id) {
+                    hop_metric_ids.push(id.clone());
+                }
+            }
+            let runtime_baseline = self.sources.runtime_metric_baseline(&hop_metric_ids);
+            let hop_metric_baseline: HashMap<String, u64> = hop_metric_ids
+                .iter()
+                .map(|id| (id.clone(), current_request_attempts_for(id)))
+                .collect();
             let mut hop_executed_metric_ids: Vec<String> = Vec::new();
             let mut search_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
             let mut search_futs = Vec::new();
@@ -2708,9 +2718,6 @@ impl ResearchEngine {
                     hop_executed_metric_ids.push(src.clone());
                 }
                 let got_items = matches!(res, Ok((items, _)) if !items.is_empty());
-                if result_is_actual_attempt(res) {
-                    *request_attempts.entry(src.clone()).or_default() += 1;
-                }
                 parallel_ran_got_items.insert(src.clone(), got_items);
             }
             search_outputs.extend(parallel_outputs);
@@ -2769,13 +2776,11 @@ impl ResearchEngine {
                         },
                     )
                     .await;
-                    let actual_attempt = result_is_actual_attempt(&res);
-                    if actual_attempt {
-                        *request_attempts.entry(src_id.clone()).or_default() += 1;
-                    }
+                    let committed_delta = current_request_attempts_for(src_id)
+                        .saturating_sub(hop_metric_baseline.get(src_id).copied().unwrap_or(0));
                     if social_escalation_tail_ids.contains(src_id)
                         && !selected_source_ids.iter().any(|id| id == src_id)
-                        && actual_attempt
+                        && committed_delta > 0
                     {
                         // M2 / M1 Concern #1: an executed paid escalation lane beyond the
                         // parallel fanout cap must be honestly reflected in sources_used,
@@ -2815,6 +2820,21 @@ impl ResearchEngine {
             for id in &explicit_skipped_metric_ids {
                 if !trace_metric_ids.iter().any(|existing| existing == id) {
                     trace_metric_ids.push(id.clone());
+                }
+            }
+            let mut hop_committed_attempts: HashMap<String, u64> = HashMap::new();
+            let mut hop_committed_sources: Vec<String> = Vec::new();
+            for id in &hop_metric_ids {
+                let delta = current_request_attempts_for(id)
+                    .saturating_sub(hop_metric_baseline.get(id).copied().unwrap_or(0));
+                if delta > 0 {
+                    hop_committed_attempts.insert(id.clone(), delta);
+                    hop_committed_sources.push(id.clone());
+                }
+            }
+            for id in &hop_committed_sources {
+                if !committed_sources_used.iter().any(|existing| existing == id) {
+                    committed_sources_used.push(id.clone());
                 }
             }
             let mut hop_raw_items = Vec::new();
@@ -2888,6 +2908,7 @@ impl ResearchEngine {
                                 ),
                             );
                             selected_source_ids.retain(|id| id != &src);
+                            committed_sources_used.retain(|id| id != &src);
                         } else if let Some(cap) = e.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
                             let runtime = self.sources.runtime_snapshot(&src);
                             source_metadata.insert(
@@ -2904,7 +2925,9 @@ impl ResearchEngine {
                                     "last_fault": runtime.accounting.last_fault,
                                 }),
                             );
-                            selected_source_ids.retain(|id| id != &src);
+                            if hop_committed_attempts.get(&src).copied().unwrap_or(0) == 0 {
+                                selected_source_ids.retain(|id| id != &src);
+                            }
                         } else {
                             if first_captcha_err.is_none() {
                                 if let Some(ce) =
@@ -3200,11 +3223,13 @@ impl ResearchEngine {
                             metrics_ids.push(tail_id.clone());
                         }
                     }
+                    for id in hop_committed_attempts.keys() {
+                        if !metrics_ids.iter().any(|existing| existing == id) {
+                            metrics_ids.push(id.clone());
+                        }
+                    }
                     let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
-                    let attempts = metrics_ids
-                        .iter()
-                        .map(|id| request_attempts.get(id).copied().unwrap_or(0))
-                        .sum::<u64>();
+                    let attempts = hop_committed_attempts.values().sum::<u64>();
                     (attempts, cost_budget.estimated_cost_usd(), state)
                 };
                 let trace = HopTrace {
@@ -3395,11 +3420,13 @@ impl ResearchEngine {
                             metrics_ids.push(tail_id.clone());
                         }
                     }
+                    for id in hop_committed_attempts.keys() {
+                        if !metrics_ids.iter().any(|existing| existing == id) {
+                            metrics_ids.push(id.clone());
+                        }
+                    }
                     let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
-                    let attempts = metrics_ids
-                        .iter()
-                        .map(|id| request_attempts.get(id).copied().unwrap_or(0))
-                        .sum::<u64>();
+                    let attempts = hop_committed_attempts.values().sum::<u64>();
                     (attempts, cost_budget.estimated_cost_usd(), state)
                 };
                 let trace = HopTrace {
@@ -3575,11 +3602,13 @@ impl ResearchEngine {
                         metrics_ids.push(tail_id.clone());
                     }
                 }
+                for id in hop_committed_attempts.keys() {
+                    if !metrics_ids.iter().any(|existing| existing == id) {
+                        metrics_ids.push(id.clone());
+                    }
+                }
                 let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
-                let attempts = metrics_ids
-                    .iter()
-                    .map(|id| request_attempts.get(id).copied().unwrap_or(0))
-                    .sum::<u64>();
+                let attempts = hop_committed_attempts.values().sum::<u64>();
                 (attempts, cost_budget.estimated_cost_usd(), state)
             };
             let trace = HopTrace {
@@ -3675,7 +3704,7 @@ impl ResearchEngine {
             .to_string_lossy()
             .to_string();
 
-        let mut sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
+        let mut sources_used = committed_sources_used.clone();
         for tail_id in &paid_escalation_sources_used {
             if !sources_used.iter().any(|id| id == tail_id) {
                 sources_used.push(tail_id.clone());
