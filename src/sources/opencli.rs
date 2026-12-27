@@ -737,6 +737,17 @@ impl OpenCliAdapter {
         command: &str,
         extra_args: &[&str],
     ) -> Result<Value> {
+        self.run_opencli_tier_a_json_for("opencli", site, command, extra_args)
+            .await
+    }
+
+    async fn run_opencli_tier_a_json_for(
+        &self,
+        adapter_id: &str,
+        site: &str,
+        command: &str,
+        extra_args: &[&str],
+    ) -> Result<Value> {
         validate_opencli_tier_a(site, command)?;
         let mut full_args: Vec<&str> = Vec::with_capacity(extra_args.len() + 4);
         full_args.push(site);
@@ -753,6 +764,9 @@ impl OpenCliAdapter {
             .await
             .map_err(|_| anyhow!("opencli timed out"))?
             .context("failed to execute opencli")?;
+        // The subprocess actually launched (even if it later exits non-zero or returns a
+        // business error): record immediately, while spawn failures above stay 0/0.
+        crate::usage_ledger::record_free_attempt(adapter_id);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -848,6 +862,10 @@ impl OpenCliAdapter {
 impl SourceAdapter for OpenCliAdapter {
     fn id(&self) -> &str {
         "opencli"
+    }
+
+    fn records_free_attempts_internally(&self) -> bool {
+        true
     }
 
     fn display_name(&self) -> &str {
@@ -1094,6 +1112,10 @@ impl SourceAdapter for OpenCliWeixinAdapter {
         "opencli:weixin"
     }
 
+    fn records_free_attempts_internally(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &str {
         "OpenCLI WeChat MP Search (Tier B Public Browser, ephemeral session)"
     }
@@ -1148,6 +1170,7 @@ impl SourceAdapter for OpenCliWeixinAdapter {
             .await
             .map_err(|_| anyhow!("opencli:weixin timed out"))?
             .context("failed to execute opencli weixin search")?;
+        crate::usage_ledger::record_free_attempt("opencli:weixin");
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1263,6 +1286,7 @@ impl AgentReachAdapter {
             .await
             .map_err(|_| anyhow!("agent-reach timed out"))?
             .context("failed to execute agent-reach")?;
+        crate::usage_ledger::record_free_attempt("agent_reach");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
@@ -1283,6 +1307,10 @@ impl AgentReachAdapter {
 impl SourceAdapter for AgentReachAdapter {
     fn id(&self) -> &str {
         "agent_reach"
+    }
+
+    fn records_free_attempts_internally(&self) -> bool {
+        true
     }
 
     fn display_name(&self) -> &str {
@@ -1493,13 +1521,17 @@ impl SourceAdapter for OpenCliSiteAdapter {
         "opencli 2.2.0 Tier A anonymous HTTP site (no browser, no cookie)."
     }
 
+    fn records_free_attempts_internally(&self) -> bool {
+        true
+    }
+
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
         let spec = validate_opencli_tier_a(self.site, self.command)?;
         let args = tier_a_args_for_site(spec.site, query, max_results);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let val = self
             .inner
-            .run_opencli_tier_a_json(spec.site, spec.command, &refs)
+            .run_opencli_tier_a_json_for(self.id(), spec.site, spec.command, &refs)
             .await?;
         Ok(parse_opencli_tier_a_items(
             spec.site,

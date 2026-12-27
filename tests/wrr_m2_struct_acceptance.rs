@@ -715,6 +715,11 @@ async fn struct_auto_over8_ninth_paid_launch_failure_zero_paid_source_attempt() 
     assert_eq!(resp.sources_used.len(), 8, "sources={:?}", resp.sources_used);
     assert!(!resp.sources_used.iter().any(|s| s == "tikhub-reddit"), "sources={:?}", resp.sources_used);
     assert_eq!(resp.hop_trace[0].attempts, 8, "paid launch failure must add 0 attempts");
+    assert!(
+        resp.source_errors.contains_key("tikhub-reddit"),
+        "ninth paid source must fail at actual launch attempt: {:?}",
+        resp.source_errors
+    );
     assert_eq!(free_calls.load(Ordering::SeqCst), 1);
     let events = ledger_events(&dir.path().join("state"));
     assert_eq!(executed_for(&events, "tikhub-reddit"), 0, "events={events:?}");
@@ -1019,9 +1024,10 @@ const REJECTED_IPV4_LABELS: [&str; 8] = [
     "127.0.0.1",
 ];
 
-const REJECTED_URL_PATH_LABELS: [&str; 4] = [
+const REJECTED_URL_PATH_LABELS: [&str; 5] = [
     "team_https://10.0.0.1:8080/secret/path",
     "team_http://internal.corp:8443/admin",
+    "team:private",
     "https://10.0.0.1/x",
     "corp.local/secret",
 ];

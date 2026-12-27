@@ -544,9 +544,7 @@ impl RemoteHubClient {
             );
         }
         if track_remote {
-            let mut sources: Vec<String> = payload.sources.clone().unwrap_or_default();
-            sources.extend(response_display_sources(&resp));
-            record_remote_query_result(&sources, &resp);
+            record_remote_query_result(&resp);
         }
         Ok(resp)
     }
@@ -711,6 +709,9 @@ impl RemoteHubClient {
         let started = Instant::now();
         let result: Result<Vec<EvidenceItem>> = async {
             let resp = self.query_inner(&payload, false).await?;
+            // Record execution evidence before validating status/source_errors so an executed
+            // remote attempt that later reports an error stays in the append-only history.
+            record_remote_query_result(&resp);
             let advisory_checkpoint = resp.status == "checkpoint"
                 && matches!(
                     resp.checkpoint,
@@ -722,9 +723,6 @@ impl RemoteHubClient {
             if !resp.source_errors.is_empty() || (resp.status != "ok" && !advisory_checkpoint) {
                 anyhow::bail!("hub source {source_id} failed or requires authorization");
             }
-            let mut sources: Vec<String> = vec![source_id.to_string()];
-            sources.extend(response_display_sources(&resp));
-            record_remote_query_result(&sources, &resp);
             Ok(map_remote_query_response_to_evidence(
                 source_id,
                 resp,
@@ -742,30 +740,51 @@ impl RemoteHubClient {
     }
 }
 
-fn response_display_sources(resp: &QueryResponse) -> Vec<String> {
+fn record_remote_query_result(resp: &QueryResponse) {
+    let attempts: u64 = resp
+        .hop_trace
+        .iter()
+        .map(|trace| trace.attempts)
+        .sum::<u64>();
+    let has_evidence = !resp.evidence.is_empty();
+    let has_citations = !resp.citations.is_empty();
+    let has_used = !resp.sources_used.is_empty();
+    if resp.cost_capped && !has_used && !has_evidence && !has_citations {
+        return;
+    }
+    if !has_used && !has_evidence && !has_citations && attempts == 0 {
+        // A breaker skip or empty ok response has no executed source: record nothing (0/0).
+        return;
+    }
     let mut sources: Vec<String> = resp.sources_used.clone();
     for item in &resp.evidence {
         if !item.source.trim().is_empty() {
             sources.push(item.source.clone());
         }
     }
-    sources
-}
-
-fn record_remote_query_result(sources: &[String], resp: &QueryResponse) {
-    let has_work = !resp.sources_used.is_empty()
-        || !resp.evidence.is_empty()
-        || !resp.citations.is_empty();
-    if resp.cost_capped && !has_work {
+    if !has_used && !has_evidence && !has_citations && attempts > 0 {
+        // Only executed-then-error responses may fall back to response-reported error source
+        // keys; request-side source names are never injected.
+        for key in resp.source_errors.keys() {
+            if !key.trim().is_empty() {
+                sources.push(key.clone());
+            }
+        }
+    }
+    if sources.is_empty() {
         return;
     }
-    let attempts: u64 = resp
-        .hop_trace
-        .iter()
-        .map(|trace| trace.attempts)
-        .sum::<u64>();
-    let cost = resp.estimated_cost_usd.max(0.0);
-    crate::usage_ledger::record_remote_attempts(sources, attempts, cost);
+    let cost = if resp.estimated_cost_usd.is_finite() {
+        resp.estimated_cost_usd.max(0.0)
+    } else {
+        0.0
+    };
+    crate::usage_ledger::record_remote_attempts_with_metadata(
+        &sources,
+        &resp.source_metadata,
+        attempts,
+        cost,
+    );
 }
 
 fn normalize_preserved_source_family(

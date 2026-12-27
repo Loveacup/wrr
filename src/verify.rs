@@ -70,18 +70,6 @@ fn hop_result_class(raw_candidates: usize, upstream_failure: bool) -> String {
     }
 }
 
-fn is_skip_or_cap_result<T>(res: &Result<T>) -> bool {
-    res.as_ref().err().is_some_and(|e| {
-        e.downcast_ref::<BreakerSkippedError>().is_some()
-            || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-    })
-}
-
-fn is_remote_hub_result(res: &Result<(Vec<EvidenceItem>, Value)>) -> bool {
-    res.as_ref().ok().is_some_and(|(_, meta)| {
-        meta.get("via_remote_hub").and_then(Value::as_bool) == Some(true)
-    })
-}
 
 fn build_skipped_source_metadata(
     skip_marker: &'static str,
@@ -1199,20 +1187,6 @@ impl ResearchEngine {
             // Adapters with internal per-attempt reservation/commit (including retries and
             // multi-tool calls) own their budget; opaque adapters (e.g. test stubs) are
             // reserved and committed here at the actual invocation boundary.
-            let outer_permit = if !adapter.reserves_paid_attempts_internally()
-                && self
-                    .sources
-                    .channels_manager()
-                    .snapshot()
-                    .config
-                    .provider_billing(&id)
-                    == crate::channels::BillingMode::Paid
-                && !id.to_ascii_lowercase().starts_with("monid:")
-            {
-                crate::usage_ledger::reserve_current_paid_call(&id, None)?
-            } else {
-                None
-            };
             let is_paid_configured = self
                 .sources
                 .channels_manager()
@@ -1220,6 +1194,14 @@ impl ResearchEngine {
                 .config
                 .provider_billing(&id)
                 == crate::channels::BillingMode::Paid;
+            let outer_permit = if !adapter.reserves_paid_attempts_internally()
+                && is_paid_configured
+                && !id.to_ascii_lowercase().starts_with("monid:")
+            {
+                crate::usage_ledger::reserve_current_paid_call(&id, None)?
+            } else {
+                None
+            };
             if let Some(permit) = outer_permit {
                 permit.commit();
             }
@@ -1242,7 +1224,23 @@ impl ResearchEngine {
                 }
                 .into());
             }
-            let _ = is_paid_configured;
+            if !is_paid_configured && !adapter.records_free_attempts_internally() {
+                let skip_like = result.as_ref().err().is_some_and(|e| {
+                    let msg = e.to_string();
+                    e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                        || e.downcast_ref::<BreakerSkippedError>().is_some()
+                        || msg.starts_with("missing_config:")
+                        || msg.starts_with("optional_unconfigured:")
+                });
+                if !skip_like {
+                    // Free provider actually invoked: record at the real execution boundary,
+                    // including post-launch business errors, never as a post-hoc result patch.
+                    crate::usage_ledger::record_free_attempt_phase(
+                        crate::usage_ledger::current_attempt_phase(),
+                        id,
+                    );
+                }
+            }
             let elapsed = started.elapsed();
             self.sources.runtime_record(id, group, elapsed, &result);
             let (ok, err_code) = match &result {
@@ -1309,9 +1307,12 @@ impl ResearchEngine {
         mut resp: QueryResponse,
         tracker: &crate::usage_ledger::AttemptTracker,
         budget: &crate::usage_ledger::CostBudget,
+        prior_trace_len: usize,
     ) -> QueryResponse {
         resp.sources_used = tracker.sources_used();
-        for trace in &mut resp.hop_trace {
+        // Only traces appended by this request are refreshed from the current tracker; historic
+        // hop traces loaded from a reused session stay byte-for-byte unchanged.
+        for trace in resp.hop_trace.iter_mut().skip(prior_trace_len) {
             trace.attempts = tracker.attempts_for_hop(trace.hop);
             trace.cost_usd = tracker.cost_for_hop(trace.hop);
         }
@@ -1731,6 +1732,7 @@ impl ResearchEngine {
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
         let mut ledger = self.load_session_ledger(&session_id, &opts.question, &base_taint);
+        let prior_trace_len = ledger.hop_trace.len();
         if ledger.evidence_items.iter().any(|it| !eligible(&it.source) || opts.explicit_sources.as_ref().is_some_and(|ids| !ids.contains(&it.source))) {
             anyhow::bail!("session contains evidence outside current source scope");
         }
@@ -1801,7 +1803,7 @@ impl ResearchEngine {
 
                 ..Default::default()
             };
-            let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget);
+            let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget, prior_trace_len);
             if let Some(ref mut emit) = emitter {
                 emit(json!({
                     "event": "final_report",
@@ -1951,7 +1953,7 @@ impl ResearchEngine {
 
                 ..Default::default()
             };
-            let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget);
+            let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget, prior_trace_len);
                 if let Some(ref mut emit) = emitter {
                     emit(json!({
                         "event": "final_report",
@@ -2634,12 +2636,9 @@ impl ResearchEngine {
                     let (group_key, quota_label) = resolve_quota_key(src_id);
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
                     let search_budget = cost_budget.clone();
-                    let is_paid_source = channels_cfg.provider_billing(src_id)
-                        == crate::channels::BillingMode::Paid;
                     search_futs.push(async move {
                         let id = a_clone.id();
                         let mut last_error = None;
-                        let mut free_executed: u64 = 0;
                         for (idx, query) in queries.iter().enumerate() {
                             let st0 = Instant::now();
                             let res = crate::usage_ledger::with_request_budget(
@@ -2663,28 +2662,9 @@ impl ResearchEngine {
                             )
                             .await;
                             let elapsed = st0.elapsed().as_millis() as u64;
-                            if !is_paid_source
-                                && !is_remote_cascade
-                                && !is_skip_or_cap_result(&res)
-                                && !is_remote_hub_result(&res)
-                            {
-                                free_executed = free_executed.saturating_add(1);
-                            }
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
                                     Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
-                                    if !is_paid_source && !is_remote_cascade && !is_skip_or_cap_result(&res) && !is_remote_hub_result(&res) {
-                                        let record_budget = search_budget.clone();
-                                        let record_id = id.to_string();
-                                        crate::usage_ledger::with_request_budget(record_budget, async move {
-                                            for _ in 0..free_executed {
-                                                crate::usage_ledger::record_free_attempt_phase(
-                                                    crate::usage_ledger::AttemptPhase::Search,
-                                                    &record_id,
-                                                );
-                                            }
-                                        }).await;
-                                    }
                                     return (id.to_owned(), res);
                                 }
                                 Ok(_) => {
@@ -2699,22 +2679,6 @@ impl ResearchEngine {
                             }
                         }
                         let final_res = last_error.unwrap_or_else(|| Ok((Vec::new(), Value::Null)));
-                        if !is_paid_source
-                            && !is_remote_cascade
-                            && !is_skip_or_cap_result(&final_res)
-                            && !is_remote_hub_result(&final_res)
-                        {
-                            let record_budget = search_budget.clone();
-                            let record_id = id.to_string();
-                            crate::usage_ledger::with_request_budget(record_budget, async move {
-                                for _ in 0..free_executed {
-                                    crate::usage_ledger::record_free_attempt_phase(
-                                        crate::usage_ledger::AttemptPhase::Search,
-                                        &record_id,
-                                    );
-                                }
-                            }).await;
-                        }
                         (id.to_owned(), final_res)
                     });
                 }
@@ -2805,22 +2769,6 @@ impl ResearchEngine {
                         if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
                             return Err(ce.clone().into());
                         }
-                    }
-                    let is_paid_source = channels_cfg.provider_billing(src_id)
-                        == crate::channels::BillingMode::Paid;
-                    if !is_paid_source
-                        && !is_remote_cascade
-                        && !is_skip_or_cap_result(&res)
-                        && !is_remote_hub_result(&res)
-                    {
-                        let record_budget = cost_budget.clone();
-                        let record_id = src_id.to_string();
-                        crate::usage_ledger::with_request_budget(record_budget, async move {
-                            crate::usage_ledger::record_free_attempt_phase(
-                                crate::usage_ledger::AttemptPhase::Escalation,
-                                &record_id,
-                            );
-                        }).await;
                     }
                     let elapsed = st0.elapsed().as_millis() as u64;
                     let got_items = matches!(&res, Ok((items, _)) if !items.is_empty());
@@ -3742,7 +3690,7 @@ impl ResearchEngine {
 
                 ..Default::default()
             };
-        let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget);
+        let resp = self.finalize_query_response(resp, attempt_tracker.as_ref(), &cost_budget, prior_trace_len);
 
         if let Some(ref mut emit) = emitter {
             emit(json!({

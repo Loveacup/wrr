@@ -2065,6 +2065,11 @@ async fn struct_shared_exa_two_groups_keeps_first_commit_across_later_cap_skip()
         .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
         .count();
     assert_eq!(executed, 1, "one executed ledger row for one commit: {events:?}");
+    assert!(
+        events.iter().any(|e| e.get("event").and_then(Value::as_str) == Some("cost_capped")
+            && e.get("executed").and_then(Value::as_bool) == Some(false)),
+        "second group must be explicitly blocked by the cap before execution: {events:?}"
+    );
 }
 
 #[tokio::test]

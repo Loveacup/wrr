@@ -722,6 +722,18 @@ impl CostBudget {
         }
     }
 
+    /// Remote accounting should honor the configured billing mode when present and otherwise
+    /// fall back to built-in defaults (free providers such as Composio Reddit never accrue cost).
+    pub fn provider_configured_paid_with_defaults(&self, provider_id: &str) -> bool {
+        match &self.inner.billing_config {
+            Some(cfg) => cfg.provider_billing(provider_id) == crate::channels::BillingMode::Paid,
+            None => {
+                crate::channels::builtin_provider_billing(provider_id)
+                    == crate::channels::BillingMode::Paid
+            }
+        }
+    }
+
     pub fn cap_usd(&self) -> f64 {
         self.inner.cap_usd
     }
@@ -1292,56 +1304,278 @@ pub fn record_free_attempt_phase(phase: AttemptPhase, provider_id: &str) {
 }
 
 /// Merge a successful remote response into the local request history and ledger. Every remote
-/// source (requested, reported, or returned in evidence) gets at least one attempt; extra
-/// reported attempts are assigned deterministically while preserving the total.
+/// source actually returned by the response gets at least one attempt; optional per-source
+/// metadata supplies the real attempt/cost detail, and totals are conserved in integer micro-USD.
 pub fn record_remote_attempts(sources: &[String], total_attempts: u64, total_cost_usd: f64) {
-    let mut unique: Vec<String> = Vec::new();
+    let empty = BTreeMap::new();
+    record_remote_attempts_with_metadata(sources, &empty, total_attempts, total_cost_usd);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RemoteSourceDetail {
+    attempts: Option<u64>,
+    cost_micros: Option<u64>,
+}
+
+fn value_as_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+fn value_as_cost_micros(v: &serde_json::Value) -> Option<u64> {
+    let f = v.as_f64()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    if f == 0.0 {
+        return Some(0);
+    }
+    usd_to_micros_checked(f).ok()
+}
+
+fn parse_remote_detail_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allow_bare_attempts: bool,
+    depth: usize,
+) -> RemoteSourceDetail {
+    let mut detail = RemoteSourceDetail::default();
+    // Older server metadata used the process-cumulative runtime counter under `attempts`
+    // alongside breaker/latency fields; only explicit request-scoped keys or a cost-bearing
+    // detail object override the response-level totals.
+    let legacy_runtime_shape = obj.contains_key("breaker_state")
+        || obj.contains_key("p90_latency_ms")
+        || obj.contains_key("empty_results")
+        || obj.contains_key("slow_count");
+    for key in [
+        "request_attempts",
+        "remote_attempts",
+        "executed_attempts",
+        "request_count",
+    ] {
+        if let Some(v) = obj.get(key).and_then(value_as_u64) {
+            detail.attempts = Some(v);
+            break;
+        }
+    }
+    if detail.attempts.is_none() {
+        let has_cost = obj.contains_key("estimated_cost_usd")
+            || obj.contains_key("cost_usd")
+            || obj.contains_key("request_cost_usd")
+            || obj.contains_key("total_cost_usd");
+        if allow_bare_attempts || !legacy_runtime_shape || has_cost {
+            if let Some(v) = obj.get("attempts").and_then(value_as_u64) {
+                detail.attempts = Some(v);
+            }
+        }
+    }
+    for key in [
+        "estimated_cost_usd",
+        "request_cost_usd",
+        "cost_usd",
+        "total_cost_usd",
+    ] {
+        if let Some(v) = obj.get(key).and_then(value_as_cost_micros) {
+            detail.cost_micros = Some(v);
+            break;
+        }
+    }
+    if depth == 0 {
+        for nested_key in ["remote", "request", "runtime_metrics", "accounting", "metrics"] {
+            if let Some(nested) = obj.get(nested_key).and_then(|v| v.as_object()) {
+                let nd = parse_remote_detail_object(nested, true, depth + 1);
+                if detail.attempts.is_none() {
+                    detail.attempts = nd.attempts;
+                }
+                if detail.cost_micros.is_none() {
+                    detail.cost_micros = nd.cost_micros;
+                }
+            }
+        }
+    }
+    detail
+}
+
+fn lookup_remote_detail(
+    metadata: &BTreeMap<String, serde_json::Value>,
+    raw_source: &str,
+    safe_source: &str,
+) -> RemoteSourceDetail {
+    let lower = raw_source.trim().to_ascii_lowercase();
+    let candidates = [raw_source, lower.as_str(), safe_source];
+    for key in candidates {
+        if let Some(val) = metadata.get(key) {
+            if let Some(obj) = val.as_object() {
+                return parse_remote_detail_object(obj, false, 0);
+            }
+        }
+    }
+    RemoteSourceDetail::default()
+}
+
+fn remote_provider_is_paid(provider_id: &str) -> bool {
+    if let Some(budget) = current_request_budget() {
+        budget.provider_configured_paid_with_defaults(provider_id)
+    } else {
+        crate::channels::builtin_provider_billing(provider_id)
+            == crate::channels::BillingMode::Paid
+    }
+}
+
+fn distribute_micros_weighted(total_micros: u64, weights: &[(usize, u64)], out: &mut [u64]) {
+    let total_weight: u128 = weights.iter().map(|(_, w)| *w as u128).sum();
+    if total_weight == 0 || weights.is_empty() {
+        if let Some((idx, _)) = weights.first() {
+            out[*idx] = out[*idx].saturating_add(total_micros);
+        }
+        return;
+    }
+    let mut assigned = 0u64;
+    let mut fractions: Vec<(usize, u128)> = Vec::new();
+    for (idx, weight) in weights {
+        let numerator = total_micros as u128 * *weight as u128;
+        let base = (numerator / total_weight) as u64;
+        out[*idx] = out[*idx].saturating_add(base);
+        assigned = assigned.saturating_add(base);
+        fractions.push((*idx, numerator % total_weight));
+    }
+    let mut remaining = total_micros.saturating_sub(assigned);
+    fractions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut pos = 0usize;
+    while remaining > 0 && !fractions.is_empty() {
+        let idx = fractions[pos % fractions.len()].0;
+        out[idx] = out[idx].saturating_add(1);
+        remaining -= 1;
+        pos += 1;
+    }
+}
+
+/// Metadata-aware remote merge used by the remote hub client. Costs are attributed only to
+/// sources whose effective billing is Paid, exact metadata detail takes precedence, and the
+/// sum of tracker and ledger row costs is conserved to the response's micro-USD total.
+pub fn record_remote_attempts_with_metadata(
+    sources: &[String],
+    source_metadata: &BTreeMap<String, serde_json::Value>,
+    total_attempts: u64,
+    total_cost_usd: f64,
+) {
+    let mut entries: Vec<(String, String, RemoteSourceDetail)> = Vec::new();
     for raw in sources {
         let id = sanitized_provider(raw);
         if id == "unknown" {
             continue;
         }
-        if !unique.iter().any(|existing| existing == &id) {
-            unique.push(id);
+        if entries.iter().any(|(existing, _, _)| existing == &id) {
+            continue;
         }
+        let detail = lookup_remote_detail(source_metadata, raw, &id);
+        entries.push((id.clone(), raw.clone(), detail));
     }
-    if unique.is_empty() {
+    if entries.is_empty() {
         return;
     }
-    let attempts = total_attempts.max(unique.len() as u64);
-    let cost = if total_cost_usd.is_finite() && total_cost_usd > 0.0 {
-        total_cost_usd
+    let n = entries.len();
+    let mut counts: Vec<u64> = entries
+        .iter()
+        .map(|(_, _, detail)| detail.attempts.unwrap_or(0))
+        .collect();
+    for count in &mut counts {
+        if *count == 0 {
+            *count = 1;
+        }
+    }
+    let detail_attempt_sum: u64 = counts.iter().sum();
+    let target_attempts = total_attempts.max(detail_attempt_sum);
+    if let Some(last) = counts.last_mut() {
+        *last = last.saturating_add(target_attempts - detail_attempt_sum);
+    }
+
+    let paid: Vec<bool> = entries
+        .iter()
+        .map(|(id, _, _)| remote_provider_is_paid(id))
+        .collect();
+    let mut micros = vec![0u64; n];
+    let mut explicit_idx: Vec<bool> = vec![false; n];
+    let mut explicit_sum = 0u64;
+    for i in 0..n {
+        if !paid[i] {
+            continue;
+        }
+        if let Some(m) = entries[i].2.cost_micros {
+            micros[i] = m;
+            explicit_idx[i] = true;
+            explicit_sum = explicit_sum.saturating_add(m);
+        }
+    }
+    let mut total_micros = if total_cost_usd.is_finite() && total_cost_usd > 0.0 {
+        usd_to_micros_checked(total_cost_usd).unwrap_or(0)
     } else {
-        0.0
+        0
     };
-    if let Some(tracker) = current_attempt_tracker() {
-        let mut remaining = attempts;
-        for (idx, source) in unique.iter().enumerate() {
-            let is_last = idx + 1 == unique.len();
-            let count = if is_last {
-                remaining.max(1)
+    if total_micros == 0 && explicit_sum > 0 {
+        total_micros = explicit_sum;
+    }
+    if paid.iter().any(|p| *p) {
+        if explicit_sum > total_micros {
+            let mut excess = explicit_sum - total_micros;
+            for i in (0..n).rev() {
+                if excess == 0 {
+                    break;
+                }
+                if explicit_idx[i] && micros[i] > 0 {
+                    let take = micros[i].min(excess);
+                    micros[i] -= take;
+                    excess -= take;
+                }
+            }
+        } else if total_micros > explicit_sum {
+            let remaining = total_micros - explicit_sum;
+            let unassigned: Vec<(usize, u64)> = (0..n)
+                .filter(|i| paid[*i] && !explicit_idx[*i])
+                .map(|i| (i, counts[i]))
+                .collect();
+            if !unassigned.is_empty() {
+                distribute_micros_weighted(remaining, &unassigned, &mut micros);
             } else {
-                remaining.min(1)
-            };
-            remaining = remaining.saturating_sub(count);
-            let share = if idx == 0 { cost } else { 0.0 };
-            tracker.record(AttemptPhase::Remote, source, count, share);
+                let explicit_paid: Vec<usize> = (0..n)
+                    .filter(|i| paid[*i] && explicit_idx[*i])
+                    .collect();
+                if let Some(&idx) = explicit_paid.last() {
+                    micros[idx] = micros[idx].saturating_add(remaining);
+                }
+            }
+        }
+    } else {
+        for value in &mut micros {
+            *value = 0;
+        }
+    }
+
+    if let Some(tracker) = current_attempt_tracker() {
+        for (i, (source, _, _)) in entries.iter().enumerate() {
+            let cost_usd = micros[i] as f64 / MICROS_PER_USD as f64;
+            tracker.record(AttemptPhase::Remote, source, counts[i], cost_usd);
         }
     }
     if let Some(budget) = current_request_budget() {
-        let mut remaining = attempts;
-        for (idx, source) in unique.iter().enumerate() {
-            let is_last = idx + 1 == unique.len();
-            let count = if is_last {
-                remaining.max(1)
-            } else {
-                remaining.min(1)
-            };
-            remaining = remaining.saturating_sub(count);
-            for _ in 0..count {
+        for (i, (source, _, _)) in entries.iter().enumerate() {
+            let count = counts[i];
+            if count == 0 {
+                continue;
+            }
+            let base = micros[i] / count;
+            let remainder = micros[i] % count;
+            for row in 0..count {
+                let row_micros = base + if row < remainder { 1 } else { 0 };
                 budget.ledger().record_event(
                     source,
-                    if idx == 0 { cost } else { 0.0 },
+                    row_micros as f64 / MICROS_PER_USD as f64,
                     budget.cap_usd(),
                     budget.deep(),
                     "remote_attempt",
@@ -1470,6 +1704,113 @@ mod tests {
                 .count(),
             4
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_single_source_two_attempts_conserves_micros_and_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "wrr-remote-ledger-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ledger = UsageLedger::new(dir.clone());
+        let budget = CostBudget::new(0.05, false, ledger).unwrap();
+        let (sources, attempts, cost) = with_request_budget(budget.clone(), async {
+            scope_request_source_metrics(async {
+                let tracker = current_attempt_tracker().unwrap();
+                tracker.set_current_hop(1);
+                with_attempt_phase(AttemptPhase::Remote, async {
+                    let empty_meta = std::collections::BTreeMap::new();
+                    record_remote_attempts_with_metadata(
+                        &["exa".to_string()],
+                        &empty_meta,
+                        2,
+                        0.010,
+                    );
+                })
+                .await;
+                (
+                    tracker.sources_used(),
+                    tracker.attempts_for_hop(1),
+                    tracker.cost_for_hop(1),
+                )
+            })
+            .await
+        })
+        .await;
+        assert_eq!(sources, vec!["exa".to_string()]);
+        assert_eq!(attempts, 2);
+        assert!((cost - 0.010).abs() < 1e-9);
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(dir.join(USAGE_LEDGER_FILENAME))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let sum_usd: f64 = rows.iter().map(|r| r["estimated_cost_usd"].as_f64().unwrap()).sum();
+        assert!((sum_usd - 0.010).abs() < 1e-9, "rows must conserve $0.010: {rows:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_mixed_free_metadata_keeps_reddit_zero_cost_and_respects_details() {
+        let dir = std::env::temp_dir().join(format!(
+            "wrr-remote-mixed-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ledger = UsageLedger::new(dir.clone());
+        let budget = CostBudget::new(0.25, true, ledger).unwrap();
+        let (reddit_attempts, exa_attempts, reddit_cost, exa_cost, total_cost) =
+            with_request_budget(budget.clone(), async {
+                scope_request_source_metrics(async {
+                    let tracker = current_attempt_tracker().unwrap();
+                    tracker.set_current_hop(1);
+                    with_attempt_phase(AttemptPhase::Remote, async {
+                        let meta = std::collections::BTreeMap::from([
+                            (
+                                "composio:reddit".to_string(),
+                                serde_json::json!({"attempts": 1, "estimated_cost_usd": 0.005}),
+                            ),
+                            (
+                                "exa".to_string(),
+                                serde_json::json!({"attempts": 2, "estimated_cost_usd": 0.010}),
+                            ),
+                        ]);
+                        record_remote_attempts_with_metadata(
+                            &["composio:reddit".to_string(), "exa".to_string()],
+                            &meta,
+                            2,
+                            0.010,
+                        );
+                    })
+                    .await;
+                    (
+                        tracker.attempts_for_provider("composio:reddit"),
+                        tracker.attempts_for_provider("exa"),
+                        tracker.cost_for_provider("composio:reddit"),
+                        tracker.cost_for_provider("exa"),
+                        tracker.cost_for_hop(1),
+                    )
+                })
+                .await
+            })
+            .await;
+        assert_eq!(reddit_attempts, 1);
+        assert_eq!(exa_attempts, 2);
+        assert_eq!(reddit_cost, 0.0, "free Reddit must never carry a cost");
+        assert!((exa_cost - 0.010).abs() < 1e-9);
+        assert!((total_cost - 0.010).abs() < 1e-9);
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(dir.join(USAGE_LEDGER_FILENAME))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for row in rows.iter().filter(|r| r["provider_id"] == "composio:reddit") {
+            assert_eq!(row["estimated_cost_usd"].as_f64(), Some(0.0));
+        }
+        let sum_usd: f64 = rows.iter().map(|r| r["estimated_cost_usd"].as_f64().unwrap()).sum();
+        assert!((sum_usd - 0.010).abs() < 1e-9, "rows must conserve cost: {rows:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

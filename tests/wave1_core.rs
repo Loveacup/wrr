@@ -1213,7 +1213,13 @@ async fn w11_admission_short_circuits_open_breakers_in_metadata_only_and_handles
         "race skip must not enter source_errors: {:?}",
         race_resp.source_errors
     );
-    assert!(!race_resp.sources_used.iter().any(|s| s == "obsidian_qmd"));
+    assert!(
+        race_resp.sources_used.iter().any(|s| s == "obsidian_qmd"),
+        "first executed query must remain recorded even when second query is breaker-skipped: {:?}",
+        race_resp.sources_used
+    );
+    let race_attempts: u64 = race_resp.hop_trace.iter().map(|h| h.attempts).sum();
+    assert_eq!(race_attempts, 1, "only the first executed query counts; skipped second query is 0");
     assert!(!race_resp.judgment.sufficient);
 }
 

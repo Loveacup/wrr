@@ -183,12 +183,23 @@ pub fn sanitize_display_label(raw: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
     };
+    const BUILTIN_COLON_ADAPTERS: &[&str] = &[
+        "bridge",
+        "composio",
+        "monid",
+        "opencli",
+        "model_search",
+    ];
     let form_ok = if let Some(slug) = t.strip_prefix("group/") {
         is_safe_component(slug)
     } else if t.contains('/') {
         false
     } else if let Some((adapter, subtool)) = t.split_once(':') {
-        if subtool.contains(':') || subtool.starts_with('/') || subtool.starts_with(|c: char| c.is_ascii_digit()) {
+        if !BUILTIN_COLON_ADAPTERS.contains(&adapter)
+            || subtool.contains(':')
+            || subtool.starts_with('/')
+            || subtool.starts_with(|c: char| c.is_ascii_digit())
+        {
             false
         } else {
             is_safe_component(adapter) && is_safe_component(subtool)
@@ -862,6 +873,7 @@ mod tests {
             "127.0.0.1",
             "team_https://10.0.0.1:8080/secret/path",
             "team_http://internal.corp:8443/admin",
+            "team:private",
             "https://10.0.0.1/x",
             "corp.local/secret",
             "foo:12",

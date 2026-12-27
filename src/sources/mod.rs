@@ -127,6 +127,12 @@ pub trait SourceAdapter: Send + Sync {
         false
     }
 
+    /// True when this adapter itself appends the free execution record immediately after the
+    /// subprocess/upstream launch succeeds, so generic wrappers must not record post-hoc.
+    fn records_free_attempts_internally(&self) -> bool {
+        false
+    }
+
     async fn open(
         &self,
         _locator: &str,
@@ -1936,12 +1942,11 @@ impl SourceRegistry {
                     {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
-                            let paid_reserved = permit.is_some();
                             if let Some(permit) = permit {
                                 permit.commit();
                             }
                             let reddit_res = reddit.open(&reddit_loc, line_range).await;
-                            if reddit_res.is_ok() && !paid_reserved {
+                            if reddit_res.is_ok() && composio_reddit_free {
                                 crate::usage_ledger::record_free_attempt("composio:reddit");
                             }
                             if let Some(res) = absorb_open_upstream(
@@ -2032,12 +2037,11 @@ impl SourceRegistry {
                         if caller_allow_paid || composio_reddit_free {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
-                            let paid_reserved = permit.is_some();
                             if let Some(permit) = permit {
                                 permit.commit();
                             }
                             let reddit_res = reddit.open(&safe_loc, line_range).await;
-                            if reddit_res.is_ok() && !paid_reserved {
+                            if reddit_res.is_ok() && composio_reddit_free {
                                 crate::usage_ledger::record_free_attempt("composio:reddit");
                             }
                             if let Some(res) = absorb_open_upstream(
@@ -2496,13 +2500,13 @@ impl SourceRegistry {
         let mut exa_fallback: Option<OpenResponse> = None;
         if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
             if let Some(exa) = self.get("exa") {
+                let exa_paid = ch_cfg.provider_billing("exa") == crate::channels::BillingMode::Paid;
                 let permit = reserve_open_adapter(exa.as_ref(), "exa", None)?;
-                let paid_reserved = permit.is_some();
                 if let Some(permit) = permit {
                     permit.commit();
                 }
                 let exa_result = exa.open(url, line_range).await;
-                if exa_result.is_ok() && !paid_reserved {
+                if exa_result.is_ok() && !exa_paid {
                     crate::usage_ledger::record_free_attempt("exa");
                 }
                 match exa_result {

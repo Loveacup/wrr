@@ -77,6 +77,19 @@ pub enum BillingMode {
     SelfHosted,
 }
 
+/// Built-in billing defaults used when no channels snapshot is attached (remote attribution and
+/// default configuration share the exact same rule table).
+pub fn builtin_provider_billing(raw_id: &str) -> BillingMode {
+    let norm = raw_id.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "exa" | "composio:firecrawl") || norm.starts_with("tikhub-") {
+        BillingMode::Paid
+    } else if matches!(norm.as_str(), "obsidian_qmd" | "hindsight") {
+        BillingMode::SelfHosted
+    } else {
+        BillingMode::Free
+    }
+}
+
 impl Default for BillingMode {
     fn default() -> Self {
         Self::Free
@@ -862,13 +875,7 @@ impl ChannelsConfig {
         if let Some(p) = self.provider(&norm) {
             return p.billing;
         }
-        if matches!(norm.as_str(), "exa" | "composio:firecrawl") || norm.starts_with("tikhub-") {
-            BillingMode::Paid
-        } else if matches!(norm.as_str(), "obsidian_qmd" | "hindsight") {
-            BillingMode::SelfHosted
-        } else {
-            BillingMode::Free
-        }
+        builtin_provider_billing(&norm)
     }
 
     pub fn is_group_member_disabled(&self, group_id: &str, provider_id: &str) -> bool {
