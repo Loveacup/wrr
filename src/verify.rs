@@ -1224,7 +1224,10 @@ impl ResearchEngine {
                 }
                 .into());
             }
-            if !is_paid_configured && !adapter.records_free_attempts_internally() {
+            if !is_paid_configured
+                && !is_remote_cascade
+                && !adapter.records_free_attempts_internally()
+            {
                 let skip_like = result.as_ref().err().is_some_and(|e| {
                     let msg = e.to_string();
                     e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
@@ -3891,6 +3894,12 @@ impl SourceAdapter for RemoteWrrCascadeAdapter {
 
     fn dialect_hint(&self) -> &str {
         "remote WRR hub cascade"
+    }
+
+    fn records_free_attempts_internally(&self) -> bool {
+        // The remote response carries its own per-source attempts/cost; the cascade wrapper
+        // itself must never add an extra free attempt or synthetic provider row.
+        true
     }
 
     async fn search(&self, query: &str, _max_results: usize) -> Result<Vec<EvidenceItem>> {

@@ -760,13 +760,22 @@ impl OpenCliAdapter {
         let mut cmd = Command::new(&self.opencli_bin);
         sanitize_child_env(&mut cmd);
         cmd.args(&full_args);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-            .await
-            .map_err(|_| anyhow!("opencli timed out"))?
-            .context("failed to execute opencli")?;
-        // The subprocess actually launched (even if it later exits non-zero or returns a
-        // business error): record immediately, while spawn failures above stay 0/0.
+        cmd.kill_on_drop(true);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().context("failed to execute opencli")?;
+        // The subprocess actually launched: record immediately at the spawn boundary so
+        // timeouts, cancellations, non-zero exits and business errors still keep one row,
+        // while a spawn failure above stays 0/0.
         crate::usage_ledger::record_free_attempt(adapter_id);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| anyhow!("opencli timed out"))?
+        .context("failed to wait for opencli")?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
@@ -1166,11 +1175,21 @@ impl SourceAdapter for OpenCliWeixinAdapter {
             "-f",
             "json",
         ]);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
-            .await
-            .map_err(|_| anyhow!("opencli:weixin timed out"))?
+        cmd.kill_on_drop(true);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd
+            .spawn()
             .context("failed to execute opencli weixin search")?;
         crate::usage_ledger::record_free_attempt("opencli:weixin");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| anyhow!("opencli:weixin timed out"))?
+        .context("failed to wait for opencli weixin search")?;
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1277,16 +1296,25 @@ impl AgentReachAdapter {
     }
 
     /// Executes `agent-reach` using strictly supported CLI flags, parsing JSON `error.message`
-    /// from `stdout` whenever `stderr` is empty. Telemetry is recorded once by `verify.rs`.
+    /// from `stdout` whenever `stderr` is empty. A free attempt is recorded once the subprocess
+    /// actually spawns, including when it later times out, exits non-zero, or returns an error.
     pub async fn run_command(&self, args: &[&str]) -> Result<Value> {
         let mut cmd = Command::new(&self.bin);
         sanitize_child_env(&mut cmd);
         cmd.args(args);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(18), cmd.output())
-            .await
-            .map_err(|_| anyhow!("agent-reach timed out"))?
-            .context("failed to execute agent-reach")?;
+        cmd.kill_on_drop(true);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().context("failed to execute agent-reach")?;
         crate::usage_ledger::record_free_attempt("agent_reach");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(18),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| anyhow!("agent-reach timed out"))?
+        .context("failed to wait for agent-reach")?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {

@@ -1202,11 +1202,32 @@ impl AttemptTracker {
             .sum()
     }
 
+    /// Record cost that belongs to the response total but cannot be attributed to a concrete
+    /// executed source attempt. It contributes to cost/hop totals but never to sources_used,
+    /// attempts, or executed ledger rows.
+    pub fn record_cost_only(&self, phase: AttemptPhase, provider_id: &str, cost_usd: f64) {
+        let cost = if cost_usd.is_finite() && cost_usd > 0.0 {
+            cost_usd
+        } else {
+            return;
+        };
+        let hop = self.current_hop();
+        let safe_id = sanitized_provider(provider_id);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.records.push(AttemptRecord {
+            phase,
+            hop,
+            provider_id: safe_id,
+            attempts: 0,
+            cost_usd: cost,
+        });
+    }
+
     pub fn attempts_by_source_for_hop(&self, hop: usize) -> BTreeMap<String, u64> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = BTreeMap::new();
         for rec in &st.records {
-            if rec.hop == hop {
+            if rec.hop == hop && rec.attempts > 0 {
                 *out.entry(rec.provider_id.clone()).or_insert(0) += rec.attempts;
             }
         }
@@ -1480,26 +1501,47 @@ pub fn record_remote_attempts_with_metadata(
     if entries.is_empty() {
         return;
     }
+    // Canonical source order makes every deterministic allocation (remaining attempts,
+    // weighted micro-USD division and tie-breaks) invariant under input permutation.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let n = entries.len();
-    let mut counts: Vec<u64> = entries
-        .iter()
-        .map(|(_, _, detail)| detail.attempts.unwrap_or(0))
-        .collect();
-    for count in &mut counts {
-        if *count == 0 {
-            *count = 1;
-        }
-    }
-    let detail_attempt_sum: u64 = counts.iter().sum();
-    let target_attempts = total_attempts.max(detail_attempt_sum);
-    if let Some(last) = counts.last_mut() {
-        *last = last.saturating_add(target_attempts - detail_attempt_sum);
-    }
-
     let paid: Vec<bool> = entries
         .iter()
         .map(|(id, _, _)| remote_provider_is_paid(id))
         .collect();
+
+    // Preserve every explicit per-source attempt count. Only sources without explicit detail
+    // share the reported total remainder; excess reported attempts are never stuffed into the
+    // final source and never create a fake source.
+    let mut counts = vec![0u64; n];
+    let mut explicit_attempt_sum = 0u64;
+    let mut unexplicit: Vec<usize> = Vec::new();
+    for i in 0..n {
+        match entries[i].2.attempts {
+            Some(attempts) => {
+                counts[i] = attempts;
+                explicit_attempt_sum = explicit_attempt_sum.saturating_add(attempts);
+            }
+            None => unexplicit.push(i),
+        }
+    }
+    let desired_attempts = total_attempts.max(explicit_attempt_sum);
+    let available_attempts = desired_attempts.saturating_sub(explicit_attempt_sum);
+    if !unexplicit.is_empty() && available_attempts > 0 {
+        let per_source = available_attempts / unexplicit.len() as u64;
+        let extra = (available_attempts % unexplicit.len() as u64) as usize;
+        for &i in &unexplicit {
+            counts[i] = per_source;
+        }
+        let mut extra_order = unexplicit.clone();
+        // Paid unexplicit sources absorb deterministic remainder first (preserves historical
+        // free+paid attribution), always in canonical source-id order rather than input order.
+        extra_order.sort_by_key(|&i| (!paid[i], i));
+        for &i in extra_order.iter().take(extra) {
+            counts[i] = counts[i].saturating_add(1);
+        }
+    }
+
     let mut micros = vec![0u64; n];
     let mut explicit_idx: Vec<bool> = vec![false; n];
     let mut explicit_sum = 0u64;
@@ -1513,44 +1555,28 @@ pub fn record_remote_attempts_with_metadata(
             explicit_sum = explicit_sum.saturating_add(m);
         }
     }
-    let mut total_micros = if total_cost_usd.is_finite() && total_cost_usd > 0.0 {
+    let reported_micros = if total_cost_usd.is_finite() && total_cost_usd > 0.0 {
         usd_to_micros_checked(total_cost_usd).unwrap_or(0)
     } else {
         0
     };
-    if total_micros == 0 && explicit_sum > 0 {
-        total_micros = explicit_sum;
-    }
+    // Explicit per-source amounts are authoritative and never trimmed or inflated. The
+    // response total is still conserved when it exceeds the explicit sum.
+    let total_micros = reported_micros.max(explicit_sum);
+    let mut unattributed_micros = 0u64;
     if paid.iter().any(|p| *p) {
-        if explicit_sum > total_micros {
-            let mut excess = explicit_sum - total_micros;
-            for i in (0..n).rev() {
-                if excess == 0 {
-                    break;
-                }
-                if explicit_idx[i] && micros[i] > 0 {
-                    let take = micros[i].min(excess);
-                    micros[i] -= take;
-                    excess -= take;
-                }
-            }
-        } else if total_micros > explicit_sum {
-            let remaining = total_micros - explicit_sum;
+        let mut remainder = total_micros.saturating_sub(explicit_sum);
+        if remainder > 0 {
             let unassigned: Vec<(usize, u64)> = (0..n)
-                .filter(|i| paid[*i] && !explicit_idx[*i])
+                .filter(|i| paid[*i] && !explicit_idx[*i] && counts[*i] > 0)
                 .map(|i| (i, counts[i]))
                 .collect();
             if !unassigned.is_empty() {
-                distribute_micros_weighted(remaining, &unassigned, &mut micros);
-            } else {
-                let explicit_paid: Vec<usize> = (0..n)
-                    .filter(|i| paid[*i] && explicit_idx[*i])
-                    .collect();
-                if let Some(&idx) = explicit_paid.last() {
-                    micros[idx] = micros[idx].saturating_add(remaining);
-                }
+                distribute_micros_weighted(remainder, &unassigned, &mut micros);
+                remainder = 0;
             }
         }
+        unattributed_micros = remainder;
     } else {
         for value in &mut micros {
             *value = 0;
@@ -1560,13 +1586,35 @@ pub fn record_remote_attempts_with_metadata(
     if let Some(tracker) = current_attempt_tracker() {
         for (i, (source, _, _)) in entries.iter().enumerate() {
             let cost_usd = micros[i] as f64 / MICROS_PER_USD as f64;
-            tracker.record(AttemptPhase::Remote, source, counts[i], cost_usd);
+            if counts[i] > 0 {
+                tracker.record(AttemptPhase::Remote, source, counts[i], cost_usd);
+            } else if cost_usd > 0.0 {
+                tracker.record_cost_only(AttemptPhase::Remote, source, cost_usd);
+            }
+        }
+        if unattributed_micros > 0 {
+            tracker.record_cost_only(
+                AttemptPhase::Remote,
+                "unattributed",
+                unattributed_micros as f64 / MICROS_PER_USD as f64,
+            );
         }
     }
     if let Some(budget) = current_request_budget() {
         for (i, (source, _, _)) in entries.iter().enumerate() {
             let count = counts[i];
             if count == 0 {
+                if micros[i] > 0 {
+                    budget.ledger().record_event(
+                        source,
+                        micros[i] as f64 / MICROS_PER_USD as f64,
+                        budget.cap_usd(),
+                        budget.deep(),
+                        "remote_cost_only",
+                        false,
+                        "cost_without_executed_attempt",
+                    );
+                }
                 continue;
             }
             let base = micros[i] / count;
@@ -1584,9 +1632,19 @@ pub fn record_remote_attempts_with_metadata(
                 );
             }
         }
+        if unattributed_micros > 0 {
+            budget.ledger().record_event(
+                "unattributed",
+                unattributed_micros as f64 / MICROS_PER_USD as f64,
+                budget.cap_usd(),
+                budget.deep(),
+                "remote_unattributed_cost",
+                false,
+                "unattributed_remote_cost",
+            );
+        }
     }
 }
-
 pub fn current_request_source_metrics(ids: &[String]) -> Option<(u64, f64)> {
     let tracker = current_attempt_tracker()?;
     if ids.is_empty() {

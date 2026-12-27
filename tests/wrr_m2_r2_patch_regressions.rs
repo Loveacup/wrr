@@ -2,7 +2,7 @@
 //! Every test is intended to run on both macOS and Windows MSVC with no hidden platform gates.
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ use wrr::serve::{serve_listener, ServeState};
 use wrr::sources::composio::{ComposioClient, ComposioRedditAdapter};
 use wrr::sources::exa::ExaDirectAdapter;
 use wrr::sources::mcporter::{run_mcporter_call, TikHubAdapter};
-use wrr::sources::opencli::OpenCliAdapter;
+use wrr::sources::opencli::{AgentReachAdapter, OpenCliAdapter, OpenCliWeixinAdapter};
 use wrr::sources::wave_a_apis::ValyuAdapter;
 use wrr::sources::web_extract::CaptchaRequiredError;
 use wrr::sources::{SourceAdapter, SourceRegistry};
@@ -2558,4 +2558,565 @@ async fn item6_session_reuse_keeps_old_hops_and_aligns_new_trace_with_ledger() {
     let probe_rows2 = executed_rows_for(&events2, "probe");
     assert_eq!(probe_rows2.len(), 1, "events={events2:?}");
     assert_eq!(new_trace2.attempts as usize, probe_rows2.len());
+}
+
+async fn run_remote_attempt_fix_case(
+    sources: Vec<&str>,
+    meta_pairs: Vec<(&str, Value)>,
+    total_attempts: u64,
+    total_cost_usd: f64,
+) -> (
+    Vec<String>,
+    u64,
+    f64,
+    BTreeMap<String, (u64, f64)>,
+    Vec<Value>,
+) {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let ledger = UsageLedger::new(state.clone());
+    let budget = CostBudget::new(0.05, false, ledger).unwrap();
+    let source_vec: Vec<String> = sources.iter().map(|s| (*s).to_string()).collect();
+    let metadata: BTreeMap<String, Value> = meta_pairs
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let (used, attempts, cost, per_source) = with_request_budget(budget, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            tracker.set_current_hop(1);
+            wrr::usage_ledger::with_attempt_phase(wrr::usage_ledger::AttemptPhase::Remote, async {
+                wrr::usage_ledger::record_remote_attempts_with_metadata(
+                    &source_vec,
+                    &metadata,
+                    total_attempts,
+                    total_cost_usd,
+                );
+            })
+            .await;
+            let mut per = BTreeMap::new();
+            for id in ["exa", "tikhub-reddit"] {
+                per.insert(
+                    id.to_string(),
+                    (
+                        tracker.attempts_for_provider(id),
+                        tracker.cost_for_provider(id),
+                    ),
+                );
+            }
+            (
+                tracker.sources_used(),
+                tracker.attempts_for_hop(1),
+                tracker.cost_for_hop(1),
+                per,
+            )
+        })
+        .await
+    })
+    .await;
+    let events = ledger_events(&state);
+    (used, attempts, cost, per_source, events)
+}
+
+#[tokio::test]
+async fn m2_fix1_remote_paid_sources_order_independent_and_explicit_details_preserved() {
+    let (fwd_used, fwd_attempts, fwd_cost, fwd_per, fwd_events) =
+        run_remote_attempt_fix_case(vec!["exa", "tikhub-reddit"], vec![], 3, 0.009).await;
+    let (rev_used, rev_attempts, rev_cost, rev_per, rev_events) =
+        run_remote_attempt_fix_case(vec!["tikhub-reddit", "exa"], vec![], 3, 0.009).await;
+    assert_eq!(
+        fwd_attempts, 3,
+        "forward attempts={fwd_attempts}; events={fwd_events:?}"
+    );
+    assert_eq!(
+        rev_attempts, 3,
+        "reverse attempts={rev_attempts}; events={rev_events:?}"
+    );
+    assert_eq!(
+        fwd_per, rev_per,
+        "per-source attempts/cost must be order independent: fwd={fwd_per:?} rev={rev_per:?}"
+    );
+    assert_eq!(fwd_used, rev_used, "sources_used must be order independent");
+    assert!((fwd_cost - rev_cost).abs() < 1e-12);
+    let fwd_micros: u64 = fwd_events
+        .iter()
+        .filter_map(|e| e.get("estimated_cost_usd").and_then(Value::as_f64))
+        .map(|v| (v * 1_000_000.0).round() as u64)
+        .sum();
+    let rev_micros: u64 = rev_events
+        .iter()
+        .filter_map(|e| e.get("estimated_cost_usd").and_then(Value::as_f64))
+        .map(|v| (v * 1_000_000.0).round() as u64)
+        .sum();
+    assert_eq!(fwd_micros, 9_000, "forward events={fwd_events:?}");
+    assert_eq!(rev_micros, 9_000, "reverse events={rev_events:?}");
+    for events in [&fwd_events, &rev_events] {
+        let executed: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+            .collect();
+        assert_eq!(
+            executed.len(),
+            3,
+            "executed rows must match attempts: {events:?}"
+        );
+        assert!(
+            events.iter().all(|e| {
+                let p = e.get("provider_id").and_then(Value::as_str).unwrap_or("");
+                p == "exa" || p == "tikhub-reddit"
+            }),
+            "no fake source rows allowed: {events:?}"
+        );
+    }
+
+    // Partial explicit metadata: last source reports 1 attempt and $0.003; must not be overwritten.
+    let (_used, attempts, _cost, per, events) = run_remote_attempt_fix_case(
+        vec!["exa", "tikhub-reddit"],
+        vec![(
+            "tikhub-reddit",
+            json!({"attempts": 1, "estimated_cost_usd": 0.003}),
+        )],
+        3,
+        0.009,
+    )
+    .await;
+    assert_eq!(attempts, 3, "events={events:?}");
+    let (exa_attempts, exa_cost) = per["exa"];
+    let (tikhub_attempts, tikhub_cost) = per["tikhub-reddit"];
+    assert_eq!(
+        exa_attempts, 2,
+        "remaining attempts must go to the unexplicit source: {per:?}"
+    );
+    assert_eq!(
+        tikhub_attempts, 1,
+        "explicit last source attempts=1 must stay 1: {per:?}"
+    );
+    assert!(
+        (tikhub_cost - 0.003).abs() < 1e-12,
+        "explicit amount must stay unchanged: {per:?}"
+    );
+    assert!(
+        (exa_cost - 0.006).abs() < 1e-12,
+        "reported remainder must conserve: {per:?}"
+    );
+    assert_eq!(
+        executed_rows_for(&events, "exa").len(),
+        2,
+        "events={events:?}"
+    );
+    assert_eq!(
+        executed_rows_for(&events, "tikhub-reddit").len(),
+        1,
+        "events={events:?}"
+    );
+
+    // All explicit amounts present with positive reported remainder: preserve both source
+    // amounts and keep unattributed remainder in its own non-executed row.
+    let (_used, attempts, cost, per, events) = run_remote_attempt_fix_case(
+        vec!["exa", "tikhub-reddit"],
+        vec![
+            ("exa", json!({"attempts": 1, "estimated_cost_usd": 0.003})),
+            (
+                "tikhub-reddit",
+                json!({"attempts": 1, "estimated_cost_usd": 0.003}),
+            ),
+        ],
+        2,
+        0.009,
+    )
+    .await;
+    assert_eq!(
+        attempts, 2,
+        "explicit attempt sums must be preserved: {events:?}"
+    );
+    assert!(
+        (cost - 0.009).abs() < 1e-12,
+        "tracker total cost must stay conservative: {cost}"
+    );
+    let (exa_attempts, exa_cost) = per["exa"];
+    let (tikhub_attempts, tikhub_cost) = per["tikhub-reddit"];
+    assert_eq!(
+        (exa_attempts, tikhub_attempts),
+        (1, 1),
+        "explicit attempts changed: {per:?}"
+    );
+    assert!(
+        (exa_cost - 0.003).abs() < 1e-12,
+        "explicit exa amount changed: {per:?}"
+    );
+    assert!(
+        (tikhub_cost - 0.003).abs() < 1e-12,
+        "explicit tikhub amount changed: {per:?}"
+    );
+    assert_eq!(
+        executed_rows_for(&events, "exa").len(),
+        1,
+        "events={events:?}"
+    );
+    assert_eq!(
+        executed_rows_for(&events, "tikhub-reddit").len(),
+        1,
+        "events={events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.get("executed").and_then(Value::as_bool) == Some(false)
+                && e.get("provider_id").and_then(Value::as_str) != Some("exa")
+                && e.get("provider_id").and_then(Value::as_str) != Some("tikhub-reddit")
+                && (e
+                    .get("estimated_cost_usd")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    * 1_000_000.0)
+                    .round() as u64
+                    == 3_000
+        }),
+        "positive unattributed cost remainder must be its own non-executed row: {events:?}"
+    );
+}
+
+fn compile_slow_mock(dir: &Path, name: &str, sleep_ms: u64) -> PathBuf {
+    let src = dir.join(format!("{name}.rs"));
+    std::fs::write(
+        &src,
+        format!(
+            "fn main() {{ std::thread::sleep(std::time::Duration::from_millis({sleep_ms})); }}\n"
+        ),
+    )
+    .unwrap();
+    let bin = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("rustc must be available for cross-platform mock CLI helper");
+    assert!(
+        status.success(),
+        "rustc failed to build slow mock CLI helper"
+    );
+    bin
+}
+
+#[tokio::test]
+async fn m2_fix2_opencli_spawn_boundary_records_timeout_cancel_all_launch_paths() {
+    let _lock = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let slow = compile_slow_mock(dir.path(), "slow-cli", 3_000);
+    let slow_s = slow.to_string_lossy().to_string();
+
+    // Tier A opencli adapter cancellation after spawn.
+    let state_a = dir.path().join("state-tier-a");
+    let budget_a = CostBudget::new(0.05, false, UsageLedger::new(state_a.clone())).unwrap();
+    let (timed_out, sources, attempts) = with_request_budget(budget_a, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            let adapter = OpenCliAdapter::with_bin(slow_s.clone());
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                adapter.search("rust", 2),
+            )
+            .await;
+            (
+                res.is_err(),
+                tracker.sources_used(),
+                tracker.attempts_for_hop(0),
+            )
+        })
+        .await
+    })
+    .await;
+    assert!(timed_out, "slow opencli must be cancelled by outer timeout");
+    assert_eq!(
+        attempts, 1,
+        "spawned tier A process must be recorded before output wait"
+    );
+    assert_eq!(sources, vec!["opencli".to_string()]);
+    assert_eq!(
+        executed_rows_for(&ledger_events(&state_a), "opencli").len(),
+        1
+    );
+
+    // OpenCLI WeChat Tier B launch path.
+    let state_w = dir.path().join("state-weixin");
+    let budget_w = CostBudget::new(0.05, false, UsageLedger::new(state_w.clone())).unwrap();
+    let (timed_out, sources, attempts) = with_request_budget(budget_w, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            let profile = ProfileConfig {
+                disable_remote_fallback: true,
+                allow_opencli_weixin_in_isolated: true,
+                ..Default::default()
+            };
+            let adapter = OpenCliWeixinAdapter::with_bin(slow_s.clone()).with_profile(profile);
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                adapter.search("rust", 2),
+            )
+            .await;
+            (
+                res.is_err(),
+                tracker.sources_used(),
+                tracker.attempts_for_hop(0),
+            )
+        })
+        .await
+    })
+    .await;
+    assert!(timed_out, "slow weixin must be cancelled by outer timeout");
+    assert_eq!(
+        attempts, 1,
+        "spawned weixin process must be recorded before output wait"
+    );
+    assert_eq!(sources, vec!["opencli:weixin".to_string()]);
+    assert_eq!(
+        executed_rows_for(&ledger_events(&state_w), "opencli:weixin").len(),
+        1
+    );
+
+    // Agent-Reach launch path.
+    let state_r = dir.path().join("state-agent-reach");
+    let budget_r = CostBudget::new(0.05, false, UsageLedger::new(state_r.clone())).unwrap();
+    let (timed_out, sources, attempts) = with_request_budget(budget_r, async {
+        scope_request_source_metrics(async {
+            let tracker = wrr::usage_ledger::current_attempt_tracker().unwrap();
+            let adapter = AgentReachAdapter::with_bin(slow_s.clone());
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                adapter.search("rust", 2),
+            )
+            .await;
+            (
+                res.is_err(),
+                tracker.sources_used(),
+                tracker.attempts_for_hop(0),
+            )
+        })
+        .await
+    })
+    .await;
+    assert!(
+        timed_out,
+        "slow agent-reach must be cancelled by outer timeout"
+    );
+    assert_eq!(
+        attempts, 1,
+        "spawned agent-reach process must be recorded before output wait"
+    );
+    assert_eq!(sources, vec!["agent_reach".to_string()]);
+    assert_eq!(
+        executed_rows_for(&ledger_events(&state_r), "agent_reach").len(),
+        1
+    );
+
+    // Engine search and escalation paths both retain 1 attempt/1 row on cancellation.
+    let channels = write_order_opencli_channels(dir.path());
+    for (label, explicit, channel_path) in [
+        ("search", "opencli", None),
+        ("escalation", "group/open", Some(channels.as_path())),
+    ] {
+        let case_dir = dir.path().join(format!("cancel-{label}"));
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let engine = opencli_engine(&case_dir, &slow, channel_path);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            engine.run_query(QueryOptions {
+                question: "hackernews rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                delivery_mode: DeliveryMode::Fast,
+                explicit_sources: Some(vec![explicit.into()]),
+                exclude_sources: vec!["__test_no_auto_open__".into()],
+                max_hops: 1,
+                allow_paid_providers: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "{label}: slow engine query must hit outer timeout"
+        );
+        let events = ledger_events(&case_dir.join("state"));
+        let rows = executed_rows_for(&events, "opencli");
+        assert_eq!(
+            rows.len(),
+            1,
+            "{label}: spawned process must retain 1 row: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+                .count(),
+            1,
+            "{label}: exactly one executed row expected: {events:?}"
+        );
+    }
+}
+
+fn write_remote_wrr_channels(dir: &Path, base: &str) -> PathBuf {
+    let path = dir.join("channels-remote-wrr.json");
+    std::fs::write(
+        &path,
+        json!({
+            "schema_version": 1,
+            "replace_defaults": true,
+            "default_paid_locked": false,
+            "providers": [{
+                "id": "remote:mock-hub",
+                "preset": "remote-wrr",
+                "url": base
+            }],
+            "groups": [{
+                "id": "group/remote",
+                "routing": "order",
+                "members": [{"provider_id": "remote:mock-hub", "priority": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+async fn run_remote_wrr_cascade_case(
+    dir: &Path,
+    body_resp: &QueryResponse,
+    explicit: &str,
+) -> (QueryResponse, Vec<Value>, Vec<String>) {
+    let body = serde_json::to_string(body_resp).unwrap();
+    let (base, requests) = spawn_server(Arc::new(move |method, target, _head| {
+        if method == "GET" && target.starts_with("/v1/health") {
+            (200, json!({"status": "ok", "version": "0.4.0"}).to_string())
+        } else if method == "POST" && target.starts_with("/v1/query") {
+            (200, body.clone())
+        } else {
+            (404, "{}".to_string())
+        }
+    }))
+    .await;
+    let channels = write_remote_wrr_channels(dir, &base);
+    let secrets = SecretStore::new();
+    let hub = RemoteHubClient::with_urls(vec![], secrets.clone());
+    let registry = SourceRegistry::with_remote_hub(secrets.clone(), HashMap::new(), hub);
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, registry)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::from_path(Some(channels))))
+        .with_state_dir(dir.join("state"))
+        .with_cache_dir(dir.join("cache"));
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust remote cascade".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec![explicit.into()]),
+            exclude_sources: vec!["__test_no_auto_open__".into()],
+            max_hops: 1,
+            allow_paid_providers: true,
+            max_cost_usd: Some(0.05),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let events = ledger_events(&dir.join("state"));
+    let captured = requests.lock().unwrap().clone();
+    (resp, events, captured)
+}
+
+#[tokio::test]
+async fn m2_fix3_remote_wrr_cascade_never_adds_wrapper_attempt_search_and_escalation() {
+    let empty = {
+        let mut r = QueryResponse::default();
+        r.status = "ok".into();
+        r.judge_mode = "heuristic".into();
+        r.delivery_mode = "fast".into();
+        r
+    };
+    let exa = {
+        let mut r = QueryResponse::default();
+        r.status = "ok".into();
+        r.judge_mode = "heuristic".into();
+        r.delivery_mode = "fast".into();
+        r.sources_used = vec!["exa".into()];
+        r.estimated_cost_usd = 0.005;
+        r.hop_trace = vec![structured_hop(1, 1, 0.005)];
+        r.evidence = vec![EvidenceItem::new(
+            "exa",
+            "https://exa.example/remote",
+            "Remote Exa Result",
+            "remote exa evidence body",
+            wrr::types::EvidenceTier::Primary,
+            wrr::types::ReadDepth::FullText,
+        )];
+        r
+    };
+    for (label, explicit) in [
+        ("search", "remote:mock-hub"),
+        ("escalation", "group/remote"),
+    ] {
+        let empty_dir = tempdir().unwrap();
+        let (resp, events, requests) =
+            run_remote_wrr_cascade_case(empty_dir.path(), &empty, explicit).await;
+        assert!(
+            requests.iter().any(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.starts_with("post /v1/query") && lower.contains("x-wrr-hop: 1")
+            }),
+            "{label}: empty case must actually cascade to remote hub: {requests:?}"
+        );
+        assert!(
+            resp.sources_used.is_empty(),
+            "{label}: empty remote response must have no sources: {:?}",
+            resp.sources_used
+        );
+        assert_eq!(
+            resp.hop_trace.iter().map(|h| h.attempts).sum::<u64>(),
+            0,
+            "{label}: empty remote response must have 0 attempts: {:?}",
+            resp.hop_trace
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.get("executed").and_then(Value::as_bool) != Some(true)),
+            "{label}: empty remote response must write no executed rows: {events:?}"
+        );
+
+        let exa_dir = tempdir().unwrap();
+        let (resp, events, requests) =
+            run_remote_wrr_cascade_case(exa_dir.path(), &exa, explicit).await;
+        assert!(
+            requests.iter().any(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.starts_with("post /v1/query") && lower.contains("x-wrr-hop: 1")
+            }),
+            "{label}: exa case must actually cascade to remote hub: {requests:?}"
+        );
+        assert_eq!(
+            resp.sources_used,
+            vec!["exa".to_string()],
+            "{label}: wrapper must not add a source: {:?}",
+            resp.sources_used
+        );
+        assert_eq!(
+            resp.hop_trace.iter().map(|h| h.attempts).sum::<u64>(),
+            1,
+            "{label}: only inner Exa attempt may be counted: {:?}",
+            resp.hop_trace
+        );
+        let exa_rows = executed_rows_for(&events, "exa");
+        assert_eq!(exa_rows.len(), 1, "{label}: events={events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("executed").and_then(Value::as_bool) == Some(true))
+                .count(),
+            1,
+            "{label}: exactly one executed row expected: {events:?}"
+        );
+        assert!(
+            executed_rows_for(&events, "remote:mock-hub").is_empty(),
+            "{label}: wrapper must never write its own attempt row: {events:?}"
+        );
+    }
 }
