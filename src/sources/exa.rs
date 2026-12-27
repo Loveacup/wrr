@@ -231,6 +231,10 @@ impl SourceAdapter for ExaDirectAdapter {
     fn id(&self) -> &str {
         "exa"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Exa Neural & Keyword Primary Web Search (Paid Workhorse)"
@@ -252,12 +256,17 @@ impl SourceAdapter for ExaDirectAdapter {
                     "text": { "maxCharacters": 2000 }
                 }
             });
-            let resp = self
+            let permit = crate::usage_ledger::reserve_current_paid_call("exa", None)?;
+            let request = self
                 .client
                 .post(&url)
                 .header("x-api-key", &api_key)
                 .header("Content-Type", "application/json")
-                .json(&payload)
+                .json(&payload);
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+            let resp = request
                 .send()
                 .await
                 .context("Exa direct REST search HTTP request failed")?;
@@ -293,12 +302,17 @@ impl SourceAdapter for ExaDirectAdapter {
                 "text": true,
                 "livecrawl": "fallback"
             });
-            let resp = self
+            let permit = crate::usage_ledger::reserve_current_paid_call("exa", None)?;
+            let request = self
                 .client
                 .post(&url)
                 .header("x-api-key", &api_key)
                 .header("Content-Type", "application/json")
-                .json(&payload)
+                .json(&payload);
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+            let resp = request
                 .send()
                 .await
                 .context("Exa direct REST contents HTTP request failed")?;

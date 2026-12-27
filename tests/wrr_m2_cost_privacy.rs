@@ -233,6 +233,16 @@ async fn m2_query_atomic_micro_usd_cap_ledger_and_cross_platform() {
         assert!(json.get(key).is_some(), "missing JSON field {key}");
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(state.join("usage-ledger.jsonl"))
+            .expect("usage ledger exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "usage-ledger.jsonl must be created 0600 on Unix");
+    }
     let lines = read_ledger_lines(&state);
     assert_eq!(lines.len(), 2, "one executed paid attempt + one non-executed cost_capped event");
     assert_eq!(lines.iter().filter(|l| l["executed"] == true).count(), 1);
@@ -456,4 +466,185 @@ fn m2_status_full_redacts_config_urls_paths_and_returns_usage_summary() {
     assert!(report.usage_summary.total_entries >= 2);
     // Serialization contract remains a valid StatusReport object.
     let _: StatusReport = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn m2_r2_remote_query_forwards_budget_and_settles_remote_truncation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wrr::remote::RemoteQueryRequest;
+
+    let responder = wrr::types::QueryResponse {
+        session_id: "srv".into(),
+        status: "ok".into(),
+        question: "q".into(),
+        summary: "remote capped".into(),
+        cost_capped: true,
+        cost_cap_usd: 0.07,
+        estimated_cost_usd: 0.03,
+        capped_estimated_cost_usd: Some(0.02),
+        cost_cap_reason: Some("remote_test_cap".into()),
+        ..Default::default()
+    };
+    let payload = serde_json::to_string(&responder).unwrap();
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let bodies_srv = bodies.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let payload = payload.clone();
+            let bodies_c = bodies_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let first = head.lines().next().unwrap_or("");
+                let len = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                }).unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                if first.starts_with("GET /v1/health") {
+                    let out = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(out.as_bytes()).await;
+                } else {
+                    bodies_c.lock().unwrap().push(String::from_utf8_lossy(&buf[header_end..]).to_string());
+                    let out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(), payload
+                    );
+                    let _ = stream.write_all(out.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let hub = wrr::remote::RemoteHubClient::with_urls(vec![format!("http://{}", addr)], SecretStore::new());
+    let req = RemoteQueryRequest {
+        question: "q".into(),
+        context: None,
+        session_id: None,
+        steering: None,
+        judge: Some("heuristic".into()),
+        mode: Some("fast".into()),
+        sources: None,
+        max_hops: Some(1),
+        allow_paid_monid: Some(false),
+        max_monid_usd: None,
+        max_cost_usd: Some(0.07),
+    };
+    let resp = hub.query(&req).await.expect("remote query ok");
+    assert!(resp.cost_capped);
+    assert_eq!(resp.capped_estimated_cost_usd, Some(0.02));
+    assert_eq!(resp.cost_cap_reason.as_deref(), Some("remote_test_cap"));
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let v: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!((v["max_cost_usd"].as_f64().unwrap() - 0.07).abs() < 1e-6, "body={:?}", bodies[0]);
+
+    // Budget delegation: explicit remaining allowance is sent, remote used+truncation settles back,
+    // and once exhausted further remote paid delegation is refused locally.
+    let dir = tempdir().unwrap();
+    let ledger = UsageLedger::new(dir.path().join("state"));
+    let budget = wrr::usage_ledger::CostBudget::new(0.05, false, ledger).unwrap();
+    let allowance = budget.allocate_remote_allowance().expect("remote allowance");
+    assert!((allowance.allocated_usd() - 0.05).abs() < 1e-6);
+    allowance.settle(0.03, true, Some(0.02), Some("remote_cap".into()));
+    assert!(budget.is_cost_capped());
+    assert_eq!(budget.blocked_reason().as_deref(), Some("remote_cap"));
+    assert!((budget.estimated_cost_usd() - 0.03).abs() < 1e-6);
+    assert!(budget.blocked_estimated_cost_usd().unwrap() > 0.019 && budget.blocked_estimated_cost_usd().unwrap() < 0.021);
+    assert!(budget.allocate_remote_allowance().is_err(), "capped budget must refuse further remote paid delegation");
+}
+
+#[test]
+fn m2_r2_ledger_write_failure_signal_is_sanitized_and_summary_resanitizes_subjects() {
+    let dir = tempdir().unwrap();
+    let blocked_state = dir.path().join("state_is_a_file");
+    std::fs::write(&blocked_state, "x").unwrap();
+    let ledger = UsageLedger::new(blocked_state).with_context("query", Some("alice@example.com"), Some("default"));
+    ledger.record_event("exa", 0.005, 0.05, false, "paid_attempt", true, "attempt");
+    let err = ledger.last_write_error().expect("write failure must surface a sanitized signal");
+    assert!(err.starts_with("usage_ledger_write_failed:"), "unexpected signal: {err}");
+    assert!(!err.contains("alice@example.com"), "signal leaked subject: {err}");
+    assert!(!err.contains(dir.path().to_string_lossy().as_ref()), "signal leaked path: {err}");
+
+    // Crafted valid-timestamp ledger line with email/IP subject must be re-sanitized in summary.
+    let state = dir.path().join("state_ok");
+    std::fs::create_dir_all(&state).unwrap();
+    let line = json!({
+        "timestamp": "2026-01-02T03:04:05Z",
+        "subject": "alice@example.com",
+        "profile": "10.1.2.3",
+        "operation": "query",
+        "provider_id": "exa",
+        "estimated_cost_usd": 0.005,
+        "cost_cap_usd": 0.05,
+        "deep": false,
+        "executed": true,
+        "event": "paid_attempt",
+        "status": "attempt"
+    });
+    std::fs::write(state.join("usage-ledger.jsonl"), format!("{}\n", line)).unwrap();
+    let (usage, cost) = wrr::usage_ledger::summarize_usage_ledger(&state);
+    assert_eq!(usage.attempts, 1);
+    assert_eq!(cost.attempts, 1);
+    let serialized = serde_json::to_string(&usage).unwrap();
+    assert!(!serialized.contains("alice@example.com"), "summary leaked email: {serialized}");
+    assert!(!serialized.contains("10.1.2.3"), "summary leaked IP profile: {serialized}");
+    assert!(usage.malformed_lines == 0, "valid crafted line must be summarized");
+}
+
+#[test]
+fn m2_r2_status_full_redacts_group_email_and_private_ip_labels() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let cache = dir.path().join("cache");
+    std::fs::create_dir_all(&state).unwrap();
+    let cfg = json!({
+        "schema_version": 1,
+        "providers": [],
+        "groups": [
+            {"id": "group/email", "name": "alice@example.com", "routing": "order", "members": []},
+            {"id": "group/ip", "name": "10.0.0.42", "routing": "order", "members": []}
+        ]
+    });
+    let parsed = parse_and_validate_channels(cfg.to_string().as_bytes()).expect("group config parses");
+    let mut st = ChannelsManager::builtin_only().snapshot();
+    st.config = parsed;
+    let report = build_status_report(
+        &st, &state, &cache, &ProfileConfig::default(), &SecretStore::new(), None, StatusView::Full,
+    );
+    let full = serde_json::to_string(&report).unwrap();
+    assert!(!full.contains("alice@example.com"), "full status leaked group email: {full}");
+    assert!(!full.contains("10.0.0.42"), "full status leaked bare private IP label: {full}");
+}
+
+#[test]
+fn m2_r2_isolation_helper_intersection_and_legacy_non_isolated_semantics() {
+    use wrr::channels::{resolve_cli_allow_paid_providers, resolve_isolated_allow_paid};
+    assert!(resolve_cli_allow_paid_providers(true, Some(false), true));
+    assert!(!resolve_cli_allow_paid_providers(false, Some(false), false));
+    assert!(!resolve_isolated_allow_paid(true, Some(false), false, true));
+    assert!(!resolve_isolated_allow_paid(true, Some(false), true, true));
+    assert!(resolve_isolated_allow_paid(true, Some(true), false, true));
+    assert!(!resolve_isolated_allow_paid(false, Some(true), false, true));
+    assert!(!resolve_isolated_allow_paid(true, None, true, true));
+    assert!(!resolve_isolated_allow_paid(false, Some(true), false, false));
+    assert!(resolve_isolated_allow_paid(true, Some(false), false, false));
 }

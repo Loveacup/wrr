@@ -445,10 +445,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .snapshot()
                 .config
                 .default_paid_locked;
-            let allow_paid_providers = wrr::channels::resolve_cli_allow_paid_providers(
+            let is_isolated = profile.is_isolated()
+                || wrr::profile::resolved_obsidian_isolation_enabled();
+            let allow_paid_providers = wrr::channels::resolve_effective_cli_allow_paid(
                 allow_paid,
                 profile.allow_paid_providers,
                 default_paid_locked,
+                is_isolated,
             );
             let opts = QueryOptions {
                 question,
@@ -540,10 +543,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .snapshot()
                 .config
                 .default_paid_locked;
-            let caller_allow_paid = wrr::channels::resolve_cli_allow_paid_extract(
+            let is_isolated = profile.is_isolated()
+                || wrr::profile::resolved_obsidian_isolation_enabled();
+            let caller_allow_paid = wrr::channels::resolve_effective_cli_allow_paid(
                 allow_paid_extract,
                 profile.allow_paid_providers,
                 default_paid_locked,
+                is_isolated,
             );
             let open_opts = OpenOptions {
                 line_range,

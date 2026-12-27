@@ -164,6 +164,11 @@ fn sanitize_status_text(raw: &str) -> String {
     // Generic absolute/vault path patterns (including URL-less endpoints and local vault paths).
     let path_re = regex::Regex::new(r#"(?i)(?:/Users/[^\s\"'<>]+|/home/[^\s\"'<>]+|/Volumes/[^\s\"'<>]+|~/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+|[^\s\"'<>]+\.md\b)"#).unwrap();
     s = path_re.replace_all(&s, "[redacted-path]").into_owned();
+    // Emails and bare IPv4 literals (including private/LAN and loopback labels) never echo.
+    let email_re = regex::Regex::new(r#"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"#).unwrap();
+    s = email_re.replace_all(&s, "[redacted-email]").into_owned();
+    let ipv4_re = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
+    s = ipv4_re.replace_all(&s, "[redacted-ip]").into_owned();
     crate::telemetry::sanitize_error_text(&s)
 }
 
@@ -181,7 +186,11 @@ fn privacy_safe_label(raw: &str) -> String {
         || (no_ws
             && t.contains('.')
             && (t.contains('/') || t.contains('?') || t.contains('=') || t.contains(':')));
-    if url_or_path {
+    let is_ip = t.parse::<std::net::IpAddr>().is_ok()
+        || t.trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok();
+    if url_or_path || is_ip {
         "[redacted]".to_string()
     } else {
         t.to_string()

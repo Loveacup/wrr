@@ -1345,6 +1345,7 @@ async fn test_remote_hub_bridge_loopback_query_obsidian_fallback_and_closed_port
             max_hops: Some(1),
             allow_paid_monid: None,
             max_monid_usd: None,
+            max_cost_usd: None,
         })
         .await
         .unwrap();

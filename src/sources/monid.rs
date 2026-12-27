@@ -1029,18 +1029,8 @@ impl MonidClient {
         self.ensure_trusted_endpoint()?;
         // 1. Fail-closed free lock & budget gate BEFORE POST /v1/run
         Self::enforce_execution_policy(meta, policy)?;
-        // M2: reserve positive micro-USD estimate for every non-strictly-free paid Monid call
-        // BEFORE issuing POST /v1/run. Missing/NaN/non-positive prices fail closed.
-        let _cost_permit = if !meta.is_strictly_free() {
-            crate::usage_ledger::reserve_current_paid_call(
-                &format!("monid:{}:{}", meta.provider, meta.endpoint),
-                Some(meta.price_usd),
-            )?
-        } else {
-            None
-        };
 
-        // 2. Shared `sft` sliding-window & 429 cooldown breaker BEFORE POST /v1/run
+        // 2. Shared `sft` sliding-window & 429 cooldown breaker BEFORE reservation.
         self.check_and_reserve_quota(&meta.provider, &meta.endpoint)?;
 
         let api_key = self.require_api_key().await?;
@@ -1052,9 +1042,25 @@ impl MonidClient {
             req_obj.insert("input".to_string(), wrapped);
         }
 
-        let resp = self
+        // 3. Reserve positive micro-USD estimate only after config/quota gates passed, and
+        // commit immediately before the paid POST /v1/run is initiated. Missing/NaN/non-positive
+        // prices fail closed with zero executed ledger rows.
+        let cost_permit = if !meta.is_strictly_free() {
+            crate::usage_ledger::reserve_current_paid_call(
+                &format!("monid:{}:{}", meta.provider, meta.endpoint),
+                Some(meta.price_usd),
+            )?
+        } else {
+            None
+        };
+        let request = self
             .apply_headers(self.client.post(&run_url), &api_key)
-            .json(&Value::Object(req_obj))
+            .json(&Value::Object(req_obj));
+        if let Some(permit) = cost_permit {
+            permit.commit();
+        }
+
+        let resp = request
             .send()
             .await
             .with_context(|| {
@@ -2779,6 +2785,10 @@ impl SourceAdapter for MonidXAdapter {
     fn id(&self) -> &str {
         "monid:x"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT X / Twitter Search (Free)"
@@ -2996,6 +3006,10 @@ impl SourceAdapter for MonidRedditAdapter {
     fn id(&self) -> &str {
         "monid:reddit"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT Reddit Search & Threads (Free)"
@@ -3248,6 +3262,10 @@ impl SourceAdapter for MonidYouTubeAdapter {
     fn id(&self) -> &str {
         "monid:youtube"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT YouTube Search & Transcripts (Free)"
@@ -3514,6 +3532,10 @@ impl SourceAdapter for MonidTikTokAdapter {
     fn id(&self) -> &str {
         "monid:tiktok"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT TikTok Search, Videos & Transcripts (Free)"
@@ -3846,6 +3868,10 @@ impl SourceAdapter for MonidInstagramAdapter {
     fn id(&self) -> &str {
         "monid:instagram"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT Instagram Profiles, Posts & Reels (Free)"
@@ -4087,6 +4113,10 @@ impl SourceAdapter for MonidLinkedInAdapter {
     fn id(&self) -> &str {
         "monid:linkedin"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid SFT LinkedIn Search (Free, 4/day cap)"
@@ -4137,6 +4167,10 @@ impl SourceAdapter for MonidTinyFishSearchAdapter {
     fn id(&self) -> &str {
         "monid:tinyfish_search"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Monid TinyFish Web Search (Free)"
@@ -4244,6 +4278,10 @@ impl SourceAdapter for MonidDynamicEndpointAdapter {
     fn id(&self) -> &str {
         &self.id
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         &self.display

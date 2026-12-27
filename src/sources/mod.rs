@@ -120,6 +120,13 @@ pub trait SourceAdapter: Send + Sync {
         None
     }
 
+    /// True when this adapter performs its own per-attempt budget reservation/commit inside
+    /// the actual upstream send path (including retries and multi-tool calls). Generic callers
+    /// must then not wrap the whole adapter invocation in a single outer reservation.
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        false
+    }
+
     async fn open(
         &self,
         _locator: &str,
@@ -228,18 +235,15 @@ pub fn build_dynamic_channel_catalog(
 }
 
 
-fn reserve_open_paid(
-    opts: &OpenOptions,
+fn reserve_open_adapter(
+    adapter: &dyn SourceAdapter,
     provider_id: &str,
     explicit_estimate_usd: Option<f64>,
 ) -> Result<Option<crate::usage_ledger::CostPermit>> {
-    match opts.cost_budget.as_ref() {
-        Some(budget) => budget
-            .reserve(provider_id, explicit_estimate_usd)
-            .map(Some)
-            .map_err(anyhow::Error::new),
-        None => Ok(None),
+    if adapter.reserves_paid_attempts_internally() {
+        return Ok(None);
     }
+    crate::usage_ledger::reserve_current_paid_call(provider_id, explicit_estimate_usd)
 }
 
 /// Swallows one fallback adapter failure into `source_errors`, except captcha/verification wall
@@ -931,6 +935,23 @@ impl SourceRegistry {
         (attempts, cost, state.to_string())
     }
 
+    /// Hop-trace metrics: when executing inside a request-scoped query, report this request's
+    /// actual attempts/cost; historical health counters remain in the runtime snapshot file.
+    pub fn runtime_metrics_current(&self, ids: &[String]) -> (u64, f64, String) {
+        let state = ids
+            .iter()
+            .map(|id| self.runtime_snapshot(id))
+            .last()
+            .map(|r| format!("{:?}", r.state).to_ascii_lowercase())
+            .unwrap_or_else(|| "closed".to_string());
+        if let Some((attempts, cost)) =
+            crate::usage_ledger::current_request_source_metrics(ids)
+        {
+            return (attempts, cost, state);
+        }
+        self.runtime_metrics(ids)
+    }
+
     /// Fails closed when any explicitly requested source ID is disabled.
     pub fn reject_disabled<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
         let blocked: Vec<&str> = ids
@@ -1437,6 +1458,20 @@ impl SourceRegistry {
         // Route classification is intentionally before any l0 redirect or DNS work.
         let id = classify_open_route_id(loc, opts.l0_only)?;
         let ch_state_gate = self.channels_manager().snapshot();
+        let active_profile = crate::profile::load_profile();
+        let is_isolated = active_profile.is_isolated()
+            || crate::profile::resolved_obsidian_isolation_enabled();
+        if is_isolated {
+            let base_allowed = crate::channels::resolve_isolated_allow_paid(
+                opts.caller_allow_paid.unwrap_or(false),
+                active_profile.allow_paid_providers,
+                ch_state_gate.config.default_paid_locked,
+                true,
+            );
+            opts.caller_allow_paid = Some(base_allowed);
+            opts.allow_paid_monid = opts.allow_paid_monid && base_allowed;
+            opts.allow_paid_extract = opts.allow_paid_extract && base_allowed;
+        }
         let cost_budget = match opts.cost_budget.clone() {
             Some(b) => b,
             None => {
@@ -1453,6 +1488,7 @@ impl SourceRegistry {
                     std::env::var("WRR_PROFILE_NAME").ok().as_deref(),
                 );
                 crate::usage_ledger::CostBudget::new(cap, deep, ledger)?
+                    .with_channels_config(&ch_state_gate.config)
             }
         };
         opts.cost_budget = Some(cost_budget.clone());
@@ -1512,7 +1548,9 @@ impl SourceRegistry {
                 if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
                     return Err(e);
                 }
-                if cost_budget.is_cost_capped() && !l0::is_ssrf_error(&e) {
+                if e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                    && !l0::is_ssrf_error(&e)
+                {
                     let safe_loc = strip_sensitive_query(loc);
                     let mut r = OpenResponse {
                         locator: safe_loc.clone(),
@@ -1782,7 +1820,10 @@ impl SourceRegistry {
                         && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-wechat")
                     {
                         if let Some(tw) = self.get("tikhub-wechat") {
-                            let _permit = reserve_open_paid(&opts, "tikhub-wechat", None)?;
+                            let permit = reserve_open_adapter(tw.as_ref(), "tikhub-wechat", None)?;
+                            if let Some(permit) = permit {
+                                permit.commit();
+                            }
                             let t0 = std::time::Instant::now();
                             match tw.open(&effective_url, line_range).await {
                                 Ok(res) => {
@@ -1871,11 +1912,12 @@ impl SourceRegistry {
                     } else {
                         effective_url.clone()
                     };
-                    if composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
+                    if caller_allow_paid && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
                         if let Some(reddit) = self.get("composio:reddit") {
-                            let _permit = if ch_cfg.provider_billing("composio:reddit") == crate::channels::BillingMode::Paid {
-                                reserve_open_paid(&opts, "composio:reddit", None)?
-                            } else { None };
+                            let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
+                            if let Some(permit) = permit {
+                                permit.commit();
+                            }
                             if let Some(res) = absorb_open_upstream(
                                 reddit.open(&reddit_loc, line_range).await,
                                 &mut upstream_errors,
@@ -1908,7 +1950,10 @@ impl SourceRegistry {
                         && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc)
                     {
                         if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                            let _permit = reserve_open_paid(&opts, "tikhub-reddit", None)?;
+                            let permit = reserve_open_adapter(tikhub_reddit.as_ref(), "tikhub-reddit", None)?;
+                            if let Some(permit) = permit {
+                                permit.commit();
+                            }
                             if let Some(res) = absorb_open_upstream(
                                 tikhub_reddit.open(&reddit_loc, line_range).await,
                                 &mut upstream_errors,
@@ -1956,10 +2001,12 @@ impl SourceRegistry {
                     // Preserve legacy Reddit locator detection (including loopback mock URLs)
                     if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
                         let safe_loc = strip_sensitive_query(loc);
+                        if caller_allow_paid {
                         if let Some(reddit) = self.get("composio:reddit") {
-                            let _permit = if ch_cfg.provider_billing("composio:reddit") == crate::channels::BillingMode::Paid {
-                                reserve_open_paid(&opts, "composio:reddit", None)?
-                            } else { None };
+                            let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
+                            if let Some(permit) = permit {
+                                permit.commit();
+                            }
                             if let Some(res) = absorb_open_upstream(
                                 reddit.open(&safe_loc, line_range).await,
                                 &mut upstream_errors,
@@ -1968,13 +2015,17 @@ impl SourceRegistry {
                                 return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                         }
+                        }
                         if caller_allow_paid
                             && !self.is_disabled("tikhub-reddit")
                             && !ch_cfg.is_provider_disabled("tikhub-reddit")
                             && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-reddit")
                         {
                             if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                                let _permit = reserve_open_paid(&opts, "tikhub-reddit", None)?;
+                                let permit = reserve_open_adapter(tikhub_reddit.as_ref(), "tikhub-reddit", None)?;
+                                if let Some(permit) = permit {
+                                    permit.commit();
+                                }
                                 if let Some(res) = absorb_open_upstream(
                                     tikhub_reddit.open(&safe_loc, line_range).await,
                                     &mut upstream_errors,
@@ -2145,6 +2196,24 @@ impl SourceRegistry {
                     .to_ascii_lowercase();
 
                 if web_extract::is_plain_text_or_markdown_response(&mime, url, &final_url, &raw) {
+                    if !status.is_success() {
+                        if let Some(mut captcha_err) =
+                            web_extract::detect_verification_wall(&raw, &final_url, status.as_u16())
+                        {
+                            captcha_err.url = strip_sensitive_query(&captcha_err.url);
+                            return Err(captcha_err.into());
+                        }
+                        if web_extract::looks_like_captcha_error_text(&raw) {
+                            return Err(web_extract::CaptchaRequiredError {
+                                wall_kind: "captcha_required".to_string(),
+                                url: strip_sensitive_query(&final_url),
+                                reason: crate::telemetry::sanitize_error_text(
+                                    &raw.chars().take(240).collect::<String>(),
+                                ),
+                            }
+                            .into());
+                        }
+                    }
                     let ch_state = self.channels_manager().snapshot();
                     if self.is_disabled("raw_md")
                         || ch_state.config.is_group_member_disabled(&extract_group, "raw_md")
@@ -2388,7 +2457,10 @@ impl SourceRegistry {
         let mut exa_fallback: Option<OpenResponse> = None;
         if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
             if let Some(exa) = self.get("exa") {
-                let _permit = reserve_open_paid(opts, "exa", None)?;
+                let permit = reserve_open_adapter(exa.as_ref(), "exa", None)?;
+                if let Some(permit) = permit {
+                    permit.commit();
+                }
                 match exa.open(url, line_range).await {
                     Ok(exa_resp) => {
                         if let Some(captcha_err) =
@@ -2426,7 +2498,7 @@ impl SourceRegistry {
             && !self.is_disabled("composio:firecrawl")
             && !ch_cfg.is_group_member_disabled(&extract_group, "composio:firecrawl")
         {
-            let _permit = reserve_open_paid(opts, "composio:firecrawl", None)?;
+            // composio:firecrawl reserves/commits internally inside execute_tool per attempt.
             match self.composio.firecrawl_scrape(url, line_range).await {
                 Ok(fc_resp) => {
                     if let Some(captcha_err) =

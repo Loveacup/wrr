@@ -111,15 +111,50 @@ pub fn resolve_cost_cap_usd(
     validate_explicit_max_cost_usd(chosen)
 }
 
-pub fn usd_to_micros_checked(usd: f64) -> Result<u64> {
+fn usd_to_micros_exact(usd: f64, round_up: bool) -> Result<u64> {
     if !usd.is_finite() || usd <= 0.0 {
-        bail!("invalid estimated cost USD: must be finite and strictly positive");
+        bail!("invalid USD amount: must be finite and strictly positive");
     }
-    let micros = (usd * MICROS_PER_USD as f64).round();
-    if !micros.is_finite() || micros < 1.0 || micros > u64::MAX as f64 / 2.0 {
-        bail!("invalid estimated cost USD: out of micro-USD range");
+    // Convert via the shortest fixed-point decimal representation rather than binary f64
+    // rounding. Bounds are checked before digit parsing so huge estimates fail closed.
+    if usd > 1.0e12 {
+        bail!("invalid USD amount: out of micro-USD range");
+    }
+    let text = format!("{:.12}", usd);
+    let (whole_s, frac_s) = text
+        .split_once('.')
+        .ok_or_else(|| anyhow!("invalid USD decimal representation"))?;
+    let whole: u128 = whole_s
+        .parse()
+        .map_err(|_| anyhow!("invalid USD decimal representation"))?;
+    let frac12: u128 = frac_s
+        .parse()
+        .map_err(|_| anyhow!("invalid USD decimal representation"))?;
+    let micro_part = frac12 / 1_000_000;
+    let remainder = frac12 % 1_000_000;
+    let mut micros = whole
+        .checked_mul(MICROS_PER_USD as u128)
+        .and_then(|v| v.checked_add(micro_part))
+        .ok_or_else(|| anyhow!("invalid USD amount: out of micro-USD range"))?;
+    if round_up && remainder > 0 {
+        micros = micros.saturating_add(1);
+    }
+    if micros == 0 || micros > (u64::MAX / 2) as u128 {
+        bail!("invalid USD amount: not representable in micro-USD");
     }
     Ok(micros as u64)
+}
+
+/// Converts an estimated price to integer micro-USD, rounding UP so a sub-micro price can
+/// never undercount a charge (and rejected if unrepresentable/zero after conversion).
+pub fn usd_to_micros_checked(usd: f64) -> Result<u64> {
+    usd_to_micros_exact(usd, true)
+}
+
+/// Converts a budget cap to integer micro-USD, rounding DOWN so the hard cap can never be
+/// relaxed by binary/rounding drift. Caps below 1 micro-USD are rejected as unrepresentable.
+pub fn cap_usd_to_micros_checked(usd: f64) -> Result<u64> {
+    usd_to_micros_exact(usd, false)
 }
 
 /// Built-in fail-closed per-call price estimates (USD). Explicit dynamic prices (e.g. Monid
@@ -229,6 +264,7 @@ pub struct UsageLedger {
     subject: String,
     profile: String,
     write_lock: Arc<Mutex<()>>,
+    write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for UsageLedger {
@@ -247,6 +283,7 @@ impl UsageLedger {
             subject: "cli".to_string(),
             profile: "default".to_string(),
             write_lock: Arc::new(Mutex::new(())),
+            write_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -281,27 +318,66 @@ impl UsageLedger {
         let result: Result<()> = (|| {
             std::fs::create_dir_all(&self.state_dir)?;
             let path = self.path();
-            let mut opts = OpenOptions::new();
-            opts.create(true).append(true);
+            // Cross-process / cross-instance coordination by file: acquire an OS file lock
+            // (flock on Unix, LockFileEx on Windows) around the complete single-write append.
+            let lock_path = self.state_dir.join(format!("{}.lock", USAGE_LEDGER_FILENAME));
+            let mut lock_opts = OpenOptions::new();
+            lock_opts.create(true).read(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                lock_opts.mode(0o600);
             }
-            let mut file: File = opts.open(&path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            let line = serde_json::to_string(entry)?;
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-            Ok(())
+            let lock_file: File = lock_opts.open(&lock_path)?;
+            lock_file
+                .lock()
+                .map_err(|e| anyhow!("lock failed: {}", e))?;
+            let append_result: Result<()> = (|| {
+                let mut opts = OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file: File = opts.open(&path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                let mut line = serde_json::to_string(entry)?;
+                line.push('\n');
+                file.write_all(line.as_bytes())?;
+                file.flush()?;
+                Ok(())
+            })();
+            let _ = lock_file.unlock();
+            append_result
         })();
-        // Lightweight bookkeeping must not break queries; persistence failures are non-fatal.
-        let _ = result;
+        if let Err(err) = result {
+            // Persistence failures are non-fatal to queries, but never silently swallowed:
+            // expose a sanitized signal without paths, URLs, subjects or raw error text.
+            let kind = err
+                .downcast_ref::<std::io::Error>()
+                .map(|e| format!("{:?}", e.kind()))
+                .unwrap_or_else(|| "internal".to_string());
+            let signal = format!("usage_ledger_write_failed:{}", kind);
+            if let Ok(mut slot) = self.write_error.lock() {
+                *slot = Some(signal.clone());
+            }
+            eprintln!("wrr: {}", signal);
+        }
+    }
+
+    /// Sanitized last write error class (never contains a path, subject, URL or raw error text).
+    pub fn last_write_error(&self) -> Option<String> {
+        self.write_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns and clears the last sanitized write error signal.
+    pub fn take_write_error(&self) -> Option<String> {
+        self.write_error.lock().ok().and_then(|mut g| g.take())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -385,8 +461,16 @@ pub fn summarize_usage_ledger(state_dir: &Path) -> (UsageSummary, CostSummary) {
         }
         match serde_json::from_str::<UsageLedgerEntry>(t) {
             Ok(entry) => {
+                // Validate timestamp strictly and re-sanitize subject even for tampered/crafted
+                // ledger lines so summary output can never echo emails/paths/URLs/IPs.
+                let Ok(parsed_ts) = chrono::DateTime::parse_from_rfc3339(entry.timestamp.trim())
+                else {
+                    summary.malformed_lines += 1;
+                    continue;
+                };
+                let safe_subject = sanitize_ledger_label(&entry.subject, "cli");
                 summary.total_entries += 1;
-                let by = summary.by_subject.entry(entry.subject.clone()).or_default();
+                let by = summary.by_subject.entry(safe_subject).or_default();
                 if entry.executed {
                     let usd = if entry.estimated_cost_usd.is_finite()
                         && entry.estimated_cost_usd > 0.0
@@ -407,12 +491,14 @@ pub fn summarize_usage_ledger(state_dir: &Path) -> (UsageSummary, CostSummary) {
                     cost.cost_capped_events += 1;
                     by.cost_capped_events += 1;
                 }
+                let ts_norm = parsed_ts.with_timezone(&chrono::Utc).to_rfc3339();
                 if by
                     .last_used_at
                     .as_ref()
-                    .is_none_or(|last| entry.timestamp.as_str() > last.as_str())
+                    .and_then(|last| chrono::DateTime::parse_from_rfc3339(last).ok())
+                    .is_none_or(|last| parsed_ts > last)
                 {
-                    by.last_used_at = Some(entry.timestamp.clone());
+                    by.last_used_at = Some(ts_norm);
                 }
             }
             Err(_) => summary.malformed_lines += 1,
@@ -457,8 +543,13 @@ struct BudgetInner {
     cap_usd: f64,
     deep: bool,
     ledger: UsageLedger,
+    billing_config: Option<crate::channels::ChannelsConfig>,
     state: Mutex<BudgetState>,
     any_capped: AtomicBool,
+    /// Serializes delegated remote-hub requests sharing this request budget so each allocation
+    /// sees the remaining cap after prior remote spend settles. Tokio mutex is safe to hold
+    /// across the remote HTTP await without blocking the runtime.
+    remote_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Shared per-request budget. All reservations use integer micro-USD and are checked atomically
@@ -476,8 +567,8 @@ impl std::fmt::Debug for CostBudget {
     }
 }
 
-/// RAII reservation: once reserved, the estimated cost counts as spent even if the call fails
-/// or is cancelled, matching "every actually initiated paid attempt" bookkeeping.
+/// RAII reservation. `commit()` must be called immediately before actually issuing the paid
+/// upstream request; uncommitted permits release their reservation without an executed row.
 pub struct CostPermit {
     inner: Arc<BudgetInner>,
     micros: u64,
@@ -500,9 +591,9 @@ impl Drop for CostPermit {
         if self.committed {
             return;
         }
+        // Never initiated: release the reservation without recording an executed attempt.
         if let Ok(mut st) = self.inner.state.lock() {
             st.reserved_micros = st.reserved_micros.saturating_sub(self.micros);
-            st.spent_micros = st.spent_micros.saturating_add(self.micros);
         }
         self.committed = true;
     }
@@ -515,22 +606,72 @@ impl CostPermit {
     pub fn provider_id(&self) -> &str {
         &self.provider_id
     }
+
+    /// Called immediately before actually issuing the paid upstream call. Atomically moves the
+    /// reservation into spent and appends the executed ledger line. Dropping an uncommitted
+    /// permit (config/quota refusal, cancelled branch) releases it with zero ledger rows.
+    pub fn commit(mut self) {
+        if self.committed {
+            return;
+        }
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.reserved_micros = st.reserved_micros.saturating_sub(self.micros);
+            st.spent_micros = st.spent_micros.saturating_add(self.micros);
+        }
+        self.committed = true;
+        self.inner.ledger.record_event(
+            &self.provider_id,
+            self.estimated_usd,
+            self.inner.cap_usd,
+            self.inner.deep,
+            "paid_attempt",
+            true,
+            "attempt",
+        );
+        record_request_source_metric(&self.provider_id, true, self.estimated_usd);
+    }
 }
 
 impl CostBudget {
     pub fn new(cap_usd: f64, deep: bool, ledger: UsageLedger) -> Result<Self> {
         let validated = validate_explicit_max_cost_usd(cap_usd)?;
-        let cap_micros = usd_to_micros_checked(validated)?;
+        let cap_micros = cap_usd_to_micros_checked(validated)?;
         Ok(Self {
             inner: Arc::new(BudgetInner {
                 cap_micros,
                 cap_usd: validated,
                 deep,
                 ledger,
+                billing_config: None,
                 state: Mutex::new(BudgetState::default()),
                 any_capped: AtomicBool::new(false),
+                remote_gate: Arc::new(tokio::sync::Mutex::new(())),
             }),
         })
+    }
+
+    /// Attach the request's configuration snapshot so adapter-level reservations honor the
+    /// effective configured billing mode (paid providers charge; free/disabled do not).
+    pub fn with_channels_config(mut self, cfg: &crate::channels::ChannelsConfig) -> Self {
+        self.inner = Arc::new(BudgetInner {
+            cap_micros: self.inner.cap_micros,
+            cap_usd: self.inner.cap_usd,
+            deep: self.inner.deep,
+            ledger: self.inner.ledger.clone(),
+            billing_config: Some(cfg.clone()),
+            state: Mutex::new(BudgetState::default()),
+            any_capped: AtomicBool::new(false),
+            remote_gate: self.inner.remote_gate.clone(),
+        });
+        self
+    }
+
+    pub fn provider_configured_paid(&self, provider_id: &str) -> bool {
+        match &self.inner.billing_config {
+            Some(cfg) => cfg.provider_billing(provider_id) == crate::channels::BillingMode::Paid,
+            None => true,
+        }
     }
 
     pub fn cap_usd(&self) -> f64 {
@@ -678,16 +819,8 @@ impl CostBudget {
         }
         st.reserved_micros = st.reserved_micros.saturating_add(micros);
         drop(st);
-        // Logged just before the actual upstream request is about to be issued.
-        self.inner.ledger.record_event(
-            &provider,
-            usd,
-            self.inner.cap_usd,
-            self.inner.deep,
-            "paid_attempt",
-            true,
-            "attempt",
-        );
+        // The executed ledger line is written only by CostPermit::commit immediately before
+        // the actual upstream request is issued; uncommitted permits release on drop.
         Ok(CostPermit {
             inner: self.inner.clone(),
             micros,
@@ -721,6 +854,120 @@ impl CostBudget {
         let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         st.blocked_reason.clone()
     }
+
+    pub fn remaining_micros(&self) -> u64 {
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.capped {
+            return 0;
+        }
+        let used = st.spent_micros.saturating_add(st.reserved_micros);
+        self.inner.cap_micros.saturating_sub(used)
+    }
+
+    pub fn remaining_usd(&self) -> f64 {
+        self.remaining_micros() as f64 / MICROS_PER_USD as f64
+    }
+
+    /// Atomically allocate the remaining request allowance to a delegated remote request.
+    /// Concurrent remote/local paid branches cannot double-spend the same remaining budget.
+    /// Per-request async gate that serializes remote delegation allocations and their settle.
+    pub async fn lock_remote_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner.remote_gate.clone().lock_owned().await
+    }
+
+    pub fn allocate_remote_allowance(&self) -> std::result::Result<RemoteAllowance, CostCapBlocked> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let used = st.spent_micros.saturating_add(st.reserved_micros);
+        let available = if st.capped {
+            0
+        } else {
+            self.inner.cap_micros.saturating_sub(used)
+        };
+        if available == 0 {
+            let blocked = CostCapBlocked {
+                provider_id: "remote".to_string(),
+                cap_usd: self.inner.cap_usd,
+                estimated_cost_usd: 0.0,
+                reason: if st.capped {
+                    "already_capped_in_request".to_string()
+                } else {
+                    "remote_budget_exhausted".to_string()
+                },
+                invalid_price: false,
+            };
+            self.mark_blocked_locked(&mut st, &blocked, 0);
+            drop(st);
+            return Err(blocked);
+        }
+        st.reserved_micros = st.reserved_micros.saturating_add(available);
+        Ok(RemoteAllowance {
+            inner: self.inner.clone(),
+            allocated_micros: available,
+            settled: false,
+        })
+    }
+}
+
+/// RAII allocation of the remaining local cap to one remote delegated request. The caller sends
+/// `allocated_micros / 1e6` as `max_cost_usd`; `settle` records the remote-reported actual spend
+/// and truncation status, while Drop releases the allocation if the call could not complete.
+pub struct RemoteAllowance {
+    inner: Arc<BudgetInner>,
+    allocated_micros: u64,
+    settled: bool,
+}
+
+impl RemoteAllowance {
+    pub fn allocated_usd(&self) -> f64 {
+        self.allocated_micros as f64 / MICROS_PER_USD as f64
+    }
+
+    pub fn settle(
+        mut self,
+        used_usd: f64,
+        capped: bool,
+        capped_estimate_usd: Option<f64>,
+        reason: Option<String>,
+    ) {
+        let used_micros = if used_usd.is_finite() && used_usd > 0.0 {
+            usd_to_micros_checked(used_usd).unwrap_or(self.allocated_micros)
+        } else {
+            0
+        };
+        let capped_micros = capped_estimate_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .and_then(|v| usd_to_micros_checked(v).ok())
+            .unwrap_or(0);
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.reserved_micros = st.reserved_micros.saturating_sub(self.allocated_micros);
+            st.spent_micros = st.spent_micros.saturating_add(used_micros);
+            if capped || used_micros > self.allocated_micros {
+                st.capped = true;
+                self.inner.any_capped.store(true, Ordering::SeqCst);
+                st.blocked_estimated_micros =
+                    st.blocked_estimated_micros.saturating_add(capped_micros);
+                if st.blocked_reason.is_none() {
+                    st.blocked_reason = Some(
+                        reason.unwrap_or_else(|| "remote_cost_capped".to_string()),
+                    );
+                }
+            }
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for RemoteAllowance {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.reserved_micros = st.reserved_micros.saturating_sub(self.allocated_micros);
+        }
+        self.settled = true;
+    }
 }
 
 
@@ -732,6 +979,54 @@ tokio::task_local! {
 /// (e.g. Monid paid endpoints, auto-open fallbacks) without threading extra arguments.
 pub async fn with_request_budget<F: std::future::Future>(budget: CostBudget, fut: F) -> F::Output {
     REQUEST_COST_BUDGET.scope(budget, fut).await
+}
+
+tokio::task_local! {
+    /// Per-request source attempt/cost counters (actual issued calls only). Historical health
+    /// metrics stay in the provider runtime file; hop traces report this request's metrics.
+    static REQUEST_SOURCE_METRICS: Arc<std::sync::Mutex<std::collections::HashMap<String, (u64, f64)>>>;
+}
+
+pub async fn scope_request_source_metrics<F: std::future::Future>(fut: F) -> F::Output {
+    REQUEST_SOURCE_METRICS
+        .scope(std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), fut)
+        .await
+}
+
+pub fn record_request_source_metric(provider_id: &str, attempted: bool, cost_usd: f64) {
+    let safe_id = sanitized_provider(provider_id);
+    let cost = if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 };
+    let _ = REQUEST_SOURCE_METRICS.try_with(|map| {
+        if let Ok(mut guard) = map.lock() {
+            let entry = guard.entry(safe_id).or_insert((0, 0.0));
+            if attempted {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            entry.1 += cost;
+        }
+    });
+}
+
+pub fn current_request_source_metrics(ids: &[String]) -> Option<(u64, f64)> {
+    if ids.is_empty() {
+        return Some((0, 0.0));
+    }
+    REQUEST_SOURCE_METRICS
+        .try_with(|map| {
+            let mut attempts = 0u64;
+            let mut cost = 0.0f64;
+            if let Ok(guard) = map.lock() {
+                for id in ids {
+                    let key = sanitized_provider(id);
+                    if let Some((a, c)) = guard.get(&key) {
+                        attempts = attempts.saturating_add(*a);
+                        cost += *c;
+                    }
+                }
+            }
+            (attempts, cost)
+        })
+        .ok()
 }
 
 pub fn current_request_budget() -> Option<CostBudget> {
@@ -746,12 +1041,30 @@ pub fn reserve_current_paid_call(
     explicit_estimate_usd: Option<f64>,
 ) -> anyhow::Result<Option<CostPermit>> {
     match current_request_budget() {
-        Some(budget) => budget
-            .reserve(provider_id, explicit_estimate_usd)
-            .map(Some)
-            .map_err(anyhow::Error::new),
+        Some(budget) => {
+            // Explicit dynamic prices (e.g. paid Monid endpoints) are gated by their own
+            // paid-policy check before reaching here; otherwise honor configured billing.
+            if explicit_estimate_usd.is_none()
+                && !budget.provider_configured_paid(provider_id)
+            {
+                return Ok(None);
+            }
+            budget
+                .reserve(provider_id, explicit_estimate_usd)
+                .map(Some)
+                .map_err(anyhow::Error::new)
+        }
         None => Ok(None),
     }
+}
+
+/// Reserve a paid call only when the configured billing mode says Paid; returns Ok(None) for
+/// free providers (used by open/waterfall branches that know the provider id).
+pub fn reserve_configured_paid_call(
+    provider_id: &str,
+    explicit_estimate_usd: Option<f64>,
+) -> anyhow::Result<Option<CostPermit>> {
+    reserve_current_paid_call(provider_id, explicit_estimate_usd)
 }
 
 #[cfg(test)]

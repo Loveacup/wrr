@@ -375,6 +375,16 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         return Ok(());
     }
 
+    let isolation_profile = crate::profile::load_profile();
+    let request_isolated = isolation_profile.is_isolated()
+        || crate::profile::resolved_obsidian_isolation_enabled();
+    let effective_allow_paid = crate::channels::resolve_isolated_allow_paid(
+        caller.allow_paid,
+        isolation_profile.allow_paid_providers,
+        state.channels.snapshot().config.default_paid_locked,
+        request_isolated,
+    );
+
     let incoming_hop: u32 = if let Some(raw) = req.headers.get("x-wrr-hop") {
         let invalid = raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit());
         if invalid || raw.parse::<u64>().unwrap_or(u64::MAX) >= 2 {
@@ -570,7 +580,9 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 err["group"] = json!(gid);
                             }
                             (403, "Forbidden", err)
-                        } else if !caller.check_paid_allowed(req_paid_monid || req_paid_extract) {
+                        } else if !caller.check_paid_allowed(req_paid_monid || req_paid_extract)
+                            || ((req_paid_monid || req_paid_extract) && !effective_allow_paid)
+                        {
                             (
                                 403,
                                 "Forbidden",
@@ -600,12 +612,12 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 depth: parsed_depth.unwrap_or(OpenDepth::Standard),
                                 layers: payload.layers,
                                 source_status_id: payload.source_status_id,
-                                allow_paid_extract: req_paid_extract,
-                                allow_paid_monid: req_paid_monid,
+                                allow_paid_extract: req_paid_extract && effective_allow_paid,
+                                allow_paid_monid: req_paid_monid && effective_allow_paid,
                                 max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                                 group: explicit_group,
                                 extractor: payload.extractor,
-                                caller_allow_paid: Some(caller.allow_paid),
+                                caller_allow_paid: Some(effective_allow_paid),
                                 allowed_groups: caller.effective_allowed_groups(),
                                 tenant_taint: caller.tenant_taint.clone(),
                                 max_cost_usd: payload.max_cost_usd,
@@ -703,14 +715,15 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                             });
                         let explicit_paid_denied = !caller.check_paid_allowed(
                             payload.allow_paid_monid.unwrap_or(false),
-                        ) || (!caller.allow_paid
-                            && payload.sources.as_ref().is_some_and(|srcs| {
-                                srcs.iter().any(|s| {
-                                    !crate::channels::is_group_spec(s)
-                                        && ch_state.config.provider_billing(s)
-                                            == crate::channels::BillingMode::Paid
-                                })
-                            }));
+                        ) || (!effective_allow_paid
+                            && (payload.allow_paid_monid.unwrap_or(false)
+                                || payload.sources.as_ref().is_some_and(|srcs| {
+                                    srcs.iter().any(|s| {
+                                        !crate::channels::is_group_spec(s)
+                                            && ch_state.config.provider_billing(s)
+                                                == crate::channels::BillingMode::Paid
+                                    })
+                                })));
                         if group_denied {
                             (403, "Forbidden", json!({"error": "group_not_allowed"}))
                         } else if explicit_paid_denied {
@@ -761,11 +774,12 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 explicit_sources: payload.sources,
                                 exclude_sources: payload.exclude_sources,
                                 tags: payload.tags,
-                                allow_paid_monid: payload.allow_paid_monid.unwrap_or(false),
+                                allow_paid_monid: payload.allow_paid_monid.unwrap_or(false)
+                                    && effective_allow_paid,
                                 max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                                 groups: req_groups,
                                 tenant_taint: caller.tenant_taint.clone(),
-                                allow_paid_providers: caller.allow_paid,
+                                allow_paid_providers: effective_allow_paid,
                                 allowed_groups: caller_allowed_groups,
                                 incoming_hop,
                                 max_cost_usd: payload.max_cost_usd,

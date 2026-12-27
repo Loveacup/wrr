@@ -57,6 +57,15 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
         "--output",
         "json",
     ]);
+    let provider_id = tool_ref.split('.').next().unwrap_or("");
+    let permit = if provider_id == "exa" || provider_id.starts_with("tikhub-") {
+        crate::usage_ledger::reserve_current_paid_call(provider_id, None)?
+    } else {
+        None
+    };
+    if let Some(permit) = permit {
+        permit.commit();
+    }
     let output = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
         .await
         .map_err(|_| anyhow!("mcporter call {} timed out", tool_ref))?
@@ -66,16 +75,17 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let safe_stderr = crate::telemetry::sanitize_error_text(&stderr);
-        return Err(anyhow!(
+        return Err(crate::sources::web_extract::normalize_captcha_error(anyhow!(
             "mcporter {} failed (rc={:?}): {}",
             tool_ref,
             output.status.code(),
             safe_stderr.chars().take(200).collect::<String>()
-        ));
+        )));
     }
     let val: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| json!({ "raw_text": stdout.trim() }));
     validate_mcporter_response(tool_ref, val)
+        .map_err(crate::sources::web_extract::normalize_captcha_error)
 }
 
 fn has_non_empty_result_list(val: &Value, depth: usize) -> bool {
@@ -374,6 +384,10 @@ impl SourceAdapter for ExaAdapter {
     fn id(&self) -> &str {
         "exa"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Exa Web Search & Fetch (mcporter SOPS+age fallback)"
@@ -1007,6 +1021,10 @@ impl SourceAdapter for TikHubAdapter {
     fn id(&self) -> &str {
         self.id
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         self.display_name
@@ -1039,7 +1057,18 @@ impl SourceAdapter for TikHubAdapter {
                 json!({ "url": locator, "raw": false }),
             )
             .await
-            .map_err(|e| anyhow!("{}", crate::telemetry::sanitize_error_text(&e.to_string())))?;
+            .map_err(|e| {
+                let norm = crate::sources::web_extract::normalize_captcha_error(e);
+                if norm
+                    .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+                    .is_some()
+                    || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                {
+                    norm
+                } else {
+                    anyhow!("{}", crate::telemetry::sanitize_error_text(&norm.to_string()))
+                }
+            })?;
             return Self::parse_wechat_open_response(locator, &resp, line_range);
         }
         if self.id != "tikhub-reddit" {
@@ -1059,16 +1088,52 @@ impl SourceAdapter for TikHubAdapter {
             format!("t3_{}", normalized_id)
         };
 
-        let (details_res, comments_res) = tokio::join!(
-            run_mcporter_call(
-                "tikhub-reddit.reddit_app_fetch_post_details",
-                json!({ "post_id": fullname }),
-            ),
-            run_mcporter_call(
-                "tikhub-reddit.reddit_app_fetch_post_comments",
-                json!({ "post_id": fullname }),
-            ),
-        );
+        // Each tool call reserves/commits independently and sequentially: a verification wall
+        // or cost cap on the first tool aborts before the second paid tool is ever scheduled.
+        let details_res = run_mcporter_call(
+            "tikhub-reddit.reddit_app_fetch_post_details",
+            json!({ "post_id": fullname }),
+        )
+        .await;
+        if let Err(e) = &details_res {
+            let norm = crate::sources::web_extract::normalize_captcha_error(anyhow!("{e}"));
+            if norm.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some()
+                || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+            {
+                return Err(norm);
+            }
+        }
+        // A verification wall embedded in a nominally successful details payload must abort
+        // before the second paid comments tool is ever scheduled.
+        if let Ok(v) = &details_res {
+            let text = extract_mcp_text(v);
+            if let Some(wall) =
+                crate::sources::web_extract::detect_verification_wall(&text, locator, 200)
+            {
+                return Err(wall.into());
+            }
+        }
+        let comments_res = run_mcporter_call(
+            "tikhub-reddit.reddit_app_fetch_post_comments",
+            json!({ "post_id": fullname }),
+        )
+        .await;
+        if let Err(e) = &comments_res {
+            let norm = crate::sources::web_extract::normalize_captcha_error(anyhow!("{e}"));
+            if norm.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some()
+                || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+            {
+                return Err(norm);
+            }
+        }
+        if let Ok(v) = &comments_res {
+            let text = extract_mcp_text(v);
+            if let Some(wall) =
+                crate::sources::web_extract::detect_verification_wall(&text, locator, 200)
+            {
+                return Err(wall.into());
+            }
+        }
 
         let details_val = details_res.as_ref().ok().map(extract_mcp_json);
         let comments_val = comments_res.as_ref().ok().map(extract_mcp_json);

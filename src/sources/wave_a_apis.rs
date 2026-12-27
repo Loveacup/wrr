@@ -193,7 +193,8 @@ impl LinkupAdapter {
             return Err(anyhow!("linkup_endpoint_rejected"));
         }
         let depth = if deep { "deep" } else { "standard" };
-        let resp = self
+        let permit = crate::usage_ledger::reserve_current_paid_call("linkup", None)?;
+        let request = self
             .client
             .post(&url)?
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key))
@@ -201,7 +202,11 @@ impl LinkupAdapter {
                 "q": query,
                 "depth": depth,
                 "outputType": "searchResults"
-            }))
+            }));
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let resp = request
             .send()
             .await
             .context("Linkup search HTTP request failed")?;
@@ -223,6 +228,10 @@ impl SourceAdapter for LinkupAdapter {
     fn id(&self) -> &str {
         "linkup"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Linkup Web Search API (Free Pool)"
@@ -332,6 +341,10 @@ impl SourceAdapter for SerperAdapter {
     fn id(&self) -> &str {
         "serper"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Serper.dev Google SERP API"
@@ -351,11 +364,16 @@ impl SourceAdapter for SerperAdapter {
         if !credential_url_allowed("serper", &url) {
             return Err(anyhow!("serper_endpoint_rejected"));
         }
-        let resp = self
+        let permit = crate::usage_ledger::reserve_current_paid_call("serper", None)?;
+        let request = self
             .client
             .post(&url)?
             .header("X-API-KEY", key)
-            .json(&json!({ "q": query, "num": max_results.clamp(1, 10) }))
+            .json(&json!({ "q": query, "num": max_results.clamp(1, 10) }));
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let resp = request
             .send()
             .await
             .context("Serper search HTTP request failed")?;
@@ -429,16 +447,19 @@ impl ValyuAdapter {
         }
         let mut last_err = anyhow!("valyu: no available key slot");
         for (idx, (_slot, key)) in slots.iter().enumerate() {
-            let resp = self
+            let permit = crate::usage_ledger::reserve_current_paid_call("valyu", None)?;
+            let request = self
                 .client
                 .post(&url)?
                 .header("x-api-key", key)
                 .json(&json!({
                     "query": query,
                     "max_num_results": max_results.clamp(1, 10)
-                }))
-                .send()
-                .await;
+                }));
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+            let resp = request.send().await;
             match resp {
                 Ok(r) => {
                     let status = r.status().as_u16();
@@ -473,6 +494,10 @@ impl SourceAdapter for ValyuAdapter {
     fn id(&self) -> &str {
         "valyu"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Valyu Deep Research Search (Dual-key Pool)"

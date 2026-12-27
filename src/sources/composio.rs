@@ -773,14 +773,27 @@ impl ComposioClient {
                 "version": version,
                 "arguments": arguments,
             });
-            let resp = self
+            let provider_id = match tk.as_str() {
+                "firecrawl" => "composio:firecrawl".to_string(),
+                "reddit" => "composio:reddit".to_string(),
+                other => format!("composio:{}", other),
+            };
+            // Each actual tool attempt (including retries) requires its own reservation and
+            // commit immediately before the HTTP request is sent.
+            let permit =
+                crate::usage_ledger::reserve_current_paid_call(&provider_id, None)?;
+            let request = self
                 .client
                 .post(&url)
                 .header("User-Agent", COMPOSIO_USER_AGENT)
                 .header("x-api-key", &api_key)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
-                .json(&payload)
+                .json(&payload);
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+            let resp = request
                 .send()
                 .await
                 .with_context(|| format!("Composio execute {} HTTP failed", tool_slug))?;
@@ -788,8 +801,29 @@ impl ComposioClient {
             let raw_text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&raw_text)
                 .unwrap_or_else(|_| json!({ "raw_text": raw_text }));
+            // Verification walls must abort before any retry classification (a 403 with a wall
+            // signal used to trigger a discovery refresh retry and a second paid execution).
+            if status >= 400 && crate::sources::web_extract::looks_like_captcha_error_text(&raw_text)
+            {
+                return Err(crate::sources::web_extract::CaptchaRequiredError {
+                    wall_kind: "captcha_required".to_string(),
+                    url: String::new(),
+                    reason: crate::telemetry::sanitize_error_text(&raw_text),
+                }
+                .into());
+            }
+            let inspected = inspect_composio_execute_response(status, &body);
+            if let Err((_, ref msg)) = inspected {
+                let norm = crate::sources::web_extract::normalize_captcha_error(anyhow!("{msg}"));
+                if norm
+                    .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+                    .is_some()
+                {
+                    return Err(norm);
+                }
+            }
 
-            match inspect_composio_execute_response(status, &body) {
+            match inspected {
                 Ok(()) => return Ok(body),
                 Err((retry_kind, msg)) => {
                     if attempt == 0 {
@@ -1537,6 +1571,10 @@ impl SourceAdapter for ComposioYouSearchAdapter {
     fn id(&self) -> &str {
         "composio:yousearch"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Composio You.com Web & News Search (Primary)"
@@ -2017,6 +2055,10 @@ impl SourceAdapter for ComposioRedditAdapter {
     fn id(&self) -> &str {
         "composio:reddit"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Composio Reddit Search & Comments (Primary)"
@@ -2178,6 +2220,10 @@ impl SourceAdapter for ComposioYouTubeAdapter {
     fn id(&self) -> &str {
         "composio:youtube"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Composio YouTube Video Search (Primary)"
@@ -2321,6 +2367,10 @@ impl SourceAdapter for ComposioKaggleAdapter {
     fn id(&self) -> &str {
         "composio:kaggle"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Composio Kaggle Dataset Search (Primary)"
@@ -2419,6 +2469,10 @@ impl SourceAdapter for ComposioTwitterAdapter {
     fn id(&self) -> &str {
         "composio:twitter"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Composio X / Twitter Recent Search (Dynamic Slot)"
@@ -2469,6 +2523,10 @@ impl SourceAdapter for ComposioDynamicSearchAdapter {
     fn id(&self) -> &str {
         &self.info.id
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         &self.display

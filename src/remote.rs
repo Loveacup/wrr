@@ -44,6 +44,9 @@ pub struct RemoteQueryRequest {
     pub allow_paid_monid: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_monid_usd: Option<f64>,
+    /// Effective per-request remaining budget delegated by the caller (USD).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +109,31 @@ async fn decode_response<T: serde::de::DeserializeOwned>(response: reqwest::Resp
     let status = response.status();
     if status.is_server_error() {
         return Err(RemoteHubProbeError::Unreachable(format!("HTTP {}", status.as_u16())).into());
+    }
+    if status.as_u16() == 422 {
+        let body = response.bytes().await.map_err(transport_error)?;
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        let wall_kind = val.get("wall_kind").and_then(|v| v.as_str()).unwrap_or("");
+        let message = val.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        if code.eq_ignore_ascii_case("captcha_required")
+            || wall_kind.contains("captcha")
+            || wall_kind.contains("verification")
+            || (!message.is_empty()
+                && crate::sources::web_extract::looks_like_captcha_error_text(message))
+        {
+            return Err(crate::sources::web_extract::CaptchaRequiredError {
+                wall_kind: if wall_kind.is_empty() {
+                    "captcha_required".to_string()
+                } else {
+                    wall_kind.to_string()
+                },
+                url: String::new(),
+                reason: crate::telemetry::sanitize_error_text(message),
+            }
+            .into());
+        }
+        anyhow::bail!("remote hub HTTP 422");
     }
     match status.as_u16() {
         401 | 403 => {
@@ -445,22 +473,54 @@ impl RemoteHubClient {
         let direct = direct_protocol() && payload.judge.as_deref() != Some("heuristic");
         let path = if direct { "/v1/query-direct-v1" } else { "/v1/query" };
         let url = format!("{hub}{path}");
+        let remote_budget = crate::usage_ledger::current_request_budget();
+        let _remote_gate = match &remote_budget {
+            Some(budget) => Some(budget.lock_remote_gate().await),
+            None => None,
+        };
+        let allowance = match remote_budget {
+            Some(budget) => Some(budget.allocate_remote_allowance().map_err(anyhow::Error::new)?),
+            None => None,
+        };
+        let mut body = serde_json::to_value(payload)?;
+        if let Some(obj) = body.as_object_mut() {
+            let cap = match &allowance {
+                Some(a) => a.allocated_usd(),
+                None => match payload.max_cost_usd {
+                    Some(v) => crate::usage_ledger::validate_explicit_max_cost_usd(v)?,
+                    None => crate::usage_ledger::resolve_cost_cap_usd(None, false, None)?,
+                },
+            };
+            obj.insert("max_cost_usd".to_string(), json!(cap));
+        }
         let mut req = self
             .rpc_client
             .post(&url)
             .header("X-WRR-Hop", self.hop)
-            .json(payload);
+            .json(&body);
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        if !direct { return decode(req).await; }
-        let response = req.send().await.map_err(transport_error)?;
-        match response.status().as_u16() {
-            429 => anyhow::bail!("direct_rate_limited"),
-            404 => anyhow::bail!("direct_protocol_unavailable"),
-            401 | 403 => anyhow::bail!("direct_access_denied"),
-            _ => decode_response(response).await,
+        let resp: QueryResponse = if !direct {
+            decode(req).await?
+        } else {
+            let response = req.send().await.map_err(transport_error)?;
+            match response.status().as_u16() {
+                429 => anyhow::bail!("direct_rate_limited"),
+                404 => anyhow::bail!("direct_protocol_unavailable"),
+                401 | 403 => anyhow::bail!("direct_access_denied"),
+                _ => decode_response(response).await?,
+            }
+        };
+        if let Some(allowance) = allowance {
+            allowance.settle(
+                resp.estimated_cost_usd,
+                resp.cost_capped,
+                resp.capped_estimated_cost_usd,
+                resp.cost_cap_reason.clone(),
+            );
         }
+        Ok(resp)
     }
 
     /// Forward a `POST /v1/open` locator request to the first reachable remote `wrr serve` hub.
@@ -511,6 +571,29 @@ impl RemoteHubClient {
             body_obj.insert("allow_paid_monid".to_string(), json!(true));
             body_obj.insert("max_monid_usd".to_string(), json!(opts.max_monid_usd));
         }
+        // Allocate and forward this request's remaining budget; never delegate paid work
+        // without a concrete explicit cap when the local budget is exhausted.
+        let remote_budget = crate::usage_ledger::current_request_budget();
+        let _remote_gate = match &remote_budget {
+            Some(budget) => Some(budget.lock_remote_gate().await),
+            None => None,
+        };
+        let allowance = match remote_budget {
+            Some(budget) => Some(budget.allocate_remote_allowance().map_err(anyhow::Error::new)?),
+            None => None,
+        };
+        let delegated_cap = match &allowance {
+            Some(a) => a.allocated_usd(),
+            None => match opts.max_cost_usd {
+                Some(v) => crate::usage_ledger::validate_explicit_max_cost_usd(v)?,
+                None => crate::usage_ledger::resolve_cost_cap_usd(
+                    None,
+                    opts.depth == crate::types::OpenDepth::Deep,
+                    None,
+                )?,
+            },
+        };
+        body_obj.insert("max_cost_usd".to_string(), json!(delegated_cap));
         let mut req = self
             .rpc_client
             .post(&url)
@@ -520,6 +603,14 @@ impl RemoteHubClient {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
         let mut opened: OpenResponse = decode(req).await?;
+        if let Some(allowance) = allowance {
+            allowance.settle(
+                opened.estimated_cost_usd,
+                opened.cost_capped,
+                opened.capped_estimated_cost_usd,
+                opened.cost_cap_reason.clone(),
+            );
+        }
         let mut meta = if opened.metadata.is_object() {
             opened.metadata
         } else {
@@ -562,6 +653,7 @@ impl RemoteHubClient {
             max_hops: Some(1),
             allow_paid_monid: None,
             max_monid_usd: None,
+            max_cost_usd: None,
         };
         if !self.remote_can_attempt(source_id).await {
             return Err(RemoteHubProbeError::Unreachable(format!(

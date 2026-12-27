@@ -241,6 +241,43 @@ pub fn resolve_cli_allow_paid_providers(
     }
 }
 
+/// Isolation-aware paid permission intersection. Outside isolation this preserves the legacy
+/// precedence exactly. Inside an isolated profile an explicit CLI/HTTP allow can never override
+/// `profile.allow_paid_providers: false`; every permission layer must allow paid execution.
+pub fn resolve_isolated_allow_paid(
+    cli_allow_paid: bool,
+    profile_allow_paid: Option<bool>,
+    default_paid_locked: bool,
+    isolated: bool,
+) -> bool {
+    if !isolated {
+        // Outside isolation this helper is used on already-resolved request permissions;
+        // explicit caller denial stays denied. Legacy CLI precedence lives in
+        // `resolve_cli_allow_paid_providers` / `resolve_effective_cli_allow_paid`.
+        return cli_allow_paid;
+    }
+    match profile_allow_paid {
+        Some(false) => false,
+        Some(true) => cli_allow_paid,
+        None => cli_allow_paid && !default_paid_locked,
+    }
+}
+
+/// CLI boundary helper: preserves legacy precedence outside isolation and applies strict
+/// permission intersection inside isolated profiles.
+pub fn resolve_effective_cli_allow_paid(
+    cli_allow_paid: bool,
+    profile_allow_paid: Option<bool>,
+    default_paid_locked: bool,
+    isolated: bool,
+) -> bool {
+    if isolated {
+        resolve_isolated_allow_paid(cli_allow_paid, profile_allow_paid, default_paid_locked, true)
+    } else {
+        resolve_cli_allow_paid_providers(cli_allow_paid, profile_allow_paid, default_paid_locked)
+    }
+}
+
 /// Resolves whether CLI open calls may invoke paid extractors under `channels.default_paid_locked`.
 pub fn resolve_cli_allow_paid_extract(
     cli_allow_paid_extract: bool,

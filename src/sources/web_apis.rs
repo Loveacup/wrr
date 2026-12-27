@@ -132,6 +132,10 @@ impl SourceAdapter for TavilyAdapter {
     fn id(&self) -> &str {
         "tavily"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Tavily Web Search API (Primary)"
@@ -156,12 +160,17 @@ impl SourceAdapter for TavilyAdapter {
             "max_results": max_results.clamp(1, 10),
             "search_depth": "basic"
         });
-        let resp = self
+        let permit = crate::usage_ledger::reserve_current_paid_call("tavily", None)?;
+        let request = self
             .client
             .post(&url)?
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
-            .json(&payload)
+            .json(&payload);
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let resp = request
             .send()
             .await
             .context("Tavily search HTTP request failed")?;
@@ -273,6 +282,10 @@ impl SourceAdapter for BraveAdapter {
     fn id(&self) -> &str {
         "brave"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Brave Search REST API (Primary)"
@@ -293,12 +306,17 @@ impl SourceAdapter for BraveAdapter {
             return Err(anyhow!("brave_endpoint_rejected"));
         }
         let limit_s = max_results.clamp(1, 20).to_string();
-        let resp = self
+        let permit = crate::usage_ledger::reserve_current_paid_call("brave", None)?;
+        let request = self
             .client
             .get(&url)?
             .query(&[("q", query), ("count", limit_s.as_str())])
             .header("X-Subscription-Token", api_key)
-            .header("Accept", "application/json")
+            .header("Accept", "application/json");
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let resp = request
             .send()
             .await
             .context("Brave Search HTTP request failed")?;
@@ -403,6 +421,10 @@ impl SourceAdapter for BochaAdapter {
     fn id(&self) -> &str {
         "bocha"
     }
+    fn reserves_paid_attempts_internally(&self) -> bool {
+        true
+    }
+
 
     fn display_name(&self) -> &str {
         "Bocha Web Search API (Optional Primary)"
@@ -427,12 +449,17 @@ impl SourceAdapter for BochaAdapter {
             "count": max_results.clamp(1, 10),
             "summary": true
         });
-        let resp = self
+        let permit = crate::usage_ledger::reserve_current_paid_call("bocha", None)?;
+        let request = self
             .client
             .post(&url)?
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
-            .json(&payload)
+            .json(&payload);
+        if let Some(permit) = permit {
+            permit.commit();
+        }
+        let resp = request
             .send()
             .await
             .context("Bocha web-search HTTP request failed")?;

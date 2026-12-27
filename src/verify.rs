@@ -24,6 +24,7 @@ use crate::types::{
     EvidenceTier, FaultClass, HopTrace, HostCheckpoint, JudgmentSummary, QueryResponse, ReadDepth, fnv1a_64,
 };
 use anyhow::Result;
+use futures::StreamExt;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,6 +36,24 @@ use uuid::Uuid;
 /// Upper bound for automatic hop>=2 provider fan-out. Explicit `--sources` remains authoritative.
 pub const MAX_AUTOMATIC_HOP_PROVIDER_FANOUT: usize = 8;
 const MAX_DELTA_RERANK_CANDIDATES: usize = 8;
+
+fn result_is_actual_attempt<T>(res: &Result<T>) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(e) => {
+            if e.downcast_ref::<BreakerSkippedError>().is_some()
+                || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+            {
+                return false;
+            }
+            let msg = e.to_string();
+            !(msg.starts_with("optional_unconfigured:")
+                || msg.starts_with("missing_config:")
+                || msg.contains("monid_sft_quota_guard:")
+                || msg.contains("monid_quota_exceeded"))
+        }
+    }
+}
 
 #[derive(Debug)]
 struct BreakerSkippedError {
@@ -1182,19 +1201,39 @@ impl ResearchEngine {
                 }
             }
             let started = Instant::now();
-            let _cost_permit = if self
-                .sources
-                .channels_manager()
-                .snapshot()
-                .config
-                .provider_billing(&id)
-                == crate::channels::BillingMode::Paid
+            // Adapters with internal per-attempt reservation/commit (including retries and
+            // multi-tool calls) own their budget; opaque adapters (e.g. test stubs) are
+            // reserved and committed here at the actual invocation boundary.
+            let outer_permit = if !adapter.reserves_paid_attempts_internally()
+                && self
+                    .sources
+                    .channels_manager()
+                    .snapshot()
+                    .config
+                    .provider_billing(&id)
+                    == crate::channels::BillingMode::Paid
                 && !id.to_ascii_lowercase().starts_with("monid:")
             {
                 crate::usage_ledger::reserve_current_paid_call(&id, None)?
             } else {
                 None
             };
+            let is_paid_configured = self
+                .sources
+                .channels_manager()
+                .snapshot()
+                .config
+                .provider_billing(&id)
+                == crate::channels::BillingMode::Paid;
+            if outer_permit.is_some() {
+                if let Some(permit) = outer_permit {
+                    permit.commit();
+                }
+            } else if !is_paid_configured {
+                // Free provider actual invocation (paid internally-reserving adapters record
+                // their own per-attempt commit metrics at the real send boundary).
+                crate::usage_ledger::record_request_source_metric(&id, true, 0.0);
+            }
             let result: anyhow::Result<Vec<EvidenceItem>> =
                 tokio::time::timeout(timeout, adapter.search_with_depth(query, 4, deep))
                     .await
@@ -1282,6 +1321,17 @@ impl ResearchEngine {
     pub async fn run_query_with_emitter(
         &self,
         opts: QueryOptions,
+        emitter: Option<&mut (dyn FnMut(Value) + Send)>,
+    ) -> Result<QueryResponse> {
+        crate::usage_ledger::scope_request_source_metrics(
+            self.run_query_with_emitter_inner(opts, emitter),
+        )
+        .await
+    }
+
+    async fn run_query_with_emitter_inner(
+        &self,
+        opts: QueryOptions,
         mut emitter: Option<&mut (dyn FnMut(Value) + Send)>,
     ) -> Result<QueryResponse> {
         let mut opts = opts;
@@ -1294,20 +1344,22 @@ impl ResearchEngine {
             .state_dir
             .clone()
             .unwrap_or_else(|| self.sources.effective_state_dir());
+        let paid_deep = opts.deep && !opts.implicit_deep;
         let cost_budget = crate::usage_ledger::CostBudget::new(
             crate::usage_ledger::resolve_cost_cap_usd(
                 opts.max_cost_usd,
-                opts.deep,
+                paid_deep,
                 channels_cfg.cost_cap.as_ref(),
             )?,
-            opts.deep,
+            paid_deep,
             crate::usage_ledger::UsageLedger::for_operation(
                 budget_state_dir,
                 "query",
                 opts.caller_id.as_deref(),
                 std::env::var("WRR_PROFILE_NAME").ok().as_deref(),
             ),
-        )?;
+        )?
+        .with_channels_config(channels_cfg);
         let active_profile = self
             .profile_override
             .clone()
@@ -1316,6 +1368,17 @@ impl ResearchEngine {
             || (self.profile_override.is_none() && resolved_obsidian_isolation_enabled());
         let opencli_weixin_blocked_by_isolation =
             is_profile_isolated && !active_profile.allow_opencli_weixin_in_isolated;
+        let effective_allow_paid_providers = crate::channels::resolve_isolated_allow_paid(
+            opts.allow_paid_providers,
+            active_profile.allow_paid_providers,
+            channels_cfg.default_paid_locked,
+            is_profile_isolated,
+        );
+        let effective_allow_paid_monid = if is_profile_isolated {
+            opts.allow_paid_monid && effective_allow_paid_providers
+        } else {
+            opts.allow_paid_monid
+        };
         let mut base_taint = crate::profile::resolved_tenant_taint();
         crate::types::merge_restrictions(&mut base_taint, opts.tenant_taint.clone());
         if opts.qmd_lookup()
@@ -1455,7 +1518,7 @@ impl ResearchEngine {
                     if pid.starts_with("bridge:") && !bridge.get(pid).is_some_and(|a| a.entry.allowed()) {
                         continue;
                     }
-                    if !opts.allow_paid_providers
+                    if !effective_allow_paid_providers
                         && channels_cfg.provider_billing(pid) == crate::channels::BillingMode::Paid
                     {
                         source_metadata.insert(
@@ -1608,7 +1671,7 @@ impl ResearchEngine {
             {
                 return false;
             }
-            if !opts.allow_paid_providers
+            if !effective_allow_paid_providers
                 && channels_cfg.provider_billing(id) == crate::channels::BillingMode::Paid
             {
                 return false;
@@ -1632,7 +1695,7 @@ impl ResearchEngine {
         };
         if let Some(ids) = &mut opts.explicit_sources {
             for id in ids.iter() {
-                if !opts.allow_paid_providers
+                if !effective_allow_paid_providers
                     && channels_cfg.provider_billing(id) == crate::channels::BillingMode::Paid
                 {
                     source_metadata.entry(id.clone()).or_insert_with(|| {
@@ -1793,7 +1856,7 @@ impl ResearchEngine {
                 || opts.max_monid_usd < 0.0
                 || total_estimated_usd > opts.max_monid_usd;
 
-            if !paid_specs.is_empty() && (!opts.allow_paid_monid || exceeds_budget) {
+            if !paid_specs.is_empty() && (!effective_allow_paid_monid || exceeds_budget) {
                 let balance_str = match self.sources.monid().get_balance().await {
                     Ok(b) => format!("${:.4} {}", b.balance_usd, b.currency),
                     Err(_) => "unavailable".to_string(),
@@ -1822,7 +1885,7 @@ impl ResearchEngine {
                         "estimated_total={}, max_monid_usd=${:.5} USD, wallet_balance={}",
                         estimated_total_str, opts.max_monid_usd, balance_str
                     ),
-                    rationale: if !opts.allow_paid_monid {
+                    rationale: if !effective_allow_paid_monid {
                         "Paid Monid endpoints are fail-closed by default; pass --allow-paid-monid within --max-monid-usd (and confirm via --steering) to execute."
                             .to_string()
                     } else if has_invalid_price {
@@ -1903,7 +1966,7 @@ impl ResearchEngine {
             }
 
             let policy = MonidExecutionPolicy {
-                allow_paid: opts.allow_paid_monid,
+                allow_paid: effective_allow_paid_monid,
                 max_usd: opts.max_monid_usd,
             };
             for (raw_spec, provider, endpoint) in candidate_specs {
@@ -1991,7 +2054,9 @@ impl ResearchEngine {
             .collect();
         ledger.explicit_sources = opts.explicit_sources.clone();
 
+        let mut request_attempts: HashMap<String, u64> = HashMap::new();
         for hop in 1..=effective_max_hops {
+            let mut hop_paid_tail_sources: Vec<String> = Vec::new();
             let hop_t0 = Instant::now();
             let mut hop_upstream_failure = false;
             let plan_t0 = Instant::now();
@@ -2622,13 +2687,20 @@ impl ResearchEngine {
                     });
                 }
             }
-            let parallel_outputs = futures::future::join_all(search_futs).await;
-            for (_, res) in &parallel_outputs {
-                if let Err(err) = res {
+            // Poll completed branches as they finish: the first typed verification wall aborts
+            // immediately and dropping the stream cancels every unfinished branch.
+            let mut search_stream = futures::stream::FuturesUnordered::new();
+            for fut in search_futs {
+                search_stream.push(fut);
+            }
+            let mut parallel_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
+            while let Some((src, res)) = search_stream.next().await {
+                if let Err(err) = &res {
                     if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
                         return Err(ce.clone().into());
                     }
                 }
+                parallel_outputs.push((src, res));
             }
             let mut parallel_ran_got_items: HashMap<String, bool> = HashMap::new();
             for (src, res) in &parallel_outputs {
@@ -2636,6 +2708,9 @@ impl ResearchEngine {
                     hop_executed_metric_ids.push(src.clone());
                 }
                 let got_items = matches!(res, Ok((items, _)) if !items.is_empty());
+                if result_is_actual_attempt(res) {
+                    *request_attempts.entry(src.clone()).or_default() += 1;
+                }
                 parallel_ran_got_items.insert(src.clone(), got_items);
             }
             search_outputs.extend(parallel_outputs);
@@ -2694,22 +2769,23 @@ impl ResearchEngine {
                         },
                     )
                     .await;
+                    let actual_attempt = result_is_actual_attempt(&res);
+                    if actual_attempt {
+                        *request_attempts.entry(src_id.clone()).or_default() += 1;
+                    }
                     if social_escalation_tail_ids.contains(src_id)
                         && !selected_source_ids.iter().any(|id| id == src_id)
+                        && actual_attempt
                     {
                         // M2 / M1 Concern #1: an executed paid escalation lane beyond the
-                        // parallel fanout cap must be honestly reflected in sources_used
-                        // (hop trace) and runtime_metrics, not only source_errors.
-                        // Preflight quota skips / budget blocks never issued an upstream call.
-                        let not_executed = matches!(
-                            &res,
-                            Err(e) if e.downcast_ref::<BreakerSkippedError>().is_some()
-                                || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-                        );
-                        if !not_executed
-                            && !paid_escalation_sources_used.iter().any(|id| id == src_id)
-                        {
+                        // parallel fanout cap must be honestly reflected in sources_used,
+                        // hop runtime_metrics, and the usage ledger. Preflight quota/config
+                        // refusals and budget blocks never issued an upstream call.
+                        if !paid_escalation_sources_used.iter().any(|id| id == src_id) {
                             paid_escalation_sources_used.push(src_id.clone());
+                        }
+                        if !hop_paid_tail_sources.iter().any(|id| id == src_id) {
+                            hop_paid_tail_sources.push(src_id.clone());
                         }
                     }
                     if let Err(ref err) = res {
@@ -2944,15 +3020,16 @@ impl ResearchEngine {
                 opts.tags.is_empty() && opts.exclude_sources.is_empty()
                     && open_policy.allowed(origin, url, queue, channels_cfg)
             });
-            let open_allow_paid_monid = opts.allow_paid_monid;
+            let open_allow_paid_monid = effective_allow_paid_monid;
             let open_max_monid_usd = opts.max_monid_usd;
-            let open_caller_allow_paid = opts.allow_paid_providers;
+            let open_caller_allow_paid = effective_allow_paid_providers;
             let open_allowed_groups = opts.allowed_groups.clone();
             let open_tenant_taint = base_taint.clone();
             let open_cost_budget = cost_budget.clone();
             let open_max_cost_usd = opts.max_cost_usd;
             let open_caller_id = opts.caller_id.clone();
-            let open_futs = permitted.map(|(origin, url)| {
+            let mut open_stream = futures::stream::FuturesUnordered::new();
+            for (origin, url) in permitted {
                 let open_opts = crate::types::OpenOptions {
                     line_range: Some((1, 80)),
                     allow_paid_monid: open_allow_paid_monid,
@@ -2965,21 +3042,44 @@ impl ResearchEngine {
                     cost_budget: Some(open_cost_budget.clone()),
                     ..Default::default()
                 };
-                async move {
+                open_stream.push(async move {
                     let res = tokio::time::timeout(
                         source_timeout,
                         self.sources.open_locator_with_options(&url, open_opts),
                     )
                     .await;
                     (origin, url, res)
+                });
+            }
+            let mut opened_results = Vec::new();
+            while let Some((origin, url, res)) = open_stream.next().await {
+                match res {
+                    Ok(Ok(opened)) => opened_results.push((origin, url, opened)),
+                    Ok(Err(err)) => {
+                        let err = crate::sources::web_extract::normalize_captcha_error(err);
+                        if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+                            return Err(ce.clone().into());
+                        }
+                    }
+                    Err(_) => {}
                 }
-            });
-            let opened_results = futures::future::join_all(open_futs).await;
+            }
             let fetch_ms = fetch_t0.elapsed().as_millis() as u64;
             let judge_t0 = Instant::now();
             let mut primary_fetches = 0usize;
-            for (origin, _url, res) in opened_results {
-                if let Ok(Ok(opened)) = res {
+            for (origin, _url, opened) in opened_results {
+                // Over-cap placeholders only carry the structured cost hint; they never count
+                // as fetched primary evidence nor enter the read-locator set.
+                if opened.source == "cost_capped"
+                    || opened
+                        .metadata
+                        .get("cost_capped")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                {
+                    continue;
+                }
+                {
                     primary_fetches += 1;
                     ledger.record_read_locator(&opened.canonical_key);
                     let src_name = if origin == "scout_verified_primary"
@@ -3078,12 +3178,17 @@ impl ResearchEngine {
                 last_sufficient = pre_rerank_families >= 1;
                 let (runtime_attempts, runtime_cost, runtime_state) = {
                     let mut metrics_ids = trace_metric_ids.clone();
-                    for tail_id in &paid_escalation_sources_used {
+                    for tail_id in &hop_paid_tail_sources {
                         if !metrics_ids.iter().any(|id| id == tail_id) {
                             metrics_ids.push(tail_id.clone());
                         }
                     }
-                    self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
+                    let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
+                    let attempts = metrics_ids
+                        .iter()
+                        .map(|id| request_attempts.get(id).copied().unwrap_or(0))
+                        .sum::<u64>();
+                    (attempts, cost_budget.estimated_cost_usd(), state)
                 };
                 let trace = HopTrace {
                     hop,
@@ -3268,12 +3373,17 @@ impl ResearchEngine {
                 last_rationale = breaker_reason.clone();
                 let (runtime_attempts, runtime_cost, runtime_state) = {
                     let mut metrics_ids = trace_metric_ids.clone();
-                    for tail_id in &paid_escalation_sources_used {
+                    for tail_id in &hop_paid_tail_sources {
                         if !metrics_ids.iter().any(|id| id == tail_id) {
                             metrics_ids.push(tail_id.clone());
                         }
                     }
-                    self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
+                    let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
+                    let attempts = metrics_ids
+                        .iter()
+                        .map(|id| request_attempts.get(id).copied().unwrap_or(0))
+                        .sum::<u64>();
+                    (attempts, cost_budget.estimated_cost_usd(), state)
                 };
                 let trace = HopTrace {
                     hop,
@@ -3443,13 +3553,19 @@ impl ResearchEngine {
 
             let (runtime_attempts, runtime_cost, runtime_state) = {
                 let mut metrics_ids = trace_metric_ids.clone();
-                for tail_id in &paid_escalation_sources_used {
+                for tail_id in &hop_paid_tail_sources {
                     if !metrics_ids.iter().any(|id| id == tail_id) {
                         metrics_ids.push(tail_id.clone());
                     }
                 }
-                self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
-            };            let trace = HopTrace {
+                let (_, _, state) = self.sources.runtime_metrics_current(&metrics_ids);
+                let attempts = metrics_ids
+                    .iter()
+                    .map(|id| request_attempts.get(id).copied().unwrap_or(0))
+                    .sum::<u64>();
+                (attempts, cost_budget.estimated_cost_usd(), state)
+            };
+            let trace = HopTrace {
                 hop,
                 judge_backend: last_judge_backend.clone(),
                 planner_backend: last_planner_backend.clone(),
@@ -3815,6 +3931,7 @@ impl SourceAdapter for RemoteWrrCascadeAdapter {
             max_hops: Some(1),
             allow_paid_monid: Some(false),
             max_monid_usd: None,
+            max_cost_usd: None,
         };
         let resp = client.query(&req).await?;
         let mut items = resp.evidence;

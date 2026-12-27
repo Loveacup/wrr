@@ -2524,6 +2524,15 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
         ("BOCHA_API_KEY", "dummy-bocha-placeholder"),
     ];
     let mut failures: Vec<String> = Vec::new();
+    let ledger_rows_for = |dir: &std::path::Path, provider_id: &str| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join("state").join("usage-ledger.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("provider_id").and_then(|p| p.as_str()) == Some(provider_id))
+            .collect()
+    };
     macro_rules! check {
         ($cond:expr, $($fmt:tt)*) => {
             if !$cond {
@@ -2643,6 +2652,22 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 "{question} [free-hit]: unexecuted paid tail baseline cost leaked into trace: {}",
                 resp.hop_trace[0].cost_usd
             );
+            // Concern #9: free hit must not list the paid tail in sources_used/runtime_metrics/ledger.
+            check!(
+                !resp.sources_used.iter().any(|id| id == paid_id),
+                "{question} [free-hit]: paid tail leaked into sources_used {:?}",
+                resp.sources_used
+            );
+            check!(
+                resp.hop_trace[0].attempts == expected_selected.len() as u64,
+                "{question} [free-hit]: per-request attempts expected {}, got {}",
+                expected_selected.len(),
+                resp.hop_trace[0].attempts
+            );
+            check!(
+                ledger_rows_for(dir.path(), paid_id).is_empty(),
+                "{question} [free-hit]: paid tail wrote usage-ledger rows"
+            );
         }
 
         // 2) Free exhausted: --allow-paid escalates to paid TikHub only after free completes.
@@ -2741,6 +2766,38 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 resp.hop_trace[0].cost_usd,
                 after_cost - baseline_cost
             );
+            // Concern #9: paid escalation beyond the >8 window is honestly reflected in all
+            // three same-request surfaces: sources_used, runtime_metrics and the ledger.
+            check!(
+                resp.sources_used.iter().any(|id| id == paid_id),
+                "{question} [escalate]: paid tail missing from sources_used {:?}",
+                resp.sources_used
+            );
+            check!(
+                resp.hop_trace[0].attempts == (expected_selected.len() + 1) as u64,
+                "{question} [escalate]: per-request attempts expected {}, got {}",
+                expected_selected.len() + 1,
+                resp.hop_trace[0].attempts
+            );
+            let paid_rows = ledger_rows_for(dir.path(), paid_id);
+            check!(
+                paid_rows.iter().filter(|r| r["executed"] == true).count() == 1,
+                "{question} [escalate]: expected 1 executed ledger row for paid tail, got {:?}",
+                paid_rows
+            );
+            let ledger_cost: f64 = std::fs::read_to_string(dir.path().join("state").join("usage-ledger.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v["executed"] == true)
+                .filter_map(|v| v["estimated_cost_usd"].as_f64())
+                .sum();
+            check!(
+                (resp.hop_trace[0].cost_usd - ledger_cost).abs() < 1e-9,
+                "{question} [escalate]: hop cost {} differs from per-request ledger executed cost {}",
+                resp.hop_trace[0].cost_usd,
+                ledger_cost
+            );
         }
 
         // 3) Paid lock: without --allow-paid none of the paid social sources run.
@@ -2788,6 +2845,15 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
             check!(
                 !resp.evidence.iter().any(|e| e.source == paid_id),
                 "{question} [locked]: paid evidence must be absent"
+            );
+            check!(
+                !resp.sources_used.iter().any(|id| id == paid_id),
+                "{question} [locked]: paid tail leaked into sources_used {:?}",
+                resp.sources_used
+            );
+            check!(
+                ledger_rows_for(dir.path(), paid_id).is_empty(),
+                "{question} [locked]: paid tail wrote usage-ledger rows"
             );
         }
     }

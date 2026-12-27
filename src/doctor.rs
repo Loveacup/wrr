@@ -72,11 +72,32 @@ fn trusted_official_probe_url(raw: &str) -> bool {
     )
 }
 
-/// Explicit loopback-only test hooks (`probe_*_with_base` / `probe_*_with_*`) may target
-/// loopback stubs; all other endpoints must still be official HTTPS hosts.
-fn trusted_explicit_hook_url(raw: &str) -> bool {
-    trusted_official_probe_url(raw)
-        || crate::sources::endpoint_guard::is_loopback_url(raw)
+/// Per-provider official HTTPS origin binding. Production probes must match the provider's own
+/// official host; only explicit test hook entry points may additionally target loopback stubs.
+fn trusted_provider_probe_url(raw: &str, allowed_hosts: &[&str], allow_loopback: bool) -> bool {
+    if allow_loopback && crate::sources::endpoint_guard::is_loopback_url(raw) {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(raw.trim()) else { return false; };
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if u.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = u.host_str() else { return false; };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    allowed_hosts.iter().any(|h| host == *h)
+}
+
+fn no_redirect_probe_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent(GITHUB_USER_AGENT)
+        .build()
+        .unwrap_or_default()
 }
 
 fn untrusted_probe_health(id: &str, category: &str) -> ChannelHealth {
@@ -178,11 +199,13 @@ async fn doctor_with_hub_and_profile(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .user_agent(GITHUB_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
     let lan_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
     let disabled = crate::profile::normalize_source_ids(active_profile.disabled_sources.clone());
@@ -325,7 +348,9 @@ async fn doctor_with_hub_and_profile(
     let urls = hub.configured_urls();
     let auth_ready = hub.is_configured() && (urls.iter().all(|u| RemoteHubClient::is_loopback_url(u))
         || secrets.get("WRR_SERVE_TOKEN").await.is_some());
-    let probe = if live && hub.is_configured() { Some(hub.probe_reachable_hub().await) } else { None };
+    // Custom remote hubs are configuration-only in doctor: never send an HTTP probe or
+    // credentials to configured/env-injected hub endpoints (loopback test stubs included).
+    let probe: Option<std::result::Result<(String, u64), RemoteHubProbeError>> = None;
     let runtime = crate::provider::load_provider_runtime_readonly(&cache_root());
     let reachable = matches!(probe, Some(Ok(_)));
     let (_, fallback) = crate::profile::remote_preferences();
@@ -343,15 +368,10 @@ async fn doctor_with_hub_and_profile(
             "remote_preferred": preferred, "hub_route": routed, "hub_ready": routed && reachable,
             "local_backend": backend, "local_fallback_ready": local && fallback,
         }));
-        if live && routed && (reachable || !local || !fallback) {
-            if let Some(remote) = probe_remote_hub_channel(&ch.id, true, &hub).await {
-                ch.status = remote.status;
-                ch.latency_ms = remote.latency_ms;
-                ch.detail = remote.detail;
-                ch.endpoint = remote.endpoint;
-                ch.models = remote.models;
-            }
-        }
+        // Custom configured remote hubs are configuration-only in doctor: never probe
+        // them (or any redirect receiver) for health/credentials. `source_routes` above
+        // still reports the configured route/readiness state.
+        let _ = (live, routed, reachable, local, fallback, &hub);
         let state = runtime.get(&ch.id).cloned().unwrap_or_default();
         let blocked = state.state != crate::provider::BreakerState::Closed;
         let route = source_routes.get_mut(&ch.id).unwrap();
@@ -865,13 +885,17 @@ async fn probe_gpt_search(
 pub async fn probe_deepseek_with_models_url(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     models_url: &str,
     anthropic_url: &str,
 ) -> ChannelHealth {
-    if live && (!trusted_explicit_hook_url(models_url) || !trusted_explicit_hook_url(anthropic_url)) {
+    if live && (!trusted_provider_probe_url(models_url, &["api.deepseek.com"], true)
+        || !trusted_provider_probe_url(anthropic_url, &["api.deepseek.com"], true))
+    {
         return untrusted_probe_health("model_search:deepseek", "model_search");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     let Some(key) = secrets.get_deepseek_api_key().await else {
         return ChannelHealth {
             id: "model_search:deepseek".to_string(),
@@ -961,7 +985,14 @@ async fn probe_deepseek(
     client: &reqwest::Client,
 ) -> ChannelHealth {
     let anthropic_url = resolved_deepseek_anthropic_url();
-    if live && (!trusted_official_probe_url(&anthropic_url) || !trusted_official_probe_url("https://api.deepseek.com/models")) {
+    if live
+        && (!trusted_provider_probe_url(&anthropic_url, &["api.deepseek.com"], false)
+            || !trusted_provider_probe_url(
+                "https://api.deepseek.com/models",
+                &["api.deepseek.com"],
+                false,
+            ))
+    {
         return untrusted_probe_health("model_search:deepseek", "model_search");
     }
     probe_deepseek_with_models_url(
@@ -977,7 +1008,7 @@ async fn probe_deepseek(
 pub async fn probe_grok_with_config(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     xai_models_url: &str,
     relay_urls: &[String],
     relay_model: &str,
@@ -986,12 +1017,17 @@ pub async fn probe_grok_with_config(
     opencli_bin: Option<PathBuf>,
 ) -> ChannelHealth {
     if live {
-        let bad_xai = !xai_models_url.trim().is_empty() && !trusted_explicit_hook_url(xai_models_url);
-        let bad_relay = relay_urls.iter().any(|u| !trusted_explicit_hook_url(u));
+        let bad_xai = !xai_models_url.trim().is_empty()
+            && !trusted_provider_probe_url(xai_models_url, &["api.x.ai"], true);
+        let bad_relay = relay_urls.iter().any(|u| {
+            !trusted_provider_probe_url(u, &["api.x.ai", "api.oaipro.com"], true)
+        });
         if bad_xai || bad_relay {
             return untrusted_probe_health("model_search:grok", "model_search");
         }
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     let xai_key = secrets.get_xai_api_key().await;
     let relay_key = secrets.get_grok_relay_api_key().await;
     let has_relay = relay_key.is_some() && !relay_urls.is_empty();
@@ -1223,7 +1259,7 @@ async fn probe_grok(
 ) -> ChannelHealth {
     let relay_urls: Vec<String> = resolved_grok_relay_urls()
         .into_iter()
-        .filter(|u| trusted_official_probe_url(u))
+        .filter(|u| trusted_provider_probe_url(u, &["api.x.ai", "api.oaipro.com"], false))
         .collect();
     let relay_model = resolved_grok_relay_model();
     let prefer_opencli = resolved_grok_prefer_opencli();
@@ -1245,13 +1281,15 @@ async fn probe_grok(
 pub async fn probe_exa_with_base(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/search", api_base.trim_end_matches('/'));
-    if live && !trusted_explicit_hook_url(api_base) {
+    if live && !trusted_provider_probe_url(api_base, &["api.exa.ai"], true) {
         return untrusted_probe_health("exa", "primary_source");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     if let Some(key) = secrets.get_exa_api_key().await {
         if !live {
             return ChannelHealth {
@@ -1530,13 +1568,15 @@ async fn probe_bilibili_public(live: bool, client: &reqwest::Client) -> ChannelH
 pub async fn probe_tavily_with_base(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/search", api_base.trim_end_matches('/'));
-    if live && !trusted_explicit_hook_url(api_base) {
+    if live && !trusted_provider_probe_url(api_base, &["api.tavily.com"], true) {
         return untrusted_probe_health("tavily", "primary_source");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     let Some(key) = secrets.get_tavily_api_key().await else {
         return ChannelHealth {
             id: "tavily".to_string(),
@@ -1631,13 +1671,15 @@ async fn probe_tavily(
 pub async fn probe_brave_with_base(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/res/v1/web/search", api_base.trim_end_matches('/'));
-    if live && !trusted_explicit_hook_url(api_base) {
+    if live && !trusted_provider_probe_url(api_base, &["api.search.brave.com"], true) {
         return untrusted_probe_health("brave", "primary_source");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     let Some(key) = secrets.get_brave_api_key().await else {
         return ChannelHealth {
             id: "brave".to_string(),
@@ -1728,13 +1770,15 @@ async fn probe_brave(
 pub async fn probe_bocha_with_base(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/v1/web-search", api_base.trim_end_matches('/'));
-    if live && !trusted_explicit_hook_url(api_base) {
+    if live && !trusted_provider_probe_url(api_base, &["api.bochaai.com"], true) {
         return untrusted_probe_health("bocha", "primary_source");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     let Some(key) = secrets.get_bocha_api_key().await else {
         return ChannelHealth {
             id: "bocha".to_string(),
@@ -1984,15 +2028,17 @@ pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> Cha
 pub async fn probe_github_with_profile(
     live: bool,
     secrets: &SecretStore,
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     api_base: &str,
     gh_bin: Option<PathBuf>,
     profile: &crate::profile::ProfileConfig,
 ) -> ChannelHealth {
     let base = api_base.trim_end_matches('/');
-    if live && !trusted_explicit_hook_url(base) {
+    if live && !trusted_provider_probe_url(base, &["api.github.com"], true) {
         return untrusted_probe_health("github", "primary_source");
     }
+    let safe_client = no_redirect_probe_client();
+    let client = &safe_client;
     if profile.effective_github_public_only() {
         if !live {
             return ChannelHealth {
