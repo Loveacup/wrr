@@ -270,16 +270,20 @@ impl SourceAdapter for ExaDirectAdapter {
                 .send()
                 .await
                 .context("Exa direct REST search HTTP request failed")?;
-            if !resp.status().is_success() {
-                let status = resp.status().as_u16();
+            let status = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            if let Some(wall) =
+                crate::sources::web_extract::classify_verification_wall_text(&raw, &url, status)
+            {
+                return Err(wall.into());
+            }
+            if !(200..300).contains(&status) {
                 if matches!(status, 402 | 432) {
                     return Err(anyhow!("Exa HTTP {} quota_exhausted", status));
                 }
                 return Err(anyhow!("Exa HTTP {}", status));
             }
-            let body: Value = resp
-                .json()
-                .await
+            let body: Value = serde_json::from_str(&raw)
                 .context("invalid JSON from Exa /search")?;
             return Ok(Self::parse_search_response(&body, max_results));
         }
@@ -316,16 +320,20 @@ impl SourceAdapter for ExaDirectAdapter {
                 .send()
                 .await
                 .context("Exa direct REST contents HTTP request failed")?;
-            if !resp.status().is_success() {
-                let status = resp.status().as_u16();
+            let status = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            if let Some(wall) =
+                crate::sources::web_extract::classify_verification_wall_text(&raw, &url, status)
+            {
+                return Err(wall.into());
+            }
+            if !(200..300).contains(&status) {
                 if matches!(status, 402 | 432) {
                     return Err(anyhow!("Exa /contents HTTP {} quota_exhausted", status));
                 }
                 return Err(anyhow!("Exa /contents HTTP {}", status));
             }
-            let body: Value = resp
-                .json()
-                .await
+            let body: Value = serde_json::from_str(&raw)
                 .context("invalid JSON from Exa /contents")?;
             return Self::parse_contents_response(locator, &body, line_range);
         }

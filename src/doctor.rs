@@ -589,7 +589,10 @@ async fn probe_local_h200(
 ) -> ChannelHealth {
     let base = resolved_local_judge_url();
     let model = resolved_local_judge_model();
-    if live && !trusted_official_probe_url(&base) {
+    // judge:local is an arbitrary local/private OpenAI-compatible endpoint and has no defined
+    // official HTTPS host. Loopback/private reachability is not official-host binding, so a live
+    // probe must be skipped entirely: never send a request or bearer credential to such a host.
+    if live {
         return untrusted_probe_health("judge:local", "decision_backend");
     }
     let key = secrets.get_local_judge_api_key().await;

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::process::Stdio;
 use tokio::process::Command;
 
 pub fn mcporter_catalog_path() -> PathBuf {
@@ -63,17 +64,34 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
     } else {
         None
     };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Only commit the paid attempt after the tool subprocess has actually spawned.
+    let child = cmd.spawn().context("failed to execute mcporter")?;
     if let Some(permit) = permit {
         permit.commit();
     }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(25), cmd.output())
-        .await
-        .map_err(|_| anyhow!("mcporter call {} timed out", tool_ref))?
-        .context("failed to execute mcporter")?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| anyhow!("mcporter call {} timed out", tool_ref))?
+    .context("failed to execute mcporter")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Verification walls are classified before status-code handling and before any retry,
+    // key switch, or fallback: both streams are scanned for exit 0 and non-zero exits.
+    let combined = format!("{}\n{}", stdout, stderr);
+    if crate::sources::web_extract::looks_like_captcha_error_text(&combined) {
+        return Err(crate::sources::web_extract::CaptchaRequiredError {
+            wall_kind: "mcporter_verification".to_string(),
+            url: tool_ref.to_string(),
+            reason: "verification wall marker detected in mcporter output".to_string(),
+        }
+        .into());
+    }
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         let safe_stderr = crate::telemetry::sanitize_error_text(&stderr);
         return Err(crate::sources::web_extract::normalize_captcha_error(anyhow!(
             "mcporter {} failed (rc={:?}): {}",
@@ -86,6 +104,18 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
         .unwrap_or_else(|_| json!({ "raw_text": stdout.trim() }));
     validate_mcporter_response(tool_ref, val)
         .map_err(crate::sources::web_extract::normalize_captcha_error)
+}
+
+/// Preserve typed fail-closed errors (verification wall / cost cap) while sanitizing and
+/// normalizing generic subprocess failures.
+fn preserve_typed_mcporter_error(err: anyhow::Error) -> anyhow::Error {
+    if let Some(wall) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+        return wall.clone().into();
+    }
+    if let Some(cap) = err.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
+        return cap.clone().into();
+    }
+    crate::sources::web_extract::normalize_captcha_error(err)
 }
 
 fn has_non_empty_result_list(val: &Value, depth: usize) -> bool {
@@ -619,6 +649,12 @@ impl TikHubAdapter {
     }
 
     pub fn diagnose_error(&self, err: &anyhow::Error) -> anyhow::Error {
+        if let Some(wall) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+            return wall.clone().into();
+        }
+        if let Some(cap) = err.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
+            return cap.clone().into();
+        }
         anyhow!("{}; diagnosis={}", err, self.diagnosis())
     }
 
@@ -1058,7 +1094,7 @@ impl SourceAdapter for TikHubAdapter {
             )
             .await
             .map_err(|e| {
-                let norm = crate::sources::web_extract::normalize_captcha_error(e);
+                let norm = preserve_typed_mcporter_error(e);
                 if norm
                     .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
                     .is_some()
@@ -1096,11 +1132,11 @@ impl SourceAdapter for TikHubAdapter {
         )
         .await;
         if let Err(e) = &details_res {
-            let norm = crate::sources::web_extract::normalize_captcha_error(anyhow!("{e}"));
-            if norm.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some()
-                || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-            {
-                return Err(norm);
+            if let Some(wall) = e.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+                return Err(wall.clone().into());
+            }
+            if let Some(cap) = e.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
+                return Err(cap.clone().into());
             }
         }
         // A verification wall embedded in a nominally successful details payload must abort
@@ -1119,11 +1155,11 @@ impl SourceAdapter for TikHubAdapter {
         )
         .await;
         if let Err(e) = &comments_res {
-            let norm = crate::sources::web_extract::normalize_captcha_error(anyhow!("{e}"));
-            if norm.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some()
-                || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-            {
-                return Err(norm);
+            if let Some(wall) = e.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+                return Err(wall.clone().into());
+            }
+            if let Some(cap) = e.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
+                return Err(cap.clone().into());
             }
         }
         if let Ok(v) = &comments_res {

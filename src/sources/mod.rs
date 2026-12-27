@@ -1912,7 +1912,11 @@ impl SourceRegistry {
                     } else {
                         effective_url.clone()
                     };
-                    if caller_allow_paid && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
+                    let composio_reddit_free = ch_cfg.provider_billing("composio:reddit")
+                        != crate::channels::BillingMode::Paid;
+                    if (caller_allow_paid || composio_reddit_free)
+                        && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc)
+                    {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
                             if let Some(permit) = permit {
@@ -2001,7 +2005,9 @@ impl SourceRegistry {
                     // Preserve legacy Reddit locator detection (including loopback mock URLs)
                     if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
                         let safe_loc = strip_sensitive_query(loc);
-                        if caller_allow_paid {
+                        let composio_reddit_free = ch_cfg.provider_billing("composio:reddit")
+                            != crate::channels::BillingMode::Paid;
+                        if caller_allow_paid || composio_reddit_free {
                         if let Some(reddit) = self.get("composio:reddit") {
                             let permit = reserve_open_adapter(reddit.as_ref(), "composio:reddit", None)?;
                             if let Some(permit) = permit {

@@ -2888,6 +2888,23 @@ impl ResearchEngine {
                                 ),
                             );
                             selected_source_ids.retain(|id| id != &src);
+                        } else if let Some(cap) = e.downcast_ref::<crate::usage_ledger::CostCapBlocked>() {
+                            let runtime = self.sources.runtime_snapshot(&src);
+                            source_metadata.insert(
+                                src.clone(),
+                                json!({
+                                    "status": "skipped:cost_capped",
+                                    "skipped": true,
+                                    "skip_reason": "skipped:cost_capped",
+                                    "blocked_by": cap.provider_id,
+                                    "estimated_cost_usd": cap.estimated_cost_usd,
+                                    "cost_cap_usd": cap.cap_usd,
+                                    "reason": cap.reason,
+                                    "breaker_state": runtime.state,
+                                    "last_fault": runtime.accounting.last_fault,
+                                }),
+                            );
+                            selected_source_ids.retain(|id| id != &src);
                         } else {
                             if first_captcha_err.is_none() {
                                 if let Some(ce) =

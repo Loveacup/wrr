@@ -190,7 +190,16 @@ fn privacy_safe_label(raw: &str) -> String {
         || t.trim_matches(|c| c == '[' || c == ']')
             .parse::<std::net::Ipv6Addr>()
             .is_ok();
-    if url_or_path || is_ip {
+    if is_ip {
+        return "[redacted]".to_string();
+    }
+    // Custom group/provider/quota labels may embed a private/LAN IPv4 inside ordinary-looking
+    // text (e.g. `custom-10.0.0.5`). Mask any embedded IPv4 literal before echoing the label.
+    let embedded_ipv4 = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
+    if embedded_ipv4.is_match(t) {
+        return embedded_ipv4.replace_all(t, "[redacted-ip]").into_owned();
+    }
+    if url_or_path {
         "[redacted]".to_string()
     } else {
         t.to_string()

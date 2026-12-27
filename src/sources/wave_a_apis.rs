@@ -464,6 +464,13 @@ impl ValyuAdapter {
                 Ok(r) => {
                     let status = r.status().as_u16();
                     let body = r.text().await.unwrap_or_default();
+                    // Classify verification walls before success parsing, status remapping,
+                    // key rotation, or any fallback. Applies to 429/422 and all other statuses.
+                    if let Some(wall) = crate::sources::web_extract::classify_verification_wall_text(
+                        &body, &url, status,
+                    ) {
+                        return Err(wall.into());
+                    }
                     if (200..300).contains(&status) {
                         let v: Value =
                             serde_json::from_str(&body).context("invalid JSON from Valyu")?;

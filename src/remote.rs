@@ -478,7 +478,7 @@ impl RemoteHubClient {
             Some(budget) => Some(budget.lock_remote_gate().await),
             None => None,
         };
-        let allowance = match remote_budget {
+        let mut allowance = match remote_budget {
             Some(budget) => Some(budget.allocate_remote_allowance().map_err(anyhow::Error::new)?),
             None => None,
         };
@@ -501,15 +501,30 @@ impl RemoteHubClient {
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        let resp: QueryResponse = if !direct {
-            decode(req).await?
+        if let Some(a) = allowance.as_mut() {
+            a.mark_dispatched();
+        }
+        let decoded: Result<QueryResponse> = if !direct {
+            decode(req).await
         } else {
-            let response = req.send().await.map_err(transport_error)?;
-            match response.status().as_u16() {
-                429 => anyhow::bail!("direct_rate_limited"),
-                404 => anyhow::bail!("direct_protocol_unavailable"),
-                401 | 403 => anyhow::bail!("direct_access_denied"),
-                _ => decode_response(response).await?,
+            async {
+                let response = req.send().await.map_err(transport_error)?;
+                match response.status().as_u16() {
+                    429 => anyhow::bail!("direct_rate_limited"),
+                    404 => anyhow::bail!("direct_protocol_unavailable"),
+                    401 | 403 => anyhow::bail!("direct_access_denied"),
+                    _ => decode_response(response).await,
+                }
+            }
+            .await
+        };
+        let resp = match decoded {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(allowance) = allowance {
+                    allowance.freeze();
+                }
+                return Err(err);
             }
         };
         if let Some(allowance) = allowance {
@@ -578,7 +593,7 @@ impl RemoteHubClient {
             Some(budget) => Some(budget.lock_remote_gate().await),
             None => None,
         };
-        let allowance = match remote_budget {
+        let mut allowance = match remote_budget {
             Some(budget) => Some(budget.allocate_remote_allowance().map_err(anyhow::Error::new)?),
             None => None,
         };
@@ -602,7 +617,18 @@ impl RemoteHubClient {
         if let Some(ref tok) = token {
             req = req.header("Authorization", format!("Bearer {}", tok));
         }
-        let mut opened: OpenResponse = decode(req).await?;
+        if let Some(a) = allowance.as_mut() {
+            a.mark_dispatched();
+        }
+        let mut opened: OpenResponse = match decode(req).await {
+            Ok(opened) => opened,
+            Err(err) => {
+                if let Some(allowance) = allowance {
+                    allowance.freeze();
+                }
+                return Err(err);
+            }
+        };
         if let Some(allowance) = allowance {
             allowance.settle(
                 opened.estimated_cost_usd,

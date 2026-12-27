@@ -123,6 +123,23 @@ fn has_js_verify_id(html: &str) -> bool {
 ///
 /// Designed to avoid false positives on normal WeChat articles (with `id="js_content"`)
 /// and substantive technical articles that mention Cloudflare or CAPTCHAs in prose.
+/// Unified fail-closed wall classifier for HTTP bodies and subprocess output. Explicit wall
+/// markers are checked first so JSON/plain-text walls are caught even on 200/429/422 responses.
+pub fn classify_verification_wall_text(
+    text: &str,
+    url: &str,
+    status_code: u16,
+) -> Option<CaptchaRequiredError> {
+    if looks_like_captcha_error_text(text) {
+        return Some(CaptchaRequiredError {
+            wall_kind: "verification_wall".to_string(),
+            url: url.to_string(),
+            reason: "verification wall marker detected; aborting fail-closed".to_string(),
+        });
+    }
+    detect_verification_wall(text, url, status_code)
+}
+
 pub fn detect_verification_wall(
     html: &str,
     final_url: &str,

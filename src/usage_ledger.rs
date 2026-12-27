@@ -115,28 +115,76 @@ fn usd_to_micros_exact(usd: f64, round_up: bool) -> Result<u64> {
     if !usd.is_finite() || usd <= 0.0 {
         bail!("invalid USD amount: must be finite and strictly positive");
     }
-    // Convert via the shortest fixed-point decimal representation rather than binary f64
-    // rounding. Bounds are checked before digit parsing so huge estimates fail closed.
+    // Convert the shortest round-tripping decimal representation exactly (no fixed-width
+    // decimal formatting that can round a sub-micro cap up to the next micro-USD).
     if usd > 1.0e12 {
         bail!("invalid USD amount: out of micro-USD range");
     }
-    let text = format!("{:.12}", usd);
-    let (whole_s, frac_s) = text
-        .split_once('.')
-        .ok_or_else(|| anyhow!("invalid USD decimal representation"))?;
-    let whole: u128 = whole_s
+    let raw = format!("{}", usd);
+    let (mantissa, exp10): (&str, i32) = match raw.split_once(['e', 'E']) {
+        Some((m, e)) => (
+            m,
+            e.parse::<i32>()
+                .map_err(|_| anyhow!("invalid USD decimal representation"))?,
+        ),
+        None => (raw.as_str(), 0),
+    };
+    let (whole_s, frac_s) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if !whole_s.chars().all(|c| c.is_ascii_digit())
+        || !frac_s.chars().all(|c| c.is_ascii_digit())
+    {
+        bail!("invalid USD decimal representation");
+    }
+    let digits = format!("{}{}", whole_s, frac_s);
+    // Decimal point position relative to the digit string: whole_digits + exponent.
+    let point = whole_s.len() as i32 + exp10;
+    let digit_at = |idx: i32| -> char {
+        if idx < 0 || idx as usize >= digits.len() {
+            '0'
+        } else {
+            digits.as_bytes()[idx as usize] as char
+        }
+    };
+    let mut whole_digits = String::new();
+    if point > 0 {
+        for i in 0..point {
+            whole_digits.push(digit_at(i));
+        }
+    }
+    // Fractional digits at positions 0..6 after the decimal point.
+    let mut frac6 = String::new();
+    for k in 0..6 {
+        frac6.push(digit_at(point + k));
+    }
+    // Any nonzero digit beyond 6 fractional places (or an implicit trailing position) is a remainder.
+    let mut remainder_nonzero = false;
+    let first_tail = point + 6;
+    if first_tail < 0 {
+        // Decimal point is to the right of the digit string; implicit fractional digits are zero.
+        remainder_nonzero = false;
+    } else {
+        for idx in first_tail.max(0)..digits.len() as i32 {
+            if digits.as_bytes()[idx as usize] != b'0' {
+                remainder_nonzero = true;
+                break;
+            }
+        }
+    }
+    let whole: u128 = if whole_digits.is_empty() {
+        0
+    } else {
+        whole_digits
+            .parse()
+            .map_err(|_| anyhow!("invalid USD decimal representation"))?
+    };
+    let micro_part: u128 = frac6
         .parse()
         .map_err(|_| anyhow!("invalid USD decimal representation"))?;
-    let frac12: u128 = frac_s
-        .parse()
-        .map_err(|_| anyhow!("invalid USD decimal representation"))?;
-    let micro_part = frac12 / 1_000_000;
-    let remainder = frac12 % 1_000_000;
     let mut micros = whole
         .checked_mul(MICROS_PER_USD as u128)
         .and_then(|v| v.checked_add(micro_part))
         .ok_or_else(|| anyhow!("invalid USD amount: out of micro-USD range"))?;
-    if round_up && remainder > 0 {
+    if round_up && remainder_nonzero {
         micros = micros.saturating_add(1);
     }
     if micros == 0 || micros > (u64::MAX / 2) as u128 {
@@ -904,22 +952,38 @@ impl CostBudget {
             inner: self.inner.clone(),
             allocated_micros: available,
             settled: false,
+            dispatched: false,
         })
     }
 }
 
 /// RAII allocation of the remaining local cap to one remote delegated request. The caller sends
 /// `allocated_micros / 1e6` as `max_cost_usd`; `settle` records the remote-reported actual spend
-/// and truncation status, while Drop releases the allocation if the call could not complete.
+/// and truncation status. Drop releases the allocation only if the remote request was never
+/// dispatched; once dispatched, a dropped/cancelled future keeps the unresolved reservation frozen.
 pub struct RemoteAllowance {
     inner: Arc<BudgetInner>,
     allocated_micros: u64,
     settled: bool,
+    dispatched: bool,
 }
 
 impl RemoteAllowance {
     pub fn allocated_usd(&self) -> f64 {
         self.allocated_micros as f64 / MICROS_PER_USD as f64
+    }
+
+    /// Mark that the network request is about to be issued. From this point any drop or
+    /// cancellation freezes the unresolved reservation instead of releasing it for local fallback.
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
+    /// Keep the unresolved reservation frozen after a request may already have reached the
+    /// remote side (e.g. HTTP 502 / transport failure). It is never released back for local
+    /// fallback use because remote spend may still have occurred.
+    pub fn freeze(mut self) {
+        self.settled = true;
     }
 
     pub fn settle(
@@ -963,8 +1027,10 @@ impl Drop for RemoteAllowance {
         if self.settled {
             return;
         }
-        if let Ok(mut st) = self.inner.state.lock() {
-            st.reserved_micros = st.reserved_micros.saturating_sub(self.allocated_micros);
+        if !self.dispatched {
+            if let Ok(mut st) = self.inner.state.lock() {
+                st.reserved_micros = st.reserved_micros.saturating_sub(self.allocated_micros);
+            }
         }
         self.settled = true;
     }
