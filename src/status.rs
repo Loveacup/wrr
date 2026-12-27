@@ -193,6 +193,13 @@ fn is_provider_configured(
         "brave" => secrets.has_fast(&["BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"]),
         "tavily" => secrets.has_fast(&["TAVILY_API_KEY"]),
         "bocha" => secrets.has_fast(&["BOCHA_API_KEY"]),
+        "linkup" => secrets.has_fast(&["LINKUP_API_KEY"]),
+        "serper" => secrets.has_fast(&["SERPER_API_KEY"]),
+        "valyu" => secrets.has_fast(&[
+            "VALYU_API_KEY_WORK",
+            "VALYU_API_KEY_PERSONAL",
+            "VALYU_API_KEY",
+        ]),
         "github" | "packages" | "openalex" | "arxiv" | "academic" | "x_public"
         | "bilibili_public" | "raw_md" | "html_parser" => true,
         "webxtract" => wx_ready,
@@ -206,6 +213,7 @@ fn is_provider_configured(
         }
         "opencli" => resolve_binary("opencli").is_some(),
         "opencli:weixin" => profile.allows_opencli_weixin() && resolve_binary("opencli").is_some(),
+        s if s.starts_with("opencli:") => resolve_binary("opencli").is_some(),
         "tikhub-wechat" => {
             resolve_binary("mcporter").is_some()
                 && crate::sources::mcporter::mcporter_catalog_has_server(
@@ -330,9 +338,18 @@ pub fn build_status_report(
         let qg = channels_state.config.provider_quota_group(&pid);
         let qkey = format!("@quota:{}", qg);
 
+        let academic_family = matches!(
+            pid.as_str(),
+            "openalex"
+                | "arxiv"
+                | "opencli:pubmed"
+                | "opencli:semanticscholar"
+                | "opencli:openreview"
+                | "opencli:hf"
+                | "valyu"
+        );
         let prof_disabled = is_source_disabled_in(&disabled_profile, &pid)
-            || (matches!(pid.as_str(), "openalex" | "arxiv")
-                && is_source_disabled_in(&disabled_profile, "academic"))
+            || (academic_family && is_source_disabled_in(&disabled_profile, "academic"))
             || (pid == "opencli:weixin" && !profile.allows_opencli_weixin());
         let ch_disabled = channels_state.config.is_provider_disabled(&pid);
         let configured = is_provider_configured(&pid, profile, secrets, &bridge_ids, wx_ready, channels_state);

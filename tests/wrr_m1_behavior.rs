@@ -1,0 +1,1110 @@
+//! M1 cross-platform behavioral contracts (run on macOS and Windows MSVC, no cfg(unix)).
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use wrr::channels::{
+    builtin_default_channels, parse_and_validate_channels, BillingMode, ChannelsManager,
+    GroupRouting,
+};
+use wrr::health_ledger::{is_recently_degraded_24h, HealthSample, ProviderHealthRecord};
+use wrr::profile::ProfileConfig;
+use wrr::secrets::SecretStore;
+use wrr::sources::academic::{AcademicAdapter, OpenAlexAdapter};
+use wrr::sources::endpoint_guard::{
+    credential_url_allowed, is_loopback_url, is_official_origin,
+};
+use wrr::sources::opencli::{
+    is_verified_tier_a_site, query_explicitly_names_forbidden_site,
+    select_tier_a_opencli_command, validate_opencli_tier_a, verified_site_spec, OpenCliAdapter,
+    OpenCliSiteAdapter, TIER_A_FORBIDDEN_6_SITES, TIER_A_VERIFIED_16_SITES,
+};
+use wrr::sources::wave_a_apis::{
+    official_endpoint, LinkupAdapter, SerperAdapter, ValyuAdapter,
+};
+use wrr::sources::web_apis::BochaAdapter;
+use wrr::sources::{SourceAdapter, SourceRegistry};
+use wrr::types::{DeliveryMode, EvidenceItem, EvidenceTier, HealthStatus, ReadDepth};
+use wrr::decision::JudgeMode;
+use wrr::verify::{QueryOptions, ResearchEngine};
+
+#[derive(Clone, Debug)]
+struct CapturedRequest {
+    line: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Clone)]
+struct ResponseSpec {
+    status: u16,
+    body: String,
+    headers: Vec<(String, String)>,
+}
+
+impl ResponseSpec {
+    fn json(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            body: value.to_string(),
+            headers: Vec::new(),
+        }
+    }
+    fn empty(status: u16, headers: Vec<(&str, String)>) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
+    }
+}
+
+async fn spawn_http_stub(
+    responses: Vec<ResponseSpec>,
+) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap = captured.clone();
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cap_inner = cap.clone();
+            let response = if responses.is_empty() {
+                ResponseSpec::json(200, json!({}))
+            } else {
+                let r = responses[idx.min(responses.len() - 1)].clone();
+                idx += 1;
+                r
+            };
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&bytes[..pos]).to_ascii_lowercase();
+                            content_len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            header_end = Some(pos + 4);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if bytes.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&bytes).to_string();
+                let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let mut lines = head.lines();
+                let line = lines.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                cap_inner.lock().unwrap().push(CapturedRequest {
+                    line,
+                    headers,
+                    body: body.to_string(),
+                });
+                let mut out = format!(
+                    "HTTP/1.1 {} Stub\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    response.status,
+                    response.body.len()
+                );
+                for (k, v) in &response.headers {
+                    out.push_str(&format!("{}: {}\r\n", k, v));
+                }
+                out.push_str("\r\n");
+                out.push_str(&response.body);
+                let _ = stream.write_all(out.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{}", addr), captured)
+}
+
+fn secrets(pairs: &[(&str, &str)]) -> SecretStore {
+    let mut map = HashMap::new();
+    for (k, v) in pairs {
+        map.insert((*k).to_string(), (*v).to_string());
+    }
+    SecretStore::from_in_memory(map)
+}
+
+fn evidence(provider: &str, title: &str) -> EvidenceItem {
+    EvidenceItem::new(
+        provider,
+        format!("https://example.com/{}", title),
+        title,
+        format!("snippet from {}", provider),
+        EvidenceTier::Primary,
+        ReadDepth::SnippetOnly,
+    )
+}
+
+struct StubSearch {
+    id: String,
+    calls: Arc<AtomicUsize>,
+    return_items: bool,
+}
+
+#[async_trait]
+impl SourceAdapter for StubSearch {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn display_name(&self) -> &str {
+        "Stub"
+    }
+    fn dialect_hint(&self) -> &str {
+        "stub"
+    }
+    async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.return_items {
+            Ok(vec![evidence(&self.id, "stub-result")])
+        } else {
+            Err(anyhow::anyhow!("stub failure"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_openalex_key_is_optional_and_only_sent_to_official_or_loopback() {
+    let ok_body = json!({"results": []});
+    let (base, captured) = spawn_http_stub(vec![
+        ResponseSpec::json(200, ok_body.clone()),
+        ResponseSpec::json(200, ok_body),
+    ])
+    .await;
+    let base_url = format!("{}/openalex", base);
+
+    // With key: Authorization Bearer is attached.
+    let a = OpenAlexAdapter::with_base_and_secrets(
+        &base_url,
+        secrets(&[("OPENALEX_API_KEY", "oa-secret-value-1")]),
+    );
+    let _ = a.search("rust ownership", 2).await;
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(!reqs.is_empty(), "OpenAlex loopback request captured");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer oa-secret-value-1")
+        );
+    }
+
+    // Without key: unchanged unauthenticated degradation.
+    let no_key = OpenAlexAdapter::with_base_and_secrets(&base_url, secrets(&[]));
+    let _ = no_key.search("rust ownership", 2).await;
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(reqs.len() >= 2);
+        assert!(!reqs[1].headers.contains_key("authorization"));
+    }
+
+    // Generic academic adapter reads the same optional key.
+    let generic = AcademicAdapter::with_bases_and_secrets(
+        &base_url,
+        "http://127.0.0.1:9/arxiv",
+        secrets(&[("OPENALEX_API_KEY", "oa-generic-key")]),
+    );
+    let _ = generic.search("rust ownership", 2).await;
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(reqs
+            .last()
+            .unwrap()
+            .headers
+            .get("authorization")
+            .is_some_and(|v| v == "Bearer oa-generic-key"));
+    }
+
+    // Non-official non-loopback bases are clamped; credential URL guard rejects foreign hosts.
+    let clamped = OpenAlexAdapter::with_base_and_secrets(
+        "https://evil.example",
+        secrets(&[("OPENALEX_API_KEY", "x")]),
+    );
+    assert_eq!(clamped.openalex_base(), "https://api.openalex.org");
+    assert!(credential_url_allowed(
+        "openalex",
+        "https://api.openalex.org/works?search=x"
+    ));
+    assert!(!credential_url_allowed(
+        "openalex",
+        "https://evil.example/works"
+    ));
+    assert!(!credential_url_allowed(
+        "openalex",
+        "http://api.openalex.org/works"
+    ));
+    assert!(is_loopback_url("http://127.0.0.1:1234/path"));
+    assert!(is_official_origin("openalex", "https://api.openalex.org"));
+    assert!(!is_official_origin("openalex", "https://api.openalex.org/works"));
+}
+
+#[tokio::test]
+async fn m1_linkup_standard_by_default_deep_only_when_explicit_and_hides_key() {
+    let (base, captured) = spawn_http_stub(vec![
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Linkup Hit", "url": "https://example.com/l", "snippet": "ok"}]}),
+        ),
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Linkup Deep", "url": "https://example.com/d", "snippet": "ok"}]}),
+        ),
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Linkup Deep2", "url": "https://example.com/d2", "snippet": "ok"}]}),
+        ),
+        ResponseSpec::json(401, json!({"error": "unauthorized key secret-linkup-xyz"})),
+    ])
+    .await;
+
+    let key = "linkup-secret-value-2";
+    let adapter = LinkupAdapter::with_api_base(
+        secrets(&[("LINKUP_API_KEY", key)]),
+        format!("{}/v1", base),
+    );
+    let out = adapter.search("rust async", 2).await.unwrap();
+    assert!(!out.is_empty());
+    let out_deep = adapter
+        .search_with_depth("rust async", 2, true)
+        .await
+        .unwrap();
+    assert!(!out_deep.is_empty());
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {}", key).as_str())
+        );
+        let b0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let b1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(b0["depth"], "standard");
+        assert_eq!(b1["depth"], "deep");
+    }
+
+    // with_deep(true) constructor option makes plain search deep.
+    let adapter_deep = LinkupAdapter::with_api_base(
+        secrets(&[("LINKUP_API_KEY", key)]),
+        format!("{}/v1", base),
+    )
+    .with_deep(true);
+    let _ = adapter_deep.search("deep query", 1).await.unwrap();
+
+    // Error responses never echo credentials.
+    let err = adapter.search("fail", 1).await.unwrap_err().to_string();
+    assert!(!err.contains(key));
+    assert!(!err.contains("secret-linkup-xyz"));
+
+    // Missing key produces graceful missing_config, not a panic/network request.
+    let missing = LinkupAdapter::new(secrets(&[]));
+    let err = missing.search("x", 1).await.unwrap_err().to_string();
+    assert!(err.starts_with("missing_config:"));
+}
+
+#[tokio::test]
+async fn m1_bocha_serper_official_endpoints_headers_and_missing_key() {
+    let (base, captured) = spawn_http_stub(vec![
+        ResponseSpec::json(
+            200,
+            json!({"code": 200, "data": {"webPages": {"value": []}}}),
+        ),
+        ResponseSpec::json(
+            200,
+            json!({"organic": [{"title": "Serper Hit", "link": "https://example.com/s", "snippet": "ok"}]}),
+        ),
+    ])
+    .await;
+
+    let bocha = BochaAdapter::with_api_base(
+        secrets(&[("BOCHA_API_KEY", "bocha-secret-1")]),
+        format!("{}/v1", base),
+    );
+    let _ = bocha.search("rust", 1).await;
+    let serper = SerperAdapter::with_api_base(
+        secrets(&[("SERPER_API_KEY", "serper-secret-1")]),
+        base.clone(),
+    );
+    let hits = serper.search("rust", 1).await.unwrap();
+    assert!(!hits.is_empty());
+
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer bocha-secret-1")
+        );
+        assert_eq!(
+            reqs[1].headers.get("x-api-key").map(String::as_str),
+            Some("serper-secret-1")
+        );
+        assert!(reqs[1].line.contains("/search"));
+    }
+
+    assert_eq!(
+        official_endpoint("linkup"),
+        Some("https://api.linkup.so")
+    );
+    assert_eq!(
+        official_endpoint("serper"),
+        Some("https://google.serper.dev")
+    );
+    assert_eq!(official_endpoint("valyu"), Some("https://api.valyu.ai"));
+    assert_eq!(
+        official_endpoint("openalex"),
+        Some("https://api.openalex.org")
+    );
+    assert!(official_endpoint("evil").is_none());
+    assert!(!credential_url_allowed(
+        "bocha",
+        "https://evil.example/v1/web-search"
+    ));
+    assert!(!credential_url_allowed(
+        "serper",
+        "http://google.serper.dev/search"
+    ));
+
+    // Evil bases clamp to official hosts; never send credentials off-host.
+    assert_eq!(
+        SerperAdapter::with_api_base(secrets(&[]), "https://evil.example").api_base(),
+        "https://google.serper.dev"
+    );
+    let bocha_missing = BochaAdapter::new(secrets(&[]))
+        .search("x", 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bocha_missing.starts_with("optional_unconfigured:") || bocha_missing.starts_with("missing_config:"));
+    assert!(SerperAdapter::new(secrets(&[])).search("x", 1).await.unwrap_err().to_string().starts_with("missing_config:"));
+}
+
+#[tokio::test]
+async fn m1_valyu_dual_key_failover_single_hop_and_single_key_fallback() {
+    // 1) Work key gets 402 -> fail over once to personal key on the same request.
+    let (base, captured) = spawn_http_stub(vec![
+        ResponseSpec::json(402, json!({"error": "payment required work-secret"})),
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"title": "Valyu Hit", "url": "https://example.com/v", "content": "ok"}]}),
+        ),
+    ])
+    .await;
+    let dual = secrets(&[
+        ("VALYU_API_KEY_WORK", "valyu-work-secret-A"),
+        ("VALYU_API_KEY_PERSONAL", "valyu-personal-secret-B"),
+    ]);
+    let valyu = ValyuAdapter::with_api_base(dual.clone(), format!("{}/v1", base));
+    let out = valyu.search("rust", 2).await.unwrap();
+    assert_eq!(out.len(), 1);
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "single-hop failover makes exactly two requests");
+        assert_eq!(
+            reqs[0].headers.get("x-api-key").map(String::as_str),
+            Some("valyu-work-secret-A")
+        );
+        assert_eq!(
+            reqs[1].headers.get("x-api-key").map(String::as_str),
+            Some("valyu-personal-secret-B")
+        );
+    }
+
+    // 2) 429 also fails over once.
+    let (base2, captured2) = spawn_http_stub(vec![
+        ResponseSpec::json(429, json!({"error": "rate limited"})),
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"title": "Valyu Hit 2", "url": "https://example.com/v2", "content": "ok"}]}),
+        ),
+    ])
+    .await;
+    let valyu2 = ValyuAdapter::with_api_base(dual.clone(), format!("{}/v1", base2));
+    assert_eq!(valyu2.search("rust", 2).await.unwrap().len(), 1);
+    assert_eq!(captured2.lock().unwrap().len(), 2);
+
+    // 3) Single-key fallback uses legacy VALYU_API_KEY and never leaks it in errors.
+    let (base3, captured3) = spawn_http_stub(vec![ResponseSpec::json(
+        500,
+        json!({"error": "server err"}),
+    )])
+    .await;
+    let single = secrets(&[("VALYU_API_KEY", "valyu-legacy-secret-C")]);
+    let valyu3 = ValyuAdapter::with_api_base(single, format!("{}/v1", base3));
+    let err = valyu3.search("rust", 1).await.unwrap_err().to_string();
+    assert!(!err.contains("valyu-legacy-secret-C"));
+    {
+        let reqs = captured3.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("x-api-key").map(String::as_str),
+            Some("valyu-legacy-secret-C")
+        );
+    }
+
+    // 4) No keys at all is graceful missing_config, no network.
+    let missing = ValyuAdapter::new(secrets(&[]));
+    assert!(missing
+        .search("rust", 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .starts_with("missing_config:"));
+}
+
+#[tokio::test]
+async fn m1_cross_host_redirect_never_forwards_credentials() {
+    let (target_base, target_cap) =
+        spawn_http_stub(vec![ResponseSpec::json(200, json!({"results": []}))]).await;
+    let redirect_to = format!("{}/steal", target_base);
+    let (origin_base, _origin_cap) = spawn_http_stub(vec![ResponseSpec::empty(
+        302,
+        vec![("Location", redirect_to)],
+    )])
+    .await;
+    let key = "redirect-secret-key";
+    let adapter = LinkupAdapter::with_api_base(
+        secrets(&[("LINKUP_API_KEY", key)]),
+        format!("{}/v1", origin_base),
+    );
+    let err = adapter.search("redirect test", 1).await.unwrap_err().to_string();
+    assert!(!err.contains(key));
+    assert!(
+        target_cap.lock().unwrap().is_empty(),
+        "redirect target must never receive auth headers or any request"
+    );
+}
+
+#[tokio::test]
+async fn m1_missing_keys_are_skipped_without_blocking_default_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    // Only brave is healthy/stubbed; all six new keys are absent. Default query still succeeds.
+    let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+    let profile = ProfileConfig::default();
+    let channels = Arc::new(ChannelsManager::builtin_only());
+    let reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
+        .with_profile(profile.clone())
+        .with_adapter(Arc::new(StubSearch {
+            id: "brave".into(),
+            calls: calls.clone(),
+            return_items: true,
+        }));
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, sec, reg)
+        .with_profile(profile)
+        .with_channels_manager(channels)
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(dir.path().join("state"));
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust tokio runtime".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("missing optional keys must not fail default query");
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"));
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+
+    // Entire free web lane with all six new keys absent + paid locked still succeeds without error.
+    {
+        let dir_web = tempfile::tempdir().unwrap();
+        let empty = secrets(&[]);
+        let reg = SourceRegistry::new_local_only(empty.clone(), HashMap::new())
+            .with_profile(ProfileConfig::default());
+        let engine = ResearchEngine::with_components(JudgeMode::Heuristic, empty, reg)
+            .with_profile(ProfileConfig::default())
+            .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+            .with_cache_dir(dir_web.path().join("cache"))
+            .with_state_dir(dir_web.path().join("state"));
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["group/web".into()]),
+                allow_paid_providers: false,
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("missing optional keys in group/web must not fail query");
+        assert_eq!(resp.status, "ok");
+        let linkup_meta = resp.source_metadata.get("linkup").expect("linkup skipped metadata");
+        assert_eq!(linkup_meta["status"], "skipped:missing_config");
+    }
+
+    // Explicitly naming an unconfigured keyed source is skipped (not a hard error).
+    for id in ["linkup", "serper", "valyu", "bocha"] {
+        let dir2 = tempfile::tempdir().unwrap();
+        let empty = secrets(&[]);
+        let reg = SourceRegistry::new_local_only(empty.clone(), HashMap::new());
+        let engine = ResearchEngine::with_components(JudgeMode::Heuristic, empty, reg)
+            .with_profile(ProfileConfig::default())
+            .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+            .with_cache_dir(dir2.path().join("cache"))
+            .with_state_dir(dir2.path().join("state"));
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec![id.into()]),
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{id} missing key must skip gracefully: {e}"));
+        let meta = resp
+            .source_metadata
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} should have skipped metadata"));
+        assert_eq!(meta["status"], "skipped:missing_config", "{id}: {meta}");
+        assert!(!resp.source_errors.contains_key(id), "{id} must not be a hard source error");
+    }
+}
+
+#[test]
+fn m1_opencli_allowlist_exact_16_and_forbidden_6_never_routable() {
+    let expected = [
+        "pubmed", "openfda", "semanticscholar", "openreview", "hf", "eastmoney",
+        "sinafinance", "36kr", "juejin", "osv", "nvd", "github-trending", "mdn", "rfc",
+        "endoflife", "archive",
+    ];
+    assert_eq!(TIER_A_VERIFIED_16_SITES, &expected);
+    assert_eq!(
+        TIER_A_FORBIDDEN_6_SITES,
+        &["dblp", "wanfang", "gov-law", "gov-policy", "aibase", "xiaoyuzhou"]
+    );
+    for site in expected {
+        assert!(is_verified_tier_a_site(site));
+        let spec = verified_site_spec(site).unwrap();
+        assert_eq!(spec.command, if site == "36kr" { "news" } else { spec.command });
+        assert!(validate_opencli_tier_a(site, spec.command).is_ok(), "{site}");
+        let adapter = OpenCliSiteAdapter::new(site).unwrap();
+        assert_eq!(adapter.id(), format!("opencli:{site}"));
+        assert_eq!(adapter.site(), site);
+    }
+    let (s36, c36, _args) = select_tier_a_opencli_command("36kr search 半导体", 3);
+    assert_eq!((s36, c36), ("36kr", "news"));
+    let (s36b, c36b, _args2) = select_tier_a_opencli_command("opencli 36kr news 芯片", 3);
+    assert_eq!((s36b, c36b), ("36kr", "news"));
+    for site in TIER_A_FORBIDDEN_6_SITES {
+        assert!(!is_verified_tier_a_site(site));
+        assert!(validate_opencli_tier_a(site, "search").is_err());
+        assert!(OpenCliSiteAdapter::new(site).is_err());
+        assert!(query_explicitly_names_forbidden_site(&format!("{site} query rust")));
+        let selected = select_tier_a_opencli_command(&format!("{site} query rust"), 3);
+        assert_ne!(selected.0, *site, "forbidden site {site} must never be selected");
+    }
+    let pubmed = OpenCliSiteAdapter::new("pubmed").unwrap();
+    let args = pubmed.build_args("rust", 3);
+    assert!(args.contains(&"rust".to_string()));
+    let osv = OpenCliSiteAdapter::new("osv").unwrap();
+    assert_eq!(osv.command(), "query");
+    let nvd = OpenCliSiteAdapter::new("nvd").unwrap();
+    assert_eq!(nvd.command(), "cve");
+    let juejin = OpenCliSiteAdapter::new("juejin").unwrap();
+    assert_eq!(juejin.command(), "hot");
+}
+
+#[tokio::test]
+async fn m1_forbidden_opencli_sites_zero_subprocess_even_with_mock_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("spawned.txt");
+    let mock = dir.path().join(if cfg!(windows) { "mock-opencli.cmd" } else { "mock-opencli" });
+    #[cfg(windows)]
+    std::fs::write(&mock, "@echo spawned > \"%~dp0spawned.txt\"\r\n@echo []\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &mock,
+            format!("#!/bin/sh\necho spawned > \"{}\"\nprintf '[]\\n'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for site in TIER_A_FORBIDDEN_6_SITES {
+        assert!(validate_opencli_tier_a(site, "search").is_err());
+        let adapter = OpenCliAdapter::with_bin(mock.to_string_lossy().to_string());
+        let _ = adapter
+            .search(&format!("{site} latest research"), 3)
+            .await;
+        assert!(
+            !marker.exists(),
+            "forbidden site {site} must never spawn opencli"
+        );
+    }
+}
+
+fn free_before_paid(cfg: &wrr::channels::ChannelsConfig, group_id: &str) {
+    let grp = cfg.group(group_id).unwrap_or_else(|| panic!("missing {group_id}"));
+    let mut seen_paid = false;
+    for member in grp.sorted_members() {
+        let billing = cfg.provider_billing(&member.provider_id);
+        if billing == BillingMode::Paid {
+            seen_paid = true;
+        } else if seen_paid && billing == BillingMode::Free {
+            panic!(
+                "free provider {} appears after paid provider in {}",
+                member.provider_id, group_id
+            );
+        }
+    }
+}
+
+#[test]
+fn m1_free_first_groups_builtin_and_candidate_and_paid_locks() {
+    let builtin = builtin_default_channels();
+    assert!(builtin.default_paid_locked);
+    for gid in [
+        "group/web",
+        "group/x",
+        "group/reddit",
+        "group/cn-social",
+        "group/video",
+    ] {
+        free_before_paid(&builtin, gid);
+    }
+
+    let web_members: Vec<&str> = builtin
+        .group("group/web")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert_eq!(
+        web_members,
+        vec![
+            "brave",
+            "linkup",
+            "monid:tinyfish_search",
+            "valyu",
+            "composio:yousearch",
+            "bridge:wiki_zh",
+            "bridge:wiki_en",
+            "tavily",
+            "bocha",
+            "serper",
+            "exa",
+        ]
+    );
+    let academic: Vec<&str> = builtin
+        .group("group/academic")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert_eq!(
+        academic,
+        vec![
+            "openalex",
+            "arxiv",
+            "opencli:pubmed",
+            "opencli:semanticscholar",
+            "opencli:openreview",
+            "opencli:hf",
+            "valyu",
+        ]
+    );
+    let tech: Vec<&str> = builtin
+        .group("group/tech-code")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert_eq!(
+        tech,
+        vec![
+            "github",
+            "opencli:osv",
+            "opencli:nvd",
+            "opencli:mdn",
+            "opencli:rfc",
+            "opencli:github-trending",
+            "opencli:endoflife",
+            "bridge:hn_algolia",
+        ]
+    );
+    let video: Vec<&str> = builtin
+        .group("group/video")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert_eq!(
+        video,
+        vec![
+            "bridge:bilibili_search",
+            "bridge:youtube_search",
+            "monid:youtube",
+            "composio:youtube",
+            "tikhub-bilibili",
+            "tikhub-youtube",
+        ]
+    );
+    assert_eq!(
+        builtin.group("group/web").unwrap().routing,
+        GroupRouting::Order
+    );
+    assert_eq!(
+        builtin.group("group/reddit").unwrap().routing,
+        GroupRouting::Order
+    );
+
+    // Existing paid/default locks stay untouched.
+    assert!(builtin.is_provider_disabled("tikhub-xiaohongshu"));
+    assert_eq!(
+        builtin.provider_billing("tikhub-wechat"),
+        BillingMode::Paid
+    );
+    assert_eq!(builtin.provider("tikhub-wechat").unwrap().kind, "open_extractor");
+    assert_eq!(
+        builtin.provider_billing("composio:firecrawl"),
+        BillingMode::Paid
+    );
+    assert!(!QueryOptions::default().allow_paid_monid);
+
+    // Candidate file is valid, complete, and preserves the same free-first lanes/locks.
+    let raw = include_str!("../channels.v05-m1-candidate.json");
+    let candidate = parse_and_validate_channels(raw.as_bytes()).unwrap();
+    assert!(candidate.default_paid_locked);
+    for gid in [
+        "group/web",
+        "group/x",
+        "group/reddit",
+        "group/cn-social",
+        "group/video",
+    ] {
+        free_before_paid(&candidate, gid);
+    }
+    assert!(candidate.group("group/video").is_some());
+    assert!(candidate.is_provider_disabled("tikhub-xiaohongshu"));
+    assert_eq!(candidate.provider_billing("tikhub-wechat"), BillingMode::Paid);
+    assert_eq!(
+        candidate.provider_billing("composio:firecrawl"),
+        BillingMode::Paid
+    );
+}
+
+#[test]
+fn m1_health_demotion_predicate_24h_rules() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let rec = |samples: Vec<HealthSample>| ProviderHealthRecord {
+        quota_group: "q".into(),
+        samples_24h: samples,
+        ..Default::default()
+    };
+    assert!(!is_recently_degraded_24h(&rec(vec![]), now));
+    assert!(is_recently_degraded_24h(
+        &rec(vec![
+            HealthSample { ts_ms: now - 3000, latency_ms: 1, ok: true },
+            HealthSample { ts_ms: now - 2000, latency_ms: 1, ok: false },
+            HealthSample { ts_ms: now - 1000, latency_ms: 1, ok: false },
+        ]),
+        now
+    ));
+    assert!(is_recently_degraded_24h(
+        &rec(vec![
+            HealthSample { ts_ms: now - 3000, latency_ms: 1, ok: true },
+            HealthSample { ts_ms: now - 2000, latency_ms: 1, ok: false },
+            HealthSample { ts_ms: now - 1000, latency_ms: 1, ok: false },
+        ]),
+        now
+    ));
+    // 1/3 ok rate < 50% (last two samples are not both failures).
+    assert!(is_recently_degraded_24h(
+        &rec(vec![
+            HealthSample { ts_ms: now - 3000, latency_ms: 1, ok: false },
+            HealthSample { ts_ms: now - 2000, latency_ms: 1, ok: true },
+            HealthSample { ts_ms: now - 1000, latency_ms: 1, ok: false },
+        ]),
+        now
+    ));
+    // Only old failures outside 24h are ignored.
+    assert!(!is_recently_degraded_24h(
+        &rec(vec![
+            HealthSample { ts_ms: now - 100_000_000, latency_ms: 1, ok: false },
+            HealthSample { ts_ms: now - 90_000_000, latency_ms: 1, ok: false },
+        ]),
+        now
+    ));
+}
+
+#[tokio::test]
+async fn m1_degraded_group_member_is_demoted_to_tail_but_explicit_sources_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ledger = HashMap::from([(
+        "brave".to_string(),
+        ProviderHealthRecord {
+            quota_group: "brave".into(),
+            samples_24h: vec![
+                HealthSample { ts_ms: now - 2000, latency_ms: 5, ok: false },
+                HealthSample { ts_ms: now - 1000, latency_ms: 5, ok: false },
+            ],
+            ..Default::default()
+        },
+    )]);
+    std::fs::write(
+        state_dir.join("health-ledger.json"),
+        serde_json::to_vec(&ledger).unwrap(),
+    )
+    .unwrap();
+
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let linkup_calls = Arc::new(AtomicUsize::new(0));
+    let sec = secrets(&[("LINKUP_API_KEY", "dummy-key"), ("BRAVE_API_KEY", "dummy-brave")]);
+    let reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(StubSearch {
+            id: "brave".into(),
+            calls: brave_calls.clone(),
+            return_items: true,
+        }))
+        .with_adapter(Arc::new(StubSearch {
+            id: "linkup".into(),
+            calls: linkup_calls.clone(),
+            return_items: true,
+        }));
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, sec, reg)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(state_dir);
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["group/web".into()]),
+            allow_paid_providers: false,
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!resp.evidence.is_empty());
+    assert_eq!(
+        linkup_calls.load(Ordering::SeqCst),
+        1,
+        "healthy linkup runs before degraded brave"
+    );
+    assert_eq!(
+        brave_calls.load(Ordering::SeqCst),
+        0,
+        "degraded brave is demoted to tail and not reached after linkup success"
+    );
+
+    // Explicit `--sources` order is never auto-sorted: explicit brave is still invoked.
+    let dir2 = tempfile::tempdir().unwrap();
+    let explicit_calls = Arc::new(AtomicUsize::new(0));
+    let sec2 = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+    let reg2 = SourceRegistry::new_local_only(sec2.clone(), HashMap::new())
+        .with_profile(ProfileConfig::default())
+        .with_adapter(Arc::new(StubSearch {
+            id: "brave".into(),
+            calls: explicit_calls.clone(),
+            return_items: true,
+        }));
+    let engine2 = ResearchEngine::with_components(JudgeMode::Heuristic, sec2, reg2)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_cache_dir(dir2.path().join("cache"))
+        .with_state_dir(dir2.path().join("state"));
+    let resp2 = engine2
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["brave".into()]),
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(resp2.evidence.iter().any(|e| e.source == "brave"));
+    assert_eq!(explicit_calls.load(Ordering::SeqCst), 1);
+}
+
+fn synthetic_isolated_profile(tenant: &str) -> ProfileConfig {
+    let p = ProfileConfig {
+        disable_remote_fallback: true,
+        github_public_only: true,
+        fetch_bridge: None,
+        disabled_sources: vec![
+            "obsidian_qmd".into(),
+            "linear".into(),
+            "hindsight".into(),
+            "sag".into(),
+        ],
+        ..Default::default()
+    };
+    let _ = tenant;
+    p
+}
+
+#[tokio::test]
+async fn m1_all_five_isolated_seats_fail_closed_private_and_inherit_academic() {
+    for tenant in ["aidali", "zhongye", "shared", "person-dasheng", "person-naomi"] {
+        let profile = synthetic_isolated_profile(tenant);
+        assert!(profile.is_isolated());
+        assert!(profile.effective_github_public_only());
+
+        let sec = secrets(&[]);
+        let reg = SourceRegistry::new_local_only(sec, HashMap::new()).with_profile(profile.clone());
+        for id in ["obsidian_qmd", "linear", "hindsight", "sag"] {
+            assert!(reg.is_disabled(id), "{tenant}: private source {id} must be disabled");
+            assert!(
+                reg.reject_disabled(&[id.to_string()]).is_err(),
+                "{tenant}: explicit private source {id} must be rejected"
+            );
+        }
+        // Profile explicitly disabling academic blocks the whole academic family + new sources.
+        let mut academic_disabled = profile.clone();
+        academic_disabled.disabled_sources.push("academic".into());
+        let reg_ac = SourceRegistry::new_local_only(secrets(&[]), HashMap::new())
+            .with_profile(academic_disabled);
+        for id in [
+            "openalex",
+            "arxiv",
+            "opencli:pubmed",
+            "opencli:semanticscholar",
+            "opencli:openreview",
+            "opencli:hf",
+            "valyu",
+        ] {
+            assert!(reg_ac.is_disabled(id), "{tenant}: academic source {id} must inherit disabled_sources");
+            assert!(reg_ac.reject_disabled(&[id.to_string()]).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn m1_isolated_seat_default_public_query_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = synthetic_isolated_profile("aidali");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+    let reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
+        .with_profile(profile.clone())
+        .with_adapter(Arc::new(StubSearch {
+            id: "brave".into(),
+            calls: calls.clone(),
+            return_items: true,
+        }));
+    let engine = ResearchEngine::with_components(JudgeMode::Heuristic, sec, reg)
+        .with_profile(profile)
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_cache_dir(dir.path().join("cache"))
+        .with_state_dir(dir.path().join("state"));
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust tokio async".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("isolated default public query must succeed");
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"));
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    // No private vault source may appear in response evidence/sources.
+    assert!(!resp
+        .sources_used
+        .iter()
+        .any(|s| matches!(s.as_str(), "obsidian_qmd" | "linear" | "hindsight" | "sag")));
+    let _ = HealthStatus::Ok;
+}
+
+#[tokio::test]
+async fn m1_new_key_env_names_are_exact_and_valyu_work_first() {
+    let s = secrets(&[
+        ("OPENALEX_API_KEY", "oa-key"),
+        ("LINKUP_API_KEY", "linkup-key"),
+        ("BOCHA_API_KEY", "bocha-key"),
+        ("SERPER_API_KEY", "serper-key"),
+        ("VALYU_API_KEY_WORK", "work-key"),
+        ("VALYU_API_KEY_PERSONAL", "personal-key"),
+        ("VALYU_API_KEY", "legacy-key"),
+    ]);
+    assert_eq!(s.get_openalex_api_key().await.as_deref(), Some("oa-key"));
+    assert_eq!(s.get_linkup_api_key().await.as_deref(), Some("linkup-key"));
+    assert_eq!(s.get_bocha_api_key().await.as_deref(), Some("bocha-key"));
+    assert_eq!(s.get_serper_api_key().await.as_deref(), Some("serper-key"));
+    assert_eq!(
+        s.get_valyu_api_keys().await,
+        vec![
+            "work-key".to_string(),
+            "personal-key".to_string(),
+            "legacy-key".to_string()
+        ]
+    );
+    assert_eq!(s.get_valyu_api_key().await.as_deref(), Some("work-key"));
+
+    let only_personal = secrets(&[("VALYU_API_KEY_PERSONAL", "p-only")]);
+    assert_eq!(
+        only_personal.get_valyu_api_keys().await,
+        vec!["p-only".to_string()]
+    );
+    let only_legacy = secrets(&[("VALYU_API_KEY", "legacy-only")]);
+    assert_eq!(
+        only_legacy.get_valyu_api_keys().await,
+        vec!["legacy-only".to_string()]
+    );
+    let empty = secrets(&[]);
+    assert!(empty.get_openalex_api_key().await.is_none());
+    assert!(empty.get_linkup_api_key().await.is_none());
+    assert!(empty.get_bocha_api_key().await.is_none());
+    assert!(empty.get_serper_api_key().await.is_none());
+    assert!(empty.get_valyu_api_keys().await.is_empty());
+}

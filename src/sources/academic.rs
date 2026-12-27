@@ -1,4 +1,6 @@
+use super::endpoint_guard::{no_redirect_client, openalex_credential_url_allowed, resolve_loopback_or_official};
 use super::{slice_lines, SourceAdapter};
+use crate::secrets::SecretStore;
 use crate::telemetry::record_operation;
 use crate::types::{
     canonicalize_locator, normalize_partial_timestamp, now_rfc3339, EvidenceItem, EvidenceTier,
@@ -31,6 +33,7 @@ pub struct CitationEdge {
 
 pub struct AcademicAdapter {
     client: reqwest::Client,
+    secrets: SecretStore,
     openalex_base: String,
     arxiv_base: String,
 }
@@ -40,17 +43,60 @@ impl AcademicAdapter {
         Self::with_bases("https://api.openalex.org", "https://export.arxiv.org")
     }
 
+    pub fn with_secrets(secrets: SecretStore) -> Self {
+        Self::with_bases_and_secrets("https://api.openalex.org", "https://export.arxiv.org", secrets)
+    }
+
+    pub fn new_with_secrets(secrets: SecretStore) -> Self {
+        Self::with_secrets(secrets)
+    }
+
+    pub fn openalex_base(&self) -> &str {
+        &self.openalex_base
+    }
+
     pub fn with_bases(openalex_base: impl Into<String>, arxiv_base: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(18))
-            .user_agent("wrr-next/0.4 (mailto:research@local)")
-            .build()
-            .unwrap_or_default();
+        Self::with_bases_and_secrets(
+            openalex_base,
+            arxiv_base,
+            SecretStore::from_in_memory(std::collections::HashMap::new()),
+        )
+    }
+
+    pub fn with_bases_and_secrets(
+        openalex_base: impl Into<String>,
+        arxiv_base: impl Into<String>,
+        secrets: SecretStore,
+    ) -> Self {
+        let client = no_redirect_client(18);
+        let openalex_base = resolve_loopback_or_official(
+            "openalex",
+            &openalex_base.into(),
+            "https://api.openalex.org",
+        );
+        let arxiv_raw = arxiv_base.into();
+        let arxiv_base = if super::endpoint_guard::is_loopback_url(&arxiv_raw) {
+            arxiv_raw.trim_end_matches('/').to_string()
+        } else {
+            "https://export.arxiv.org".to_string()
+        };
         Self {
             client,
-            openalex_base: openalex_base.into().trim_end_matches('/').to_string(),
-            arxiv_base: arxiv_base.into().trim_end_matches('/').to_string(),
+            secrets,
+            openalex_base,
+            arxiv_base,
         }
+    }
+
+    /// Sends OpenAlex credentials only to the official OpenAlex origin (or a loopback test stub).
+    async fn openalex_get(&self, url: &str) -> Result<reqwest::Response> {
+        let mut req = self.client.get(url);
+        if openalex_credential_url_allowed(url) {
+            if let Some(key) = self.secrets.get_openalex_api_key().await {
+                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key));
+            }
+        }
+        Ok(req.send().await?)
     }
 
     pub fn detect_doi(text: &str) -> Option<String> {
@@ -242,7 +288,7 @@ impl AcademicAdapter {
             openalex_short_id
         );
         let t0 = Instant::now();
-        let Ok(resp) = self.client.get(&url).send().await else {
+        let Ok(resp) = self.openalex_get(&url).await else {
             return Vec::new();
         };
         if resp.status().as_u16() == 429 {
@@ -311,7 +357,7 @@ impl AcademicAdapter {
         let t0 = Instant::now();
         let mut resp = None;
         for attempt in 0..=OPENALEX_MAX_429_RETRIES {
-            let candidate = self.client.get(&url).send().await?;
+            let candidate = self.openalex_get(&url).await?;
             if candidate.status().as_u16() != 429 || attempt == OPENALEX_MAX_429_RETRIES {
                 resp = Some(candidate);
                 break;
@@ -375,7 +421,7 @@ impl AcademicAdapter {
         let t0 = Instant::now();
         let mut resp = None;
         for attempt in 0..=OPENALEX_MAX_429_RETRIES {
-            let candidate = self.client.get(&url).send().await?;
+            let candidate = self.openalex_get(&url).await?;
             if candidate.status().as_u16() != 429 || attempt == OPENALEX_MAX_429_RETRIES {
                 resp = Some(candidate);
                 break;
@@ -689,7 +735,7 @@ impl AcademicAdapter {
             self.openalex_base,
             filter
         );
-        let Ok(resp) = self.client.get(&url).send().await else {
+        let Ok(resp) = self.openalex_get(&url).await else {
             return ref_urls
                 .iter()
                 .take(5)
@@ -986,10 +1032,49 @@ impl OpenAlexAdapter {
         }
     }
 
+    pub fn with_secrets(secrets: SecretStore) -> Self {
+        Self {
+            inner: AcademicAdapter::with_secrets(secrets),
+        }
+    }
+
+    pub fn new_with_secrets(secrets: SecretStore) -> Self {
+        Self::with_secrets(secrets)
+    }
+
     pub fn with_base(openalex_base: impl Into<String>) -> Self {
         Self {
             inner: AcademicAdapter::with_bases(openalex_base, "https://export.arxiv.org"),
         }
+    }
+
+    pub fn with_base_and_secrets(
+        openalex_base: impl Into<String>,
+        secrets: SecretStore,
+    ) -> Self {
+        Self {
+            inner: AcademicAdapter::with_bases_and_secrets(
+                openalex_base,
+                "https://export.arxiv.org",
+                secrets,
+            ),
+        }
+    }
+
+    pub fn openalex_base(&self) -> &str {
+        self.inner.openalex_base()
+    }
+
+    pub(crate) async fn openalex_request_header(&self) -> Option<(&'static str, String)> {
+        let url = self.inner.openalex_base();
+        if !openalex_credential_url_allowed(url) {
+            return None;
+        }
+        self.inner
+            .secrets
+            .get_openalex_api_key()
+            .await
+            .map(|key| ("Authorization", format!("Bearer {}", key)))
     }
 }
 
@@ -1013,6 +1098,10 @@ impl SourceAdapter for OpenAlexAdapter {
             it.source = "openalex".to_string();
         }
         Ok(items)
+    }
+
+    async fn credential_header(&self) -> Option<(&'static str, String)> {
+        self.openalex_request_header().await
     }
 
     async fn open(

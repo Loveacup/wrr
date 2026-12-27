@@ -797,6 +797,78 @@ impl SecretStore {
         self.get_op_ref_for_names(&names).await.ok()
     }
 
+    /// Optional OpenAlex API key (legacy unauthenticated polite-pool behavior when absent).
+    pub async fn get_openalex_api_key(&self) -> Option<String> {
+        let names = ["OPENALEX_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let t = k.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub async fn get_linkup_api_key(&self) -> Option<String> {
+        let names = ["LINKUP_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let t = k.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub async fn get_serper_api_key(&self) -> Option<String> {
+        let names = ["SERPER_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let t = k.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Valyu key pool in failover order: work, personal, then legacy single-key fallback.
+    pub async fn get_valyu_api_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for names in [
+            &["VALYU_API_KEY_WORK"][..],
+            &["VALYU_API_KEY_PERSONAL"][..],
+            &["VALYU_API_KEY"][..],
+        ] {
+            let mut found = self.get_env_or_sops(names).await;
+            if found.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                found = self.get_op_ref_for_names(names).await.ok();
+            }
+            if let Some(k) = found {
+                let t = k.trim().to_string();
+                if !t.is_empty() && !keys.contains(&t) {
+                    keys.push(t);
+                }
+            }
+        }
+        keys
+    }
+
+    pub async fn get_valyu_api_key(&self) -> Option<String> {
+        self.get_valyu_api_keys().await.into_iter().next()
+    }
+
     pub async fn get_xai_api_key(&self) -> Option<String> {
         let names = ["XAI_API_KEY"];
         if let Some(k) = self.get_env_or_sops(&names).await {

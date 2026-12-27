@@ -1,4 +1,5 @@
 use super::SourceAdapter;
+use super::endpoint_guard::{credential_url_allowed, no_redirect_client, resolve_credential_base};
 use crate::secrets::SecretStore;
 use crate::types::{
     normalize_partial_timestamp, EvidenceItem, EvidenceTier, ReadDepth,
@@ -10,6 +11,16 @@ use serde_json::{json, Value};
 pub const DEFAULT_TAVILY_API_BASE: &str = "https://api.tavily.com";
 pub const DEFAULT_BRAVE_API_BASE: &str = "https://api.search.brave.com";
 pub const DEFAULT_BOCHA_API_BASE: &str = "https://api.bochaai.com";
+
+/// Hard-coded official production base for credential-bearing web search providers.
+pub fn official_endpoint(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "tavily" => Some(DEFAULT_TAVILY_API_BASE),
+        "brave" => Some(DEFAULT_BRAVE_API_BASE),
+        "bocha" => Some(DEFAULT_BOCHA_API_BASE),
+        _ => None,
+    }
+}
 
 fn is_quota_exhausted_response(status: u16, body: &str) -> bool {
     if matches!(status, 402 | 432) {
@@ -43,15 +54,12 @@ impl TavilyAdapter {
     }
 
     pub fn with_api_base(secrets: SecretStore, api_base: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default();
+        let api_base = resolve_credential_base("tavily", &api_base.into(), DEFAULT_TAVILY_API_BASE);
+        let client = no_redirect_client(20);
         Self {
             secrets,
             client,
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
         }
     }
 
@@ -140,6 +148,9 @@ impl SourceAdapter for TavilyAdapter {
             .await
             .ok_or_else(|| anyhow!("missing_config: TAVILY_API_KEY not configured"))?;
         let url = format!("{}/search", self.api_base);
+        if !credential_url_allowed("tavily", &url) {
+            return Err(anyhow!("tavily_endpoint_rejected"));
+        }
         let payload = json!({
             "query": query,
             "max_results": max_results.clamp(1, 10),
@@ -179,15 +190,12 @@ impl BraveAdapter {
     }
 
     pub fn with_api_base(secrets: SecretStore, api_base: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default();
+        let api_base = resolve_credential_base("brave", &api_base.into(), DEFAULT_BRAVE_API_BASE);
+        let client = no_redirect_client(20);
         Self {
             secrets,
             client,
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
         }
     }
 
@@ -281,6 +289,9 @@ impl SourceAdapter for BraveAdapter {
             .await
             .ok_or_else(|| anyhow!("missing_config: BRAVE_API_KEY not configured"))?;
         let url = format!("{}/res/v1/web/search", self.api_base);
+        if !credential_url_allowed("brave", &url) {
+            return Err(anyhow!("brave_endpoint_rejected"));
+        }
         let limit_s = max_results.clamp(1, 20).to_string();
         let resp = self
             .client
@@ -316,15 +327,12 @@ impl BochaAdapter {
     }
 
     pub fn with_api_base(secrets: SecretStore, api_base: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default();
+        let api_base = resolve_credential_base("bocha", &api_base.into(), DEFAULT_BOCHA_API_BASE);
+        let client = no_redirect_client(20);
         Self {
             secrets,
             client,
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
         }
     }
 
@@ -411,6 +419,9 @@ impl SourceAdapter for BochaAdapter {
             .await
             .ok_or_else(|| anyhow!("optional_unconfigured: BOCHA_API_KEY not configured"))?;
         let url = format!("{}/v1/web-search", self.api_base);
+        if !credential_url_allowed("bocha", &url) {
+            return Err(anyhow!("bocha_endpoint_rejected"));
+        }
         let payload = json!({
             "query": query,
             "count": max_results.clamp(1, 10),

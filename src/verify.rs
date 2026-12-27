@@ -1058,6 +1058,7 @@ impl ResearchEngine {
         self.router.mode
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_source(
         &self,
         adapter: &Arc<dyn SourceAdapter>,
@@ -1066,6 +1067,7 @@ impl ResearchEngine {
         group: Option<&str>,
         quota_group_label: &str,
         is_remote_cascade: bool,
+        deep: bool,
     ) -> Result<(Vec<EvidenceItem>, Value)> {
         let id = adapter.id();
         let hub = &self.sources.hub;
@@ -1108,10 +1110,38 @@ impl ResearchEngine {
                 }
                 .into());
             }
+            if let Some((_header_name, header_value)) =
+                self.sources.openalex_request_header(adapter).await
+            {
+                if header_value.contains('\r') || header_value.contains('\n') {
+                    return Err(BreakerSkippedError {
+                        skip_marker: "skipped:credential_header_rejected",
+                        blocked_key: id.to_string(),
+                        runtime: self.sources.runtime_snapshot(id),
+                        remaining_cooldown_ms: 0,
+                    }
+                    .into());
+                }
+            }
             let started = Instant::now();
-            let result: anyhow::Result<Vec<EvidenceItem>> = tokio::time::timeout(timeout, adapter.search(query, 4))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
+            let result: anyhow::Result<Vec<EvidenceItem>> =
+                tokio::time::timeout(timeout, adapter.search_with_depth(query, 4, deep))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
+            if matches!(id, "linkup" | "serper" | "valyu" | "bocha")
+                && result.as_ref().err().is_some_and(|e| {
+                    let s = e.to_string();
+                    s.starts_with("missing_config:") || s.starts_with("optional_unconfigured:")
+                })
+            {
+                return Err(BreakerSkippedError {
+                    skip_marker: "skipped:missing_config",
+                    blocked_key: id.to_string(),
+                    runtime: self.sources.runtime_snapshot(id),
+                    remaining_cooldown_ms: 0,
+                }
+                .into());
+            }
             let elapsed = started.elapsed();
             self.sources.runtime_record(id, group, elapsed, &result);
             let (ok, err_code) = match &result {
@@ -1281,6 +1311,15 @@ impl ResearchEngine {
             crate::sources::bridge::catalog(&active_profile)?
         };
         // Reject unknown or disallowed group IDs and expand group members.
+        let group_state_dir = self
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| self.sources.effective_state_dir());
+        let group_health_ledger = crate::health_ledger::load_health_ledger(&group_state_dir);
+        let group_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         if !requested_groups.is_empty() {
             let mut expanded = opts.explicit_sources.take().unwrap_or_default();
             for gid in &requested_groups {
@@ -1338,11 +1377,33 @@ impl ResearchEngine {
                     if !group_eligible.contains(&pid.to_string()) {
                         group_eligible.push(pid.to_string());
                     }
-                    if !expanded.contains(&pid.to_string()) {
-                        expanded.push(pid.to_string());
+                }
+                // Free-first base order comes from group priorities; degraded recent-health
+                // members are stably demoted to the tail (`ok_rate < 50%` or last 2 failures
+                // within 24h).
+                let mut ready_members = Vec::new();
+                let mut degraded_members = Vec::new();
+                for pid in group_eligible.drain(..) {
+                    let degraded = group_health_ledger
+                        .get(&pid)
+                        .is_some_and(|r| crate::health_ledger::is_recently_degraded_24h(r, group_now_ms));
+                    if degraded {
+                        degraded_members.push(pid);
+                    } else {
+                        ready_members.push(pid);
                     }
                 }
-                if grp.routing == crate::channels::GroupRouting::Order && !group_eligible.is_empty() {
+                ready_members.extend(degraded_members);
+                group_eligible = ready_members;
+                for pid in &group_eligible {
+                    if !expanded.contains(pid) {
+                        expanded.push(pid.clone());
+                    }
+                }
+                if grp.routing == crate::channels::GroupRouting::Order
+                    && !group_eligible.is_empty()
+                    && direct_explicit_ids.is_empty()
+                {
                     order_group_plans.push((gid.clone(), group_eligible));
                 }
             }
@@ -2256,6 +2317,7 @@ impl ResearchEngine {
                                     group_key.as_deref(),
                                     &quota_label,
                                     is_remote_cascade,
+                                    opts.deep,
                                 )
                                 .await;
                             let elapsed = st0.elapsed().as_millis() as u64;
@@ -2290,8 +2352,9 @@ impl ResearchEngine {
             // Execute `order` groups sequentially with automatic failover to the next ready member.
             for (_gid, members) in &order_group_plans {
                 for src_id in members {
+                    let is_direct_explicit = direct_explicit_ids.contains(&src_id.to_ascii_lowercase());
                     if let Some(&got) = parallel_ran_got_items.get(src_id) {
-                        if got {
+                        if got && !is_direct_explicit {
                             break;
                         }
                         continue;
@@ -2317,6 +2380,7 @@ impl ResearchEngine {
                             group_key.as_deref(),
                             &quota_label,
                             is_remote_cascade,
+                            opts.deep,
                         )
                         .await;
                     let elapsed = st0.elapsed().as_millis() as u64;

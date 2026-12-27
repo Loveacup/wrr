@@ -11,9 +11,11 @@ pub mod model_search;
 pub mod hithink;
 pub mod monid;
 pub mod obsidian_qmd;
+pub mod endpoint_guard;
 pub mod opencli;
 pub mod optional_local;
 pub mod packages;
+pub mod wave_a_apis;
 pub mod web_apis;
 pub mod web_extract;
 pub mod x_public;
@@ -104,6 +106,19 @@ pub trait SourceAdapter: Send + Sync {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>>;
+
+    async fn search_with_depth(
+        &self,
+        query: &str,
+        max_results: usize,
+        _deep: bool,
+    ) -> Result<Vec<EvidenceItem>> {
+        self.search(query, max_results).await
+    }
+
+    async fn credential_header(&self) -> Option<(&'static str, String)> {
+        None
+    }
 
     async fn open(
         &self,
@@ -352,9 +367,12 @@ impl SourceRegistry {
             Arc::new(composio::ComposioYouSearchAdapter::new(composio.clone())),
             Arc::new(linear::LinearAdapter::new(secrets.clone(), remote_hub.legacy_adapter("linear"))),
             Arc::new(github::GitHubAdapter::new(secrets.clone()).with_shared_profile(profile_override.clone())),
-            Arc::new(academic::AcademicAdapter::new()),
-            Arc::new(academic::OpenAlexAdapter::new()),
+            Arc::new(academic::AcademicAdapter::with_secrets(secrets.clone())),
+            Arc::new(academic::OpenAlexAdapter::with_secrets(secrets.clone())),
             Arc::new(academic::ArxivAdapter::new()),
+            Arc::new(wave_a_apis::LinkupAdapter::new(secrets.clone())),
+            Arc::new(wave_a_apis::SerperAdapter::new(secrets.clone())),
+            Arc::new(wave_a_apis::ValyuAdapter::new(secrets.clone())),
             Arc::new(packages::PackagesAdapter::new()),
             Arc::new(web_apis::BochaAdapter::new(secrets.clone())),
             Arc::new(composio::ComposioRedditAdapter::new(composio.clone())),
@@ -389,6 +407,14 @@ impl SourceRegistry {
             Arc::new(model_search::DeepSeekScout::new(secrets.clone())),
             Arc::new(model_search::GrokScout::new(secrets.clone())),
         ];
+
+        // M1: 16 independently verified anonymous Tier A OpenCLI sites only. The 6 forbidden
+        // sites are never registered, so zero subprocess calls are possible.
+        for site in opencli::TIER_A_VERIFIED_16_SITES {
+            if let Ok(adapter) = opencli::OpenCliSiteAdapter::new(site) {
+                adapters.push(Arc::new(adapter));
+            }
+        }
 
         // Keep stable order
         let mut by_id = HashMap::new();
@@ -516,9 +542,17 @@ impl SourceRegistry {
         if is_source_disabled_in(&self.disabled_sources, id) {
             return true;
         }
-        // Enterprise profile disabling `academic` also blocks isolated `openalex`/`arxiv`.
-        matches!(id.trim().to_ascii_lowercase().as_str(), "openalex" | "arxiv")
-            && is_source_disabled_in(&self.disabled_sources, "academic")
+        // Enterprise profile disabling `academic` also blocks isolated academic-family sources.
+        matches!(
+            id.trim().to_ascii_lowercase().as_str(),
+            "openalex"
+                | "arxiv"
+                | "opencli:pubmed"
+                | "opencli:semanticscholar"
+                | "opencli:openreview"
+                | "opencli:hf"
+                | "valyu"
+        ) && is_source_disabled_in(&self.disabled_sources, "academic")
     }
 
     pub fn disabled_sources(&self) -> &[String] {
@@ -819,6 +853,13 @@ impl SourceRegistry {
         self
     }
 
+    pub async fn openalex_request_header(
+        &self,
+        adapter: &Arc<dyn SourceAdapter>,
+    ) -> Option<(&'static str, String)> {
+        adapter.credential_header().await
+    }
+
     pub fn with_monid(mut self, monid: Arc<monid::MonidClient>) -> Self {
         let replacement: Vec<Arc<dyn SourceAdapter>> = vec![
             Arc::new(monid::MonidXAdapter::new(monid.clone())),
@@ -988,6 +1029,31 @@ impl SourceRegistry {
                             HealthStatus::OptionalUnconfigured
                         }
                     }
+                    "linkup" => {
+                        if self.secrets.has_fast(&["LINKUP_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
+                    "serper" => {
+                        if self.secrets.has_fast(&["SERPER_API_KEY"]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
+                    "valyu" => {
+                        if self.secrets.has_fast(&[
+                            "VALYU_API_KEY_WORK",
+                            "VALYU_API_KEY_PERSONAL",
+                            "VALYU_API_KEY",
+                        ]) {
+                            HealthStatus::Ok
+                        } else {
+                            HealthStatus::MissingConfig
+                        }
+                    }
                     "composio:yousearch"
                     | "composio:reddit"
                     | "composio:youtube"
@@ -1140,6 +1206,27 @@ impl SourceRegistry {
                         HealthStatus::Ok
                     } else {
                         HealthStatus::OptionalUnconfigured
+                    };
+                }
+                "linkup" => {
+                    d.health = if self.secrets.get_linkup_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                "serper" => {
+                    d.health = if self.secrets.get_serper_api_key().await.is_some() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
+                    };
+                }
+                "valyu" => {
+                    d.health = if !self.secrets.get_valyu_api_keys().await.is_empty() {
+                        HealthStatus::Ok
+                    } else {
+                        HealthStatus::MissingConfig
                     };
                 }
                 "model_search:deepseek" => {

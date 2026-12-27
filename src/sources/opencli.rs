@@ -92,7 +92,69 @@ pub const TIER_A_PUBLIC_HTTP_ALLOWLIST: &[OpenCliCommandSpec] = &[
         tier: OpenCliTier::PublicHttp,
         browser: false,
     },
+    // M1: 16 independently verified zero-browser / anonymous `opencli 2.2.0` Tier A sites.
+    OpenCliCommandSpec { site: "pubmed", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "openfda", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "semanticscholar", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "openreview", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "hf", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "eastmoney", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "sinafinance", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "36kr", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "juejin", command: "hot", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "osv", command: "query", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "nvd", command: "cve", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "github-trending", command: "repos", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "mdn", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "rfc", command: "rfc", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "endoflife", command: "product", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "archive", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
 ];
+
+/// The 16 verified sites permitted for M1 integration (no browser, no cookie).
+pub const TIER_A_VERIFIED_16_SITES: &[&str] = &[
+    "pubmed", "openfda", "semanticscholar", "openreview", "hf", "eastmoney",
+    "sinafinance", "36kr", "juejin", "osv", "nvd", "github-trending", "mdn", "rfc",
+    "endoflife", "archive",
+];
+
+/// Explicitly forbidden sites: never registered, never spawnable.
+pub const TIER_A_FORBIDDEN_6_SITES: &[&str] = &[
+    "dblp", "wanfang", "gov-law", "gov-policy", "aibase", "xiaoyuzhou",
+];
+
+/// Full 22-site vertical evaluation roster (16 enabled + 6 forbidden gaps).
+pub const TIER_A_VERTICAL_22_SITES: &[&str] = &[
+    "pubmed", "openfda", "semanticscholar", "openreview", "hf", "eastmoney",
+    "sinafinance", "36kr", "juejin", "osv", "nvd", "github-trending", "mdn", "rfc",
+    "endoflife", "archive", "dblp", "wanfang", "gov-law", "gov-policy", "aibase",
+    "xiaoyuzhou",
+];
+
+pub fn is_verified_tier_a_site(site: &str) -> bool {
+    let s = site.trim().to_ascii_lowercase();
+    TIER_A_VERIFIED_16_SITES.contains(&s.as_str())
+}
+
+/// True when the query explicitly names one of the 6 forbidden M1 sites. Callers must
+/// return without spawning any subprocess.
+pub fn query_explicitly_names_forbidden_site(query: &str) -> bool {
+    let low = query.trim().to_ascii_lowercase();
+    let has_word = |w: &str| {
+        low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .any(|tok| tok == w)
+    };
+    TIER_A_FORBIDDEN_6_SITES
+        .iter()
+        .any(|s| has_word(s) || low.contains(&format!("{}:", s)))
+}
+
+pub fn verified_site_spec(site: &str) -> Option<&'static OpenCliCommandSpec> {
+    let s = site.trim().to_ascii_lowercase();
+    TIER_A_PUBLIC_HTTP_ALLOWLIST
+        .iter()
+        .find(|spec| spec.site == s && TIER_A_VERIFIED_16_SITES.contains(&spec.site))
+}
 
 /// Compile-time allowlist for Tier B public non-login browser adapters (`browser: true`).
 /// `weixin download` is intentionally excluded from WRR.
@@ -206,6 +268,52 @@ fn strip_routing_prefix_tokens(query: &str, remove_phrases: &[&str]) -> String {
     }
 }
 
+fn tier_a_args_for_site(site: &str, query: &str, max_results: usize) -> Vec<String> {
+    let limit = max_results.clamp(1, 10).to_string();
+    let q = strip_routing_prefix_tokens(query, &[site]);
+    let q = if q.trim().is_empty() { query.trim().to_string() } else { q };
+    match site {
+        "pubmed" | "openfda" | "semanticscholar" | "openreview"
+        | "mdn" | "archive" => vec![q, "--limit".into(), limit],
+        "eastmoney" => vec![q],
+        "hf" => vec!["--search".into(), q, "--limit".into(), limit],
+        "sinafinance" | "36kr" | "github-trending" => vec!["--limit".into(), limit],
+        "juejin" => {
+            let mut args = vec!["--limit".into(), limit];
+            if !q.is_empty() && q != query.trim() {
+                args.splice(0..0, ["--category".into(), q]);
+            }
+            args
+        }
+        "osv" => {
+            let package = q.split_whitespace().next().unwrap_or("").to_string();
+            let mut args = vec![package];
+            if q.to_ascii_lowercase().contains("pypi") || q.to_ascii_lowercase().contains("pip ") {
+                args.push("--ecosystem".into());
+                args.push("PyPI".into());
+            } else if q.to_ascii_lowercase().contains("npm") {
+                args.push("--ecosystem".into());
+                args.push("npm".into());
+            }
+            args
+        }
+        "nvd" => {
+            let id = q
+                .split_whitespace()
+                .find(|w| w.to_ascii_lowercase().starts_with("cve-"))
+                .unwrap_or(q.split_whitespace().next().unwrap_or(""))
+                .to_string();
+            vec![id]
+        }
+        "rfc" => {
+            let n = q.trim().trim_start_matches("rfc").trim().to_string();
+            vec![if n.is_empty() { "1".into() } else { n }]
+        }
+        "endoflife" => vec![q],
+        _ => vec![q, "--limit".into(), limit],
+    }
+}
+
 /// Routes a query to one of the compile-time allowlisted Tier A (`PublicHttp`) OpenCLI commands.
 pub fn select_tier_a_opencli_command(
     query: &str,
@@ -218,6 +326,22 @@ pub fn select_tier_a_opencli_command(
         low.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
             .any(|tok| tok == w)
     };
+
+    for site in TIER_A_VERIFIED_16_SITES {
+        let phrase = site.replace('-', " ");
+        if has_word(site) || low.contains(&format!("{}:", site)) || low.contains(&phrase) {
+            let spec = verified_site_spec(site).expect("verified site spec exists");
+            return (spec.site, spec.command, tier_a_args_for_site(spec.site, trimmed, max_results));
+        }
+    }
+    // Explicitly forbidden sites are never routed or spawned.
+    if TIER_A_FORBIDDEN_6_SITES.iter().any(|s| has_word(s) || low.contains(&format!("{}:", s))) {
+        return (
+            "hackernews",
+            "search",
+            vec![trimmed.to_string(), "--limit".into(), limit_s],
+        );
+    }
 
     if has_word("v2ex") {
         return ("v2ex", "hot", vec!["--limit".into(), limit_s]);
@@ -335,6 +459,94 @@ fn entry_url_for_tier_a(site: &str, entry: &Value) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|handle| format!("https://bsky.app/profile/{}", handle.trim_start_matches('@')))
+            .unwrap_or_default(),
+        "openfda" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://open.fda.gov/record/{}", id))
+            .unwrap_or_default(),
+        "hf" => entry
+            .get("id")
+            .or_else(|| entry.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://huggingface.co/{}", id.trim_start_matches('/')))
+            .unwrap_or_default(),
+        "eastmoney" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://quote.eastmoney.com/{}", id))
+            .unwrap_or_default(),
+        "sinafinance" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://finance.sina.com.cn/{}", id))
+            .unwrap_or_default(),
+        "osv" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://osv.dev/vulnerability/{}", id))
+            .unwrap_or_default(),
+        "nvd" => entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://nvd.nist.gov/vuln/detail/{}", id))
+            .unwrap_or_default(),
+        "github-trending" => entry
+            .get("full_name")
+            .or_else(|| entry.get("repo"))
+            .or_else(|| entry.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|name| format!("https://github.com/{}", name))
+            .unwrap_or_default(),
+        "mdn" => entry
+            .get("slug")
+            .or_else(|| entry.get("path"))
+            .and_then(|v| v.as_str())
+            .map(|slug| format!("https://developer.mozilla.org/en-US/docs/{}", slug.trim_start_matches('/')))
+            .unwrap_or_default(),
+        "rfc" => entry
+            .get("number")
+            .or_else(|| entry.get("id"))
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|n| format!("https://www.rfc-editor.org/rfc/rfc{}.html", n.trim_start_matches("rfc")))
+            .unwrap_or_default(),
+        "archive" => entry
+            .get("identifier")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://archive.org/details/{}", id))
+            .unwrap_or_default(),
+        "semanticscholar" => entry
+            .get("paperId")
+            .or_else(|| entry.get("paper_id"))
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://www.semanticscholar.org/paper/{}", id))
+            .unwrap_or_default(),
+        "openreview" => entry
+            .get("forum")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("https://openreview.net/forum?id={}", id))
+            .unwrap_or_default(),
+        "pubmed" => entry
+            .get("pmid")
+            .or_else(|| entry.get("id"))
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://pubmed.ncbi.nlm.nih.gov/{}/", id.trim_start_matches("pmid:")))
+            .unwrap_or_default(),
+        "36kr" => entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://36kr.com/newsflashes/{}", id))
+            .unwrap_or_default(),
+        "juejin" => entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .map(|id| format!("https://juejin.cn/post/{}", id))
+            .unwrap_or_default(),
+        "endoflife" => entry
+            .get("product")
+            .or_else(|| entry.get("slug"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("https://endoflife.date/{}", p))
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -550,6 +762,15 @@ impl OpenCliAdapter {
             }
         }
         let detail = extract_cli_error_detail(&stdout, &stderr);
+        let combined = format!("{} {}", stdout, stderr).to_ascii_lowercase();
+        if combined.contains("captcha") || combined.contains("verify you are human") {
+            return Err(CaptchaRequiredError {
+                wall_kind: "opencli_anonymous_http".to_string(),
+                url: entry_url_for_tier_a(site, &json!({})),
+                reason: "anonymous opencli endpoint requested human verification".to_string(),
+            }
+            .into());
+        }
         Err(anyhow!(
             "opencli {} {} failed (rc={:?}): {}",
             site,
@@ -638,6 +859,9 @@ impl SourceAdapter for OpenCliAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        if query_explicitly_names_forbidden_site(query) {
+            return Ok(Vec::new());
+        }
         let (site, command, args) = select_tier_a_opencli_command(query, max_results);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let val = self.run_opencli_tier_a_json(site, command, &arg_refs).await?;
@@ -1169,6 +1393,165 @@ fn collect_agent_reach_items(val: &Value, out: &mut Vec<EvidenceItem>, max_resul
             }
         }
         _ => {}
+    }
+}
+
+/// Per-site Tier A adapter (zero browser, zero cookie; no login-state SSH fallback).
+pub struct OpenCliSiteAdapter {
+    site: &'static str,
+    command: &'static str,
+    inner: OpenCliAdapter,
+}
+
+impl OpenCliSiteAdapter {
+    pub fn new(site: &str) -> Result<Self> {
+        let spec = verified_site_spec(site)
+            .ok_or_else(|| anyhow!("opencli site is not a verified M1 Tier A site: {}", site))?;
+        Ok(Self {
+            site: spec.site,
+            command: spec.command,
+            inner: OpenCliAdapter::local_only(),
+        })
+    }
+
+    pub fn with_bin(site: &str, bin: impl Into<String>) -> Result<Self> {
+        let spec = verified_site_spec(site)
+            .ok_or_else(|| anyhow!("opencli site is not a verified M1 Tier A site: {}", site))?;
+        Ok(Self {
+            site: spec.site,
+            command: spec.command,
+            inner: OpenCliAdapter::with_bin(bin),
+        })
+    }
+
+    pub fn site(&self) -> &'static str {
+        self.site
+    }
+
+    pub fn command(&self) -> &'static str {
+        self.command
+    }
+
+    pub fn adapter_id(&self) -> String {
+        format!("opencli:{}", self.site)
+    }
+
+    pub fn build_args(&self, query: &str, max_results: usize) -> Vec<String> {
+        tier_a_args_for_site(self.site, query, max_results)
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for OpenCliSiteAdapter {
+    fn id(&self) -> &str {
+        match self.site {
+            "pubmed" => "opencli:pubmed",
+            "openfda" => "opencli:openfda",
+            "semanticscholar" => "opencli:semanticscholar",
+            "openreview" => "opencli:openreview",
+            "hf" => "opencli:hf",
+            "eastmoney" => "opencli:eastmoney",
+            "sinafinance" => "opencli:sinafinance",
+            "36kr" => "opencli:36kr",
+            "juejin" => "opencli:juejin",
+            "osv" => "opencli:osv",
+            "nvd" => "opencli:nvd",
+            "github-trending" => "opencli:github-trending",
+            "mdn" => "opencli:mdn",
+            "rfc" => "opencli:rfc",
+            "endoflife" => "opencli:endoflife",
+            "archive" => "opencli:archive",
+            _ => "opencli",
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        match self.site {
+            "pubmed" => "OpenCLI PubMed (Anonymous HTTP)",
+            "openfda" => "OpenCLI OpenFDA (Anonymous HTTP)",
+            "semanticscholar" => "OpenCLI Semantic Scholar (Anonymous HTTP)",
+            "openreview" => "OpenCLI OpenReview (Anonymous HTTP)",
+            "hf" => "OpenCLI Hugging Face (Anonymous HTTP)",
+            "eastmoney" => "OpenCLI Eastmoney Finance News (Anonymous HTTP)",
+            "sinafinance" => "OpenCLI Sina Finance News (Anonymous HTTP)",
+            "36kr" => "OpenCLI 36Kr News (Anonymous HTTP)",
+            "juejin" => "OpenCLI Juejin Hot (Anonymous HTTP)",
+            "osv" => "OpenCLI OSV (Anonymous HTTP)",
+            "nvd" => "OpenCLI NVD (Anonymous HTTP)",
+            "github-trending" => "OpenCLI GitHub Trending (Anonymous HTTP)",
+            "mdn" => "OpenCLI MDN (Anonymous HTTP)",
+            "rfc" => "OpenCLI RFC Editor (Anonymous HTTP)",
+            "endoflife" => "OpenCLI EndOfLife.date (Anonymous HTTP)",
+            "archive" => "OpenCLI Internet Archive (Anonymous HTTP)",
+            _ => "OpenCLI Anonymous HTTP Site",
+        }
+    }
+
+    fn dialect_hint(&self) -> &str {
+        "opencli 2.2.0 Tier A anonymous HTTP site (no browser, no cookie)."
+    }
+
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
+        let spec = validate_opencli_tier_a(self.site, self.command)?;
+        let args = tier_a_args_for_site(spec.site, query, max_results);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let val = self
+            .inner
+            .run_opencli_tier_a_json(spec.site, spec.command, &refs)
+            .await?;
+        Ok(parse_opencli_tier_a_items(
+            spec.site,
+            spec.command,
+            query,
+            &val,
+            max_results,
+        ))
+    }
+
+    async fn open(
+        &self,
+        locator: &str,
+        line_range: Option<(usize, usize)>,
+    ) -> Result<OpenResponse> {
+        let url = locator.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(anyhow!("opencli: unsupported locator"));
+        }
+        let html = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default()
+            .get(url)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .send()
+            .await?
+            .text()
+            .await
+            .unwrap_or_default();
+        let body = html;
+        let total = body.lines().count();
+        let (sliced, range, _total, depth) = slice_lines(&body, line_range, 80);
+        Ok(OpenResponse {
+            locator: url.to_string(),
+            canonical_key: canonicalize_locator(url),
+            source: self.id().to_string(),
+            title: url.to_string(),
+            tier: EvidenceTier::Primary,
+            read_depth: depth,
+            content: sliced,
+            line_range: Some(range),
+            total_lines: total,
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: json!({"tier": "tier_a_public_http", "site": self.site, "command": self.command}),
+            published_at: None,
+            updated_at: None,
+            observed_at: now_rfc3339(),
+        })
     }
 }
 

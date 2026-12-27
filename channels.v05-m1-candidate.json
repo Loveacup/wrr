@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "default_paid_locked": true,
+  "replace_defaults": false,
+  "providers": [
+    {"id": "brave", "kind": "search", "billing": "free", "quota_group": "brave", "restrictions": []},
+    {"id": "linkup", "kind": "search", "billing": "free", "quota_group": "linkup", "restrictions": []},
+    {"id": "monid:tinyfish_search", "kind": "search", "billing": "free", "quota_group": "tinyfish", "restrictions": []},
+    {"id": "valyu", "kind": "search", "billing": "free", "quota_group": "valyu", "restrictions": []},
+    {"id": "composio:yousearch", "kind": "search", "billing": "free", "quota_group": "composio", "restrictions": []},
+    {"id": "bridge:wiki_zh", "kind": "fetch_bridge", "billing": "free", "quota_group": "wikimedia", "restrictions": []},
+    {"id": "bridge:wiki_en", "kind": "fetch_bridge", "billing": "free", "quota_group": "wikimedia", "restrictions": []},
+    {"id": "tavily", "kind": "search", "billing": "free", "quota_group": "tavily", "restrictions": []},
+    {"id": "bocha", "kind": "search", "billing": "free", "quota_group": "bocha", "restrictions": []},
+    {"id": "serper", "kind": "search", "billing": "free", "quota_group": "serper", "restrictions": []},
+    {"id": "exa", "kind": "search", "billing": "paid", "quota_group": "exa", "restrictions": []},
+    {"id": "composio:twitter", "kind": "social", "billing": "free", "quota_group": "composio", "restrictions": []},
+    {"id": "monid:x", "kind": "social", "billing": "free", "restrictions": []},
+    {"id": "tikhub-twitter", "kind": "social", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "monid:reddit", "kind": "social", "billing": "free", "restrictions": []},
+    {"id": "composio:reddit", "kind": "social", "billing": "free", "quota_group": "composio", "restrictions": []},
+    {"id": "tikhub-reddit", "kind": "social", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "bridge:bilibili_search", "kind": "fetch_bridge", "billing": "free", "quota_group": "bilibili_anon", "restrictions": []},
+    {"id": "opencli:eastmoney", "kind": "social", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:sinafinance", "kind": "social", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:36kr", "kind": "social", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:juejin", "kind": "social", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "tikhub-zhihu", "kind": "social", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "tikhub-xiaohongshu", "kind": "social", "billing": "paid", "quota_group": "tikhub", "disabled": true, "disabled_reason": "0%_success_41_calls_quarantined", "restrictions": []},
+    {"id": "openalex", "kind": "academic", "billing": "free", "quota_group": "openalex", "restrictions": []},
+    {"id": "arxiv", "kind": "academic", "billing": "free", "quota_group": "arxiv", "restrictions": []},
+    {"id": "opencli:pubmed", "kind": "academic", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:semanticscholar", "kind": "academic", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:openreview", "kind": "academic", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:hf", "kind": "academic", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "github", "kind": "code", "billing": "free", "quota_group": "github", "restrictions": []},
+    {"id": "opencli:osv", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:nvd", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:mdn", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:rfc", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:github-trending", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "opencli:endoflife", "kind": "code", "billing": "free", "quota_group": "opencli", "restrictions": []},
+    {"id": "bridge:hn_algolia", "kind": "fetch_bridge", "billing": "free", "quota_group": "hn_algolia", "restrictions": []},
+    {"id": "bridge:youtube_search", "kind": "fetch_bridge", "billing": "free", "quota_group": "youtube_anon", "restrictions": []},
+    {"id": "monid:youtube", "kind": "social", "billing": "free", "restrictions": []},
+    {"id": "composio:youtube", "kind": "social", "billing": "free", "quota_group": "composio", "restrictions": []},
+    {"id": "tikhub-bilibili", "kind": "social", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "tikhub-youtube", "kind": "social", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "tikhub-wechat", "kind": "open_extractor", "billing": "paid", "quota_group": "tikhub", "restrictions": []},
+    {"id": "composio:firecrawl", "kind": "open_extractor", "billing": "paid", "quota_group": "composio", "restrictions": ["open_only"]}
+  ],
+  "groups": [
+    {
+      "id": "group/x",
+      "name": "X / Twitter",
+      "routing": "order",
+      "members": [
+        {"provider_id": "composio:twitter", "priority": 10},
+        {"provider_id": "monid:x", "priority": 20},
+        {"provider_id": "tikhub-twitter", "priority": 30}
+      ]
+    },
+    {
+      "id": "group/reddit",
+      "name": "Reddit",
+      "routing": "order",
+      "members": [
+        {"provider_id": "monid:reddit", "priority": 10},
+        {"provider_id": "composio:reddit", "priority": 20},
+        {"provider_id": "tikhub-reddit", "priority": 30}
+      ]
+    },
+    {
+      "id": "group/cn-social",
+      "name": "Chinese Social",
+      "routing": "order",
+      "members": [
+        {"provider_id": "bridge:bilibili_search", "priority": 10},
+        {"provider_id": "opencli", "priority": 20},
+        {"provider_id": "opencli:eastmoney", "priority": 30},
+        {"provider_id": "opencli:sinafinance", "priority": 40},
+        {"provider_id": "opencli:36kr", "priority": 50},
+        {"provider_id": "opencli:juejin", "priority": 60},
+        {"provider_id": "tikhub-zhihu", "priority": 70},
+        {"provider_id": "tikhub-xiaohongshu", "priority": 80, "disabled": true, "disabled_reason": "0%_success_41_calls_quarantined"}
+      ]
+    },
+    {
+      "id": "group/web",
+      "name": "Web Search",
+      "routing": "order",
+      "members": [
+        {"provider_id": "brave", "priority": 10},
+        {"provider_id": "linkup", "priority": 20},
+        {"provider_id": "monid:tinyfish_search", "priority": 30},
+        {"provider_id": "valyu", "priority": 40},
+        {"provider_id": "composio:yousearch", "priority": 50},
+        {"provider_id": "bridge:wiki_zh", "priority": 60},
+        {"provider_id": "bridge:wiki_en", "priority": 70},
+        {"provider_id": "tavily", "priority": 80},
+        {"provider_id": "bocha", "priority": 90},
+        {"provider_id": "serper", "priority": 100},
+        {"provider_id": "exa", "priority": 110}
+      ]
+    },
+    {
+      "id": "group/tech-code",
+      "name": "Tech & Code",
+      "routing": "parallel",
+      "members": [
+        {"provider_id": "github", "priority": 10},
+        {"provider_id": "opencli:osv", "priority": 20},
+        {"provider_id": "opencli:nvd", "priority": 30},
+        {"provider_id": "opencli:mdn", "priority": 40},
+        {"provider_id": "opencli:rfc", "priority": 50},
+        {"provider_id": "opencli:github-trending", "priority": 60},
+        {"provider_id": "opencli:endoflife", "priority": 70},
+        {"provider_id": "bridge:hn_algolia", "priority": 80}
+      ]
+    },
+    {
+      "id": "group/academic",
+      "name": "Academic Papers",
+      "routing": "parallel",
+      "members": [
+        {"provider_id": "openalex", "priority": 10},
+        {"provider_id": "arxiv", "priority": 20},
+        {"provider_id": "opencli:pubmed", "priority": 30},
+        {"provider_id": "opencli:semanticscholar", "priority": 40},
+        {"provider_id": "opencli:openreview", "priority": 50},
+        {"provider_id": "opencli:hf", "priority": 60},
+        {"provider_id": "valyu", "priority": 70}
+      ]
+    },
+    {
+      "id": "group/video",
+      "name": "Video",
+      "routing": "order",
+      "members": [
+        {"provider_id": "bridge:bilibili_search", "priority": 10},
+        {"provider_id": "bridge:youtube_search", "priority": 20},
+        {"provider_id": "monid:youtube", "priority": 30},
+        {"provider_id": "composio:youtube", "priority": 40},
+        {"provider_id": "tikhub-bilibili", "priority": 50},
+        {"provider_id": "tikhub-youtube", "priority": 60}
+      ]
+    },
+    {
+      "id": "group/extract",
+      "name": "Document Extract Waterfall",
+      "routing": "order",
+      "members": [
+        {"provider_id": "x_public", "priority": 1},
+        {"provider_id": "bilibili_public", "priority": 2},
+        {"provider_id": "raw_md", "priority": 3},
+        {"provider_id": "webxtract", "priority": 10},
+        {"provider_id": "defuddle", "priority": 20},
+        {"provider_id": "html_parser", "priority": 30},
+        {"provider_id": "monid:tinyfish_fetch", "priority": 40},
+        {"provider_id": "tikhub-wechat", "priority": 45},
+        {"provider_id": "exa", "priority": 50},
+        {"provider_id": "composio:firecrawl", "priority": 60}
+      ]
+    },
+    {
+      "id": "group/wechat",
+      "name": "WeChat Official Accounts",
+      "routing": "order",
+      "members": [
+        {"provider_id": "opencli:weixin", "priority": 10}
+      ]
+    },
+    {
+      "id": "group/vault",
+      "name": "Private Vault & Work",
+      "routing": "parallel",
+      "members": [
+        {"provider_id": "obsidian_qmd", "priority": 10},
+        {"provider_id": "linear", "priority": 20},
+        {"provider_id": "hindsight", "priority": 30}
+      ]
+    }
+  ]
+}

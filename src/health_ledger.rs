@@ -189,6 +189,26 @@ pub fn compute_rolling_24h(samples: &[HealthSample], now_ms: u64) -> Rolling24hS
     }
 }
 
+/// M1 free-first lane demotion predicate: within a routing group, a source is moved to the
+/// tail when its last 24h rolling window has `ok_rate < 50%` or its two most recent samples in
+/// that window are both failures. Untested sources are never demoted.
+pub fn is_recently_degraded_24h(record: &ProviderHealthRecord, now_ms: u64) -> bool {
+    let cutoff = now_ms.saturating_sub(WINDOW_24H_MS);
+    let recent: Vec<&HealthSample> = record
+        .samples_24h
+        .iter()
+        .filter(|s| s.ts_ms >= cutoff)
+        .collect();
+    if recent.is_empty() {
+        return false;
+    }
+    let stats = compute_rolling_24h(&record.samples_24h, now_ms);
+    if stats.ok_rate.is_some_and(|r| r < 0.5) {
+        return true;
+    }
+    recent.len() >= 2 && recent[recent.len() - 2..].iter().all(|s| !s.ok)
+}
+
 pub type HealthLedgerMap = BTreeMap<String, ProviderHealthRecord>;
 pub type LimitNoticesMap = BTreeMap<String, LimitNotice>;
 
