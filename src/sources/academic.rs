@@ -1,4 +1,4 @@
-use super::endpoint_guard::{no_redirect_client, openalex_credential_url_allowed, resolve_loopback_or_official};
+use super::endpoint_guard::{no_redirect_client, openalex_credential_url_allowed, resolve_loopback_or_official, NoRedirectClient};
 use super::{slice_lines, SourceAdapter};
 use crate::secrets::SecretStore;
 use crate::telemetry::record_operation;
@@ -32,7 +32,7 @@ pub struct CitationEdge {
 }
 
 pub struct AcademicAdapter {
-    client: reqwest::Client,
+    client: NoRedirectClient,
     secrets: SecretStore,
     openalex_base: String,
     arxiv_base: String,
@@ -90,7 +90,7 @@ impl AcademicAdapter {
 
     /// Sends OpenAlex credentials only to the official OpenAlex origin (or a loopback test stub).
     async fn openalex_get(&self, url: &str) -> Result<reqwest::Response> {
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url)?;
         if openalex_credential_url_allowed(url) {
             if let Some(key) = self.secrets.get_openalex_api_key().await {
                 req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key));
@@ -484,7 +484,7 @@ impl AcademicAdapter {
     async fn fetch_crossref_doi(&self, doi: &str) -> Result<Option<EvidenceItem>> {
         let url = format!("https://api.crossref.org/works/{}", doi);
         let t0 = Instant::now();
-        let resp = self.client.get(&url).send().await?;
+        let resp = self.client.get(&url)?.send().await?;
         if resp.status().as_u16() == 429 {
             record_operation(
                 "academic",
@@ -580,7 +580,7 @@ impl AcademicAdapter {
             paper_id
         );
         let t0 = Instant::now();
-        let resp = self.client.get(&url).send().await?;
+        let resp = self.client.get(&url)?.send().await?;
         if resp.status().as_u16() == 429 {
             record_operation(
                 "academic",
@@ -657,7 +657,7 @@ impl AcademicAdapter {
             )
         };
         let t0 = Instant::now();
-        let resp = self.client.get(&url).send().await?;
+        let resp = self.client.get(&url)?.send().await?;
         if resp.status().as_u16() == 429 {
             record_operation(
                 "arxiv",

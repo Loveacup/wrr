@@ -1770,7 +1770,7 @@ async fn r2_b9_health_ledger_admission_cooldown_ssot_and_status_honesty() {
     let secrets = SecretStore::from_in_memory(HashMap::new());
     let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new())
         .with_adapter(Arc::new(StubSearch { id: "tikhub-zhihu", calls: zhihu_calls.clone(), fail_msg: None }))
-        .with_adapter(Arc::new(StubSearch { id: "opencli", calls: opencli_calls.clone(), fail_msg: None }))
+        .with_adapter(Arc::new(StubSearch { id: "opencli:eastmoney", calls: opencli_calls.clone(), fail_msg: None }))
         .with_adapter(Arc::new(StubSearch { id: "openalex", calls: oa_calls.clone(), fail_msg: None }))
         .with_adapter(Arc::new(StubSearch { id: "arxiv", calls: ax_calls.clone(), fail_msg: None }));
 
@@ -1807,7 +1807,7 @@ async fn r2_b9_health_ledger_admission_cooldown_ssot_and_status_honesty() {
         .await
         .unwrap();
     assert_eq!(zhihu_calls.load(Ordering::SeqCst), 0, "quota_exhausted @quota:tikhub must skip tikhub-zhihu");
-    assert_eq!(opencli_calls.load(Ordering::SeqCst), 1, "must fail over to opencli");
+    assert_eq!(opencli_calls.load(Ordering::SeqCst), 1, "must fail over to specific opencli:eastmoney");
     assert_eq!(cn_resp.source_metadata["tikhub-zhihu"]["skip_reason"], "skipped:quota_exhausted");
     assert_eq!(cn_resp.source_metadata["bridge:bilibili_search"]["skip_reason"], "skipped:empty_shell");
 
@@ -1951,7 +1951,7 @@ async fn r2_concerns_partial_overlay_deny_unknown_mixed_order_and_transient_rete
     assert_eq!(s2.config_revision, s1.config_revision);
     assert!(s2.last_reload_error.is_some());
 
-    // 5. Mixed `--sources brave,group/web`: explicit brave runs even when exa succeeds first
+    // 5. Mixed `--sources brave,group/web`: explicit brave runs; free brave hit stops paid exa.
     let exa_calls = Arc::new(AtomicUsize::new(0));
     let brave_calls = Arc::new(AtomicUsize::new(0));
     let secrets = SecretStore::from_in_memory(HashMap::new());
@@ -1970,10 +1970,10 @@ async fn r2_concerns_partial_overlay_deny_unknown_mixed_order_and_transient_rete
         })
         .await
         .unwrap();
-    assert_eq!(exa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "brave hit must stop paid exa");
     assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "explicit brave must not be swallowed by group/web");
     assert!(mixed.evidence.iter().any(|e| e.source == "brave"));
-    assert!(mixed.evidence.iter().any(|e| e.source == "exa"));
+    assert!(!mixed.evidence.iter().any(|e| e.source == "exa"));
 }
 
 #[tokio::test]

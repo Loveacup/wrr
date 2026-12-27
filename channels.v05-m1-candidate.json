@@ -76,13 +76,12 @@
       "routing": "order",
       "members": [
         {"provider_id": "bridge:bilibili_search", "priority": 10},
-        {"provider_id": "opencli", "priority": 20},
-        {"provider_id": "opencli:eastmoney", "priority": 30},
-        {"provider_id": "opencli:sinafinance", "priority": 40},
-        {"provider_id": "opencli:36kr", "priority": 50},
-        {"provider_id": "opencli:juejin", "priority": 60},
-        {"provider_id": "tikhub-zhihu", "priority": 70},
-        {"provider_id": "tikhub-xiaohongshu", "priority": 80, "disabled": true, "disabled_reason": "0%_success_41_calls_quarantined"}
+        {"provider_id": "opencli:eastmoney", "priority": 20},
+        {"provider_id": "opencli:sinafinance", "priority": 30},
+        {"provider_id": "opencli:36kr", "priority": 40},
+        {"provider_id": "opencli:juejin", "priority": 50},
+        {"provider_id": "tikhub-zhihu", "priority": 60},
+        {"provider_id": "tikhub-xiaohongshu", "priority": 70, "disabled": true, "disabled_reason": "0%_success_41_calls_quarantined"}
       ]
     },
     {

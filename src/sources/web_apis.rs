@@ -1,5 +1,5 @@
 use super::SourceAdapter;
-use super::endpoint_guard::{credential_url_allowed, no_redirect_client, resolve_credential_base};
+use super::endpoint_guard::{credential_url_allowed, no_redirect_client, resolve_credential_base, NoRedirectClient};
 use crate::secrets::SecretStore;
 use crate::types::{
     normalize_partial_timestamp, EvidenceItem, EvidenceTier, ReadDepth,
@@ -44,7 +44,7 @@ fn is_quota_exhausted_response(status: u16, body: &str) -> bool {
 
 pub struct TavilyAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
 }
 
@@ -158,7 +158,7 @@ impl SourceAdapter for TavilyAdapter {
         });
         let resp = self
             .client
-            .post(&url)
+            .post(&url)?
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&payload)
@@ -180,7 +180,7 @@ impl SourceAdapter for TavilyAdapter {
 
 pub struct BraveAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
 }
 
@@ -295,7 +295,7 @@ impl SourceAdapter for BraveAdapter {
         let limit_s = max_results.clamp(1, 20).to_string();
         let resp = self
             .client
-            .get(&url)
+            .get(&url)?
             .query(&[("q", query), ("count", limit_s.as_str())])
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
@@ -317,7 +317,7 @@ impl SourceAdapter for BraveAdapter {
 
 pub struct BochaAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
 }
 
@@ -429,7 +429,7 @@ impl SourceAdapter for BochaAdapter {
         });
         let resp = self
             .client
-            .post(&url)
+            .post(&url)?
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&payload)

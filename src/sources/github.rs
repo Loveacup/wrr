@@ -317,6 +317,9 @@ impl GitHubAdapter {
     }
 
     fn repo_json_to_evidence(r: &Value, is_trending: bool, provider: &str) -> Option<EvidenceItem> {
+        if r.get("private").and_then(|v| v.as_bool()) == Some(true) {
+            return None;
+        }
         let url = r
             .get("html_url")
             .or_else(|| r.get("url"))
@@ -593,6 +596,13 @@ impl GitHubAdapter {
                 any_request_ok = true;
                 if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                     for hit in arr {
+                        if hit
+                            .pointer("/repository/private")
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            continue;
+                        }
                         let url = hit.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
                         if url.is_empty() || items.iter().any(|x| x.locator == url) {
                             continue;
@@ -648,6 +658,14 @@ impl GitHubAdapter {
                         any_request_ok = true;
                         if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
                             for iss in arr {
+                                if iss.get("private").and_then(|v| v.as_bool()) == Some(true)
+                                    || iss
+                                        .pointer("/repository/private")
+                                        .and_then(|v| v.as_bool())
+                                        == Some(true)
+                                {
+                                    continue;
+                                }
                                 let url = iss.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
                                 if url.is_empty() || items.iter().any(|x| x.locator == url) {
                                     continue;

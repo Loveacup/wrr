@@ -5,7 +5,7 @@
 //! be forwarded to another host.
 
 use super::endpoint_guard::{
-    no_redirect_client, resolve_credential_base, credential_url_allowed,
+    no_redirect_client, resolve_credential_base, credential_url_allowed, NoRedirectClient,
 };
 use super::{SourceAdapter, slice_lines};
 use crate::secrets::SecretStore;
@@ -33,7 +33,7 @@ pub fn official_endpoint(provider: &str) -> Option<&'static str> {
 }
 
 pub fn is_quota_status(status: u16) -> bool {
-    matches!(status, 402 | 429 | 432)
+    matches!(status, 402 | 429)
 }
 
 /// Compatibility free function for pre-M1 tests; failover is stateless in M1.
@@ -124,7 +124,7 @@ fn parse_common_results(provider: &str, body: &Value, max_results: usize) -> Vec
 // -------------------- Linkup --------------------
 pub struct LinkupAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
     default_depth: &'static str,
 }
@@ -184,10 +184,10 @@ impl LinkupAdapter {
         if !credential_url_allowed("linkup", &url) {
             return Err(anyhow!("linkup_endpoint_rejected"));
         }
-        let depth = if deep { "deep" } else { self.default_depth };
+        let depth = if deep { "deep" } else { "standard" };
         let resp = self
             .client
-            .post(&url)
+            .post(&url)?
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key))
             .json(&json!({
                 "q": query,
@@ -249,7 +249,7 @@ impl SourceAdapter for LinkupAdapter {
         }
         let body = self
             .client
-            .get(url)
+            .get(url)?
             .send()
             .await
             .context("Linkup open HTTP request failed")?
@@ -284,7 +284,7 @@ impl SourceAdapter for LinkupAdapter {
 // -------------------- Serper.dev --------------------
 pub struct SerperAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
 }
 
@@ -343,7 +343,7 @@ impl SourceAdapter for SerperAdapter {
         }
         let resp = self
             .client
-            .post(&url)
+            .post(&url)?
             .header("X-API-KEY", key)
             .json(&json!({ "q": query, "num": max_results.clamp(1, 10) }))
             .send()
@@ -365,7 +365,7 @@ impl SourceAdapter for SerperAdapter {
 // -------------------- Valyu dual-key failover --------------------
 pub struct ValyuAdapter {
     secrets: SecretStore,
-    client: reqwest::Client,
+    client: NoRedirectClient,
     api_base: String,
 }
 
@@ -421,7 +421,7 @@ impl ValyuAdapter {
         for (idx, (_slot, key)) in slots.iter().enumerate() {
             let resp = self
                 .client
-                .post(&url)
+                .post(&url)?
                 .header("x-api-key", key)
                 .json(&json!({
                     "query": query,
@@ -449,11 +449,8 @@ impl ValyuAdapter {
                     return Err(anyhow!("Valyu HTTP {}", status));
                 }
                 Err(_e) => {
-                    last_err = anyhow!("Valyu request failed");
-                    if idx + 1 < slots.len() {
-                        continue;
-                    }
-                    return Err(last_err);
+                    // Only explicit 402/429 quota responses fail over; transport errors do not.
+                    return Err(anyhow!("Valyu request failed"));
                 }
             }
         }

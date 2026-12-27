@@ -68,50 +68,18 @@ pub fn is_source_healthy(desc: &SourceDescriptor) -> bool {
     )
 }
 
-fn is_internal_only_source(id: &str) -> bool {
-    matches!(id, "obsidian_qmd" | "linear" | "sag" | "hindsight")
-}
-
-/// Guarantees that whenever external web/research search is selected and paid `"exa"` is healthy,
-/// `"exa"` is ALWAYS placed `#1` (index 0) and paired with at least one healthy independent
-/// companion web engine (`"tavily"`, `"brave"`, `"composio:yousearch"`) if none was selected yet.
-/// Internal-only selections (e.g. strictly `obsidian_qmd`/`linear`) are preserved untouched.
+/// Paid promotion is never forced on automatic routing. Preserve caller/planner order and
+/// deduplicate only; free-first routing decides whether Exa is reached as escalation.
 pub fn enforce_exa_primary_priority(
     selected: &mut Vec<String>,
-    available: &[SourceDescriptor],
+    _available: &[SourceDescriptor],
 ) {
-    let has_healthy = |id: &str| available.iter().any(|s| s.id == id && is_source_healthy(s));
-    if !has_healthy("exa") {
-        return;
-    }
-    let involves_external = selected.iter().any(|id| !is_internal_only_source(id));
-    if !involves_external {
-        return;
-    }
-
-    // Deduplicate while preserving order, moving "exa" strictly to position 0 (#1).
-    let mut deduped: Vec<String> = Vec::with_capacity(selected.len() + 2);
-    deduped.push("exa".to_string());
+    let mut deduped: Vec<String> = Vec::with_capacity(selected.len());
     for id in selected.drain(..) {
-        if id != "exa" && !deduped.contains(&id) {
+        if !deduped.contains(&id) {
             deduped.push(id);
         }
     }
-
-    // Ensure multi-family independent web corroboration when companion web APIs are healthy.
-    let companions = ["tavily", "brave", "composio:yousearch"];
-    let has_companion = deduped
-        .iter()
-        .any(|id| companions.contains(&id.as_str()));
-    if !has_companion {
-        for comp in companions {
-            if has_healthy(comp) {
-                deduped.insert(1, comp.to_string());
-                break;
-            }
-        }
-    }
-
     *selected = deduped;
 }
 

@@ -617,7 +617,7 @@ pub fn parse_opencli_tier_a_items(
             )
         };
         let mut item = EvidenceItem::new(
-            "opencli",
+            format!("opencli:{site}"),
             &url,
             title,
             snippet,

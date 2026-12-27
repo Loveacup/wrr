@@ -288,6 +288,24 @@ pub fn gate_automatic_hop_sources_with_context(
     sources.retain(|source| hop2_fallback_allowed_with_context(question, context, open_gaps, source));
 }
 
+fn generic_opencli_final_source_id(query: &str) -> String {
+    let (site, _, _) =
+        crate::sources::opencli::select_tier_a_opencli_command(query, 4);
+    format!("opencli:{site}")
+}
+
+fn generic_opencli_final_site_blocked(
+    sources: &SourceRegistry,
+    channels_cfg: &crate::channels::ChannelsConfig,
+    exclude_sources: &[String],
+    query: &str,
+) -> bool {
+    let final_id = generic_opencli_final_source_id(query);
+    sources.is_disabled(&final_id)
+        || channels_cfg.is_provider_disabled(&final_id)
+        || crate::profile::is_source_disabled_in(exclude_sources, &final_id)
+}
+
 fn order_automatic_sources(
     sources: &mut Vec<String>,
     descriptors: &[SourceDescriptor],
@@ -396,7 +414,7 @@ pub fn is_explicit_fast_sources(explicit: Option<&[String]>) -> bool {
 
 impl QueryOptions {
     pub fn with_depth(mut self, deep: bool, hops: Option<usize>) -> Self {
-        self.deep = deep || hops.is_some_and(|v| v > 1) || self.judge_mode == JudgeMode::Jev;
+        self.deep = deep;
         self.max_hops = hops.unwrap_or(3);
         if self.deep && self.delivery_mode == DeliveryMode::Fast {
             self.delivery_mode = DeliveryMode::Auto;
@@ -1339,6 +1357,16 @@ impl ResearchEngine {
                     {
                         continue;
                     }
+                    if pid.eq_ignore_ascii_case("opencli")
+                        && generic_opencli_final_site_blocked(
+                            &self.sources,
+                            channels_cfg,
+                            &opts.exclude_sources,
+                            &opts.question,
+                        )
+                    {
+                        continue;
+                    }
                     if !source_allowed_by_groups(pid, opts.allowed_groups.as_deref(), channels_cfg) {
                         continue;
                     }
@@ -1381,20 +1409,29 @@ impl ResearchEngine {
                 // Free-first base order comes from group priorities; degraded recent-health
                 // members are stably demoted to the tail (`ok_rate < 50%` or last 2 failures
                 // within 24h).
-                let mut ready_members = Vec::new();
-                let mut degraded_members = Vec::new();
+                // Degraded members are demoted to the tail of their own free/paid lane;
+                // free lanes always run before paid escalation lanes.
+                let mut free_ready = Vec::new();
+                let mut free_degraded = Vec::new();
+                let mut paid_ready = Vec::new();
+                let mut paid_degraded = Vec::new();
                 for pid in group_eligible.drain(..) {
+                    let is_paid = channels_cfg.provider_billing(&pid)
+                        == crate::channels::BillingMode::Paid;
                     let degraded = group_health_ledger
                         .get(&pid)
                         .is_some_and(|r| crate::health_ledger::is_recently_degraded_24h(r, group_now_ms));
-                    if degraded {
-                        degraded_members.push(pid);
-                    } else {
-                        ready_members.push(pid);
+                    match (is_paid, degraded) {
+                        (false, false) => free_ready.push(pid),
+                        (false, true) => free_degraded.push(pid),
+                        (true, false) => paid_ready.push(pid),
+                        (true, true) => paid_degraded.push(pid),
                     }
                 }
-                ready_members.extend(degraded_members);
-                group_eligible = ready_members;
+                group_eligible = free_ready;
+                group_eligible.extend(free_degraded);
+                group_eligible.extend(paid_ready);
+                group_eligible.extend(paid_degraded);
                 for pid in &group_eligible {
                     if !expanded.contains(pid) {
                         expanded.push(pid.clone());
@@ -1402,7 +1439,6 @@ impl ResearchEngine {
                 }
                 if grp.routing == crate::channels::GroupRouting::Order
                     && !group_eligible.is_empty()
-                    && direct_explicit_ids.is_empty()
                 {
                     order_group_plans.push((gid.clone(), group_eligible));
                 }
@@ -1480,6 +1516,16 @@ impl ResearchEngine {
                 return false;
             }
             if self.sources.is_disabled(id) || crate::profile::is_source_disabled_in(&opts.exclude_sources, id) {
+                return false;
+            }
+            if id.eq_ignore_ascii_case("opencli")
+                && generic_opencli_final_site_blocked(
+                    &self.sources,
+                    channels_cfg,
+                    &opts.exclude_sources,
+                    &opts.question,
+                )
+            {
                 return false;
             }
             if id.eq_ignore_ascii_case("academic")
@@ -2045,6 +2091,40 @@ impl ResearchEngine {
                     now_ms,
                 );
                 enforce_exa_primary_priority(&mut selected_source_ids, &all_descriptors);
+                // Automatic routing is free-first: never force paid Exa alongside a healthy
+                // free web search provider. Exa remains eligible only when no free web source
+                // was selected (paid use requires allow_paid_providers).
+                let has_free_web = selected_source_ids.iter().any(|id| {
+                    matches!(
+                        id.as_str(),
+                        "brave"
+                            | "linkup"
+                            | "tavily"
+                            | "bocha"
+                            | "serper"
+                            | "valyu"
+                            | "composio:yousearch"
+                            | "monid:tinyfish_search"
+                            | "bridge:wiki_zh"
+                            | "bridge:wiki_en"
+                    )
+                });
+                if has_free_web {
+                    selected_source_ids.retain(|id| id != "exa");
+                }
+                // If every free web source was filtered out (e.g. breaker already open),
+                // allow healthy paid Exa as the remaining automatic fallback when permitted.
+                if selected_source_ids.is_empty()
+                    && all_descriptors
+                        .iter()
+                        .any(|d| d.id == "exa" && is_source_healthy(d))
+                    && !self
+                        .sources
+                        .runtime_snapshot("exa")
+                        .is_breaker_blocking_now(now_ms)
+                {
+                    selected_source_ids.push("exa".to_string());
+                }
             }
             // Apply admission after all source additions, including Exa's companion and explicit IDs.
             if opts.explicit_sources.is_none() {
@@ -2293,6 +2373,18 @@ impl ResearchEngine {
                 {
                     continue;
                 }
+                if src_id.eq_ignore_ascii_case("opencli")
+                    && qs.iter().all(|q| {
+                        generic_opencli_final_site_blocked(
+                            &self.sources,
+                            channels_cfg,
+                            &opts.exclude_sources,
+                            q,
+                        )
+                    })
+                {
+                    continue;
+                }
                 if let Some(adapter) = resolve_adapter(src_id) {
                     let query_limit = if src_id == "obsidian_qmd" { 2 } else { 1 };
                     let queries: Vec<String> = qs.iter().take(query_limit).cloned().collect();
@@ -2368,6 +2460,16 @@ impl ResearchEngine {
                     let Some(query) = qs.first() else {
                         continue;
                     };
+                    if src_id.eq_ignore_ascii_case("opencli")
+                        && generic_opencli_final_site_blocked(
+                            &self.sources,
+                            channels_cfg,
+                            &opts.exclude_sources,
+                            query,
+                        )
+                    {
+                        continue;
+                    }
                     ledger.record_query(query);
                     let (group_key, quota_label) = resolve_quota_key(src_id);
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);

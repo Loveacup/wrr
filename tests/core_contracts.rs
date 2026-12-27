@@ -2664,7 +2664,8 @@ async fn test_v023_exa_direct_rest_adapter_and_number_one_routing_priority() {
         .select_sources("Rust tokio runtime cancellation token best practices", None, &available)
         .await
         .unwrap();
-    assert_eq!(sel_tech.selected_sources[0], "exa", "exa MUST be #1");
+    assert_eq!(sel_tech.selected_sources[0], "brave", "free web lane must be #1");
+    assert!(!sel_tech.selected_sources.contains(&"exa".to_string()));
     assert!(sel_tech.selected_sources.contains(&"tavily".to_string()));
     assert!(sel_tech.selected_sources.contains(&"brave".to_string()));
     assert!(sel_tech.selected_sources.contains(&"composio:yousearch".to_string()));
@@ -2673,25 +2674,28 @@ async fn test_v023_exa_direct_rest_adapter_and_number_one_routing_priority() {
         .select_sources("open LLM evaluation benchmark dataset", None, &available)
         .await
         .unwrap();
-    assert_eq!(sel_dataset.selected_sources[0], "exa");
+    assert_eq!(sel_dataset.selected_sources[0], "brave");
+    assert!(!sel_dataset.selected_sources.contains(&"exa".to_string()));
     assert!(sel_dataset.selected_sources.contains(&"composio:kaggle".to_string()));
 
     let sel_social = h
         .select_sources("tokio async rust reddit community discussion", None, &available)
         .await
         .unwrap();
-    assert_eq!(sel_social.selected_sources[0], "exa");
+    assert_eq!(sel_social.selected_sources[0], "brave");
+    assert!(!sel_social.selected_sources.contains(&"exa".to_string()));
     assert!(sel_social.selected_sources.contains(&"tikhub-reddit".to_string()));
     assert!(sel_social.selected_sources.contains(&"composio:reddit".to_string()));
 
-    // Even when a mock LLM judge returns free/other sources omitting "exa", enforce_exa_primary_priority promotes "exa" to #1
+    // Automatic routing never injects or promotes paid "exa" ahead of free selections.
     let mut mock_selected = vec!["brave".to_string(), "tavily".to_string(), "github".to_string()];
     enforce_exa_primary_priority(&mut mock_selected, &available);
-    assert_eq!(mock_selected[0], "exa");
+    assert_eq!(mock_selected[0], "brave");
+    assert!(!mock_selected.contains(&"exa".to_string()));
     assert!(mock_selected.contains(&"tavily".to_string()));
     assert!(mock_selected.contains(&"brave".to_string()));
 
-    // Mock LocalOpenAiJudge returning ["brave", "github"] without "exa" MUST still return "exa" #1
+    // Mock LocalOpenAiJudge returning ["brave", "github"] keeps free order and is not forced to exa.
     let llm_resp = json!({
         "choices": [{
             "message": {
@@ -2712,11 +2716,12 @@ async fn test_v023_exa_direct_rest_adapter_and_number_one_routing_priority() {
         .await
         .unwrap();
     assert_eq!(
-        llm_sel.selected_sources[0], "exa",
-        "LocalOpenAiJudge must never displace paid exa from #1"
+        llm_sel.selected_sources[0], "brave",
+        "LocalOpenAiJudge free selection must not be displaced by paid exa"
     );
+    assert!(!llm_sel.selected_sources.contains(&"exa".to_string()));
 
-    // Heuristic next-hop escalation puts "exa" #1 too
+    // Heuristic next-hop escalation is free-first too
     let dec = h
         .decide_next_hop(&HopDecisionState {
             question: "Compare Tokio vs async-std tradeoffs".into(),
@@ -2734,7 +2739,7 @@ async fn test_v023_exa_direct_rest_adapter_and_number_one_routing_priority() {
         .await
         .unwrap();
     assert!(dec.should_continue);
-    assert_eq!(dec.next_sources.first().map(String::as_str), Some("exa"));
+    assert_eq!(dec.next_sources.first().map(String::as_str), Some("brave"));
 
     srv.abort();
 }
@@ -6245,7 +6250,15 @@ srv.serve_forever()
         assert!(cn_locked.status.success(), "stderr={}", String::from_utf8_lossy(&cn_locked.stderr));
         let cn_j: serde_json::Value = serde_json::from_slice(&cn_locked.stdout).unwrap();
         assert_eq!(cn_j["source_metadata"]["tikhub-zhihu"]["skip_reason"], "skipped:paid_locked");
-        assert!(cn_j["sources_used"].as_array().unwrap().iter().any(|s| s == "opencli"));
+        assert!(
+            cn_j["sources_used"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().is_some_and(|id| id.starts_with("opencli:"))),
+            "cn-social must route to a specific verified opencli site, not generic opencli: {}",
+            cn_j["sources_used"]
+        );
         assert!(!std::fs::read_to_string(&calls_log).unwrap_or_default().contains("tikhub-zhihu"));
 
         // 2. --allow-paid unlocks paid tikhub-zhihu on CLI

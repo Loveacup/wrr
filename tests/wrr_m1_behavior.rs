@@ -14,13 +14,13 @@ use wrr::channels::{
 };
 use wrr::health_ledger::{is_recently_degraded_24h, HealthSample, ProviderHealthRecord};
 use wrr::profile::ProfileConfig;
-use wrr::secrets::SecretStore;
+use wrr::secrets::{sanitize_child_env, sanitize_std_child_env, SecretStore};
 use wrr::sources::academic::{AcademicAdapter, OpenAlexAdapter};
 use wrr::sources::endpoint_guard::{
     credential_url_allowed, is_loopback_url, is_official_origin,
 };
 use wrr::sources::opencli::{
-    is_verified_tier_a_site, query_explicitly_names_forbidden_site,
+    is_verified_tier_a_site, parse_opencli_tier_a_items, query_explicitly_names_forbidden_site,
     select_tier_a_opencli_command, validate_opencli_tier_a, verified_site_spec, OpenCliAdapter,
     OpenCliSiteAdapter, TIER_A_FORBIDDEN_6_SITES, TIER_A_VERIFIED_16_SITES,
 };
@@ -29,6 +29,7 @@ use wrr::sources::wave_a_apis::{
 };
 use wrr::sources::web_apis::BochaAdapter;
 use wrr::sources::{SourceAdapter, SourceRegistry};
+use wrr::sources::github::GitHubAdapter;
 use wrr::types::{DeliveryMode, EvidenceItem, EvidenceTier, HealthStatus, ReadDepth};
 use wrr::decision::JudgeMode;
 use wrr::verify::{QueryOptions, ResearchEngine};
@@ -188,7 +189,7 @@ impl SourceAdapter for StubSearch {
     async fn search(&self, _query: &str, _max_results: usize) -> anyhow::Result<Vec<EvidenceItem>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.return_items {
-            Ok(vec![evidence(&self.id, "stub-result")])
+            Ok(vec![evidence(&self.id, &format!("{}-result", self.id))])
         } else {
             Err(anyhow::anyhow!("stub failure"))
         }
@@ -475,6 +476,49 @@ async fn m1_valyu_dual_key_failover_single_hop_and_single_key_fallback() {
         );
     }
 
+    // 3b) 432 is not a failover quota status: single request, no backup key call.
+    let (base432, captured432) = spawn_http_stub(vec![
+        ResponseSpec::json(432, json!({"error": "vendor 432"})),
+        ResponseSpec::json(
+            200,
+            json!({"results": [{"title": "Should Not Happen", "url": "https://example.com/v432", "content": "no"}]}),
+        ),
+    ])
+    .await;
+    let valyu432 = ValyuAdapter::with_api_base(dual.clone(), format!("{}/v1", base432));
+    let err432 = valyu432.search("rust", 1).await.unwrap_err().to_string();
+    assert!(!err432.contains("valyu-work-secret-A"));
+    assert_eq!(
+        captured432.lock().unwrap().len(),
+        1,
+        "HTTP 432 must not trigger backup-key failover"
+    );
+
+    // 3c) Transport disconnect must not fail over to the backup key.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let valyu_disc = ValyuAdapter::with_api_base(dual.clone(), format!("http://{}/v1", addr));
+    let err_disc = valyu_disc.search("rust", 1).await.unwrap_err().to_string();
+    assert!(!err_disc.contains("valyu-work-secret-A"));
+    assert!(!err_disc.contains("valyu-personal-secret-B"));
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "connection drop must not fail over to backup key"
+    );
+
     // 4) No keys at all is graceful missing_config, no network.
     let missing = ValyuAdapter::new(secrets(&[]));
     assert!(missing
@@ -538,7 +582,7 @@ async fn m1_missing_keys_are_skipped_without_blocking_default_query() {
         })
         .await
         .expect("missing optional keys must not fail default query");
-    assert!(resp.evidence.iter().any(|e| e.source == "brave"));
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"), "evidence={:?} meta={:?} errors={:?}", resp.evidence, resp.source_metadata, resp.source_errors);
     assert!(calls.load(Ordering::SeqCst) >= 1);
 
     // Entire free web lane with all six new keys absent + paid locked still succeeds without error.
@@ -611,11 +655,35 @@ fn m1_opencli_allowlist_exact_16_and_forbidden_6_never_routable() {
         TIER_A_FORBIDDEN_6_SITES,
         &["dblp", "wanfang", "gov-law", "gov-policy", "aibase", "xiaoyuzhou"]
     );
-    for site in expected {
+    // Independent command expectation table (not derived from the implementation).
+    let expected_commands: [(&str, &str); 16] = [
+        ("pubmed", "search"),
+        ("openfda", "search"),
+        ("semanticscholar", "search"),
+        ("openreview", "search"),
+        ("hf", "search"),
+        ("eastmoney", "news"),
+        ("sinafinance", "news"),
+        ("36kr", "news"),
+        ("juejin", "hot"),
+        ("osv", "query"),
+        ("nvd", "cve"),
+        ("github-trending", "repos"),
+        ("mdn", "search"),
+        ("rfc", "rfc"),
+        ("endoflife", "product"),
+        ("archive", "search"),
+    ];
+    for (site, expected_cmd) in expected_commands {
         assert!(is_verified_tier_a_site(site));
         let spec = verified_site_spec(site).unwrap();
-        assert_eq!(spec.command, if site == "36kr" { "news" } else { spec.command });
-        assert!(validate_opencli_tier_a(site, spec.command).is_ok(), "{site}");
+        assert_eq!(spec.command, expected_cmd, "{site} command");
+        assert!(!spec.browser, "{site} must be zero-browser");
+        assert!(validate_opencli_tier_a(site, expected_cmd).is_ok(), "{site}");
+        assert!(
+            validate_opencli_tier_a(site, "browser-unverified").is_err(),
+            "{site} unknown command must be rejected"
+        );
         let adapter = OpenCliSiteAdapter::new(site).unwrap();
         assert_eq!(adapter.id(), format!("opencli:{site}"));
         assert_eq!(adapter.site(), site);
@@ -641,6 +709,36 @@ fn m1_opencli_allowlist_exact_16_and_forbidden_6_never_routable() {
     assert_eq!(nvd.command(), "cve");
     let juejin = OpenCliSiteAdapter::new("juejin").unwrap();
     assert_eq!(juejin.command(), "hot");
+}
+
+#[test]
+fn m1_opencli_site_items_keep_subsidiary_source_id() {
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("pubmed", "search", json!({"title": "T", "pmid": 123, "snippet": "s"})),
+        ("openfda", "search", json!({"title": "T", "id": "FDA-1"})),
+        ("semanticscholar", "search", json!({"title": "T", "paperId": "p1"})),
+        ("openreview", "search", json!({"title": "T", "forum": "abc"})),
+        ("hf", "search", json!({"title": "T", "id": "org/model"})),
+        ("eastmoney", "news", json!({"title": "T", "id": "sh600000"})),
+        ("sinafinance", "news", json!({"title": "T", "id": "s1"})),
+        ("36kr", "news", json!({"title": "T", "id": 42})),
+        ("juejin", "hot", json!({"title": "T", "id": 43})),
+        ("osv", "query", json!({"title": "T", "id": "PYSEC-1"})),
+        ("nvd", "cve", json!({"title": "T", "id": "CVE-2024-1"})),
+        ("github-trending", "repos", json!({"title": "T", "full_name": "a/b"})),
+        ("mdn", "search", json!({"title": "T", "slug": "Web/API"})),
+        ("rfc", "rfc", json!({"title": "T", "number": 9110})),
+        ("endoflife", "product", json!({"title": "T", "product": "nodejs"})),
+        ("archive", "search", json!({"title": "T", "identifier": "abc"})),
+    ];
+    for (site, command, entry) in cases {
+        let query = if command == "hot" { "hot" } else { "rust" };
+        let items = parse_opencli_tier_a_items(site, command, query, &json!({"data": [entry]}), 3);
+        assert_eq!(items.len(), 1, "{site} should parse one item");
+        assert_eq!(items[0].source, format!("opencli:{site}"), "{site} source id");
+        let adapter = OpenCliSiteAdapter::new(site).unwrap();
+        assert_eq!(items[0].source, adapter.id(), "{site} id matches explicit adapter id");
+    }
 }
 
 #[tokio::test]
@@ -976,20 +1074,31 @@ async fn m1_degraded_group_member_is_demoted_to_tail_but_explicit_sources_win() 
 }
 
 fn synthetic_isolated_profile(tenant: &str) -> ProfileConfig {
-    let p = ProfileConfig {
+    let tenant_specific = match tenant {
+        "aidali" => "x_public",
+        "zhongye" => "bilibili_public",
+        "shared" => "raw_md",
+        "person-dasheng" => "defuddle",
+        "person-naomi" => "html_parser",
+        other => panic!("unexpected synthetic tenant {other}"),
+    };
+    ProfileConfig {
         disable_remote_fallback: true,
         github_public_only: true,
         fetch_bridge: None,
+        obsidian_vault_roots: vec![format!("/synthetic/{tenant}/vault")],
+        tenant_taint: vec![format!("tenant:{tenant}")],
+        allow_paid_providers: Some(false),
         disabled_sources: vec![
             "obsidian_qmd".into(),
             "linear".into(),
             "hindsight".into(),
             "sag".into(),
+            "academic".into(),
+            tenant_specific.into(),
         ],
         ..Default::default()
-    };
-    let _ = tenant;
-    p
+    }
 }
 
 #[tokio::test]
@@ -1056,7 +1165,7 @@ async fn m1_isolated_seat_default_public_query_succeeds() {
         })
         .await
         .expect("isolated default public query must succeed");
-    assert!(resp.evidence.iter().any(|e| e.source == "brave"));
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"), "evidence={:?} meta={:?} errors={:?}", resp.evidence, resp.source_metadata, resp.source_errors);
     assert!(calls.load(Ordering::SeqCst) >= 1);
     // No private vault source may appear in response evidence/sources.
     assert!(!resp
@@ -1107,4 +1216,747 @@ async fn m1_new_key_env_names_are_exact_and_valyu_work_first() {
     assert!(empty.get_bocha_api_key().await.is_none());
     assert!(empty.get_serper_api_key().await.is_none());
     assert!(empty.get_valyu_api_keys().await.is_empty());
+}
+
+
+fn mock_opencli_spawn_log(dir: &std::path::Path, name: &str) -> (String, std::path::PathBuf) {
+    let log = dir.join(format!("{name}.args.log"));
+    let script = dir.join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() });
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\necho %*>>\"{}\"\r\necho {{\"ok\":true,\"data\":[]}}\r\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{{\"ok\":true,\"data\":[]}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (script.to_string_lossy().to_string(), log)
+}
+
+fn engine_with_profile_and_stubs(
+    dir: &std::path::Path,
+    profile: ProfileConfig,
+    sec: SecretStore,
+    stubs: Vec<Arc<dyn SourceAdapter>>,
+) -> ResearchEngine {
+    let mut reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
+        .with_profile(profile.clone());
+    for stub in stubs {
+        reg = reg.with_adapter(stub);
+    }
+    ResearchEngine::with_components(JudgeMode::Heuristic, sec, reg)
+        .with_profile(profile)
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_cache_dir(dir.join("cache"))
+        .with_state_dir(dir.join("state"))
+}
+
+#[tokio::test]
+async fn m1_b1_generic_opencli_final_site_disabled_or_excluded_zero_spawn_and_cn_social_has_no_generic() {
+    let builtin = builtin_default_channels();
+    let cn: Vec<&str> = builtin
+        .group("group/cn-social")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert!(!cn.contains(&"opencli"), "cn-social must not include generic opencli: {cn:?}");
+    for required in [
+        "bridge:bilibili_search",
+        "opencli:eastmoney",
+        "opencli:sinafinance",
+        "opencli:36kr",
+        "opencli:juejin",
+    ] {
+        assert!(cn.contains(&required), "cn-social missing {required}");
+    }
+    let candidate = parse_and_validate_channels(
+        include_str!("../channels.v05-m1-candidate.json").as_bytes(),
+    )
+    .unwrap();
+    let cand_cn: Vec<&str> = candidate
+        .group("group/cn-social")
+        .unwrap()
+        .sorted_members()
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert!(
+        !cand_cn.contains(&"opencli"),
+        "candidate cn-social must not include generic opencli: {cand_cn:?}"
+    );
+
+    // 1) disabled academic: generic opencli asked for pubmed must not spawn.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = mock_opencli_spawn_log(dir.path(), "mock-opencli-b1a");
+        let profile = ProfileConfig {
+            disabled_sources: vec!["academic".into()],
+            ..Default::default()
+        };
+        let sec = secrets(&[]);
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile,
+            sec,
+            vec![Arc::new(OpenCliAdapter::with_bin(bin))],
+        );
+        let _ = engine
+            .run_query(QueryOptions {
+                question: "pubmed rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["opencli".into()]),
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            !log.exists(),
+            "disabled academic must prevent generic opencli from spawning pubmed: {:?}",
+            log.exists().then(|| std::fs::read_to_string(&log).unwrap_or_default())
+        );
+    }
+
+    // 2) --exclude opencli:pubmed: generic opencli asked for pubmed must not spawn.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = mock_opencli_spawn_log(dir.path(), "mock-opencli-b1b");
+        let profile = ProfileConfig::default();
+        let sec = secrets(&[]);
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile,
+            sec,
+            vec![Arc::new(OpenCliAdapter::with_bin(bin))],
+        );
+        let _ = engine
+            .run_query(QueryOptions {
+                question: "pubmed rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["opencli".into()]),
+                exclude_sources: vec!["opencli:pubmed".into()],
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(!log.exists(), "excluded opencli:pubmed must prevent generic opencli spawn");
+    }
+
+    // 3) direct site explicit + exclude: zero spawn.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = mock_opencli_spawn_log(dir.path(), "mock-opencli-b1c");
+        let profile = ProfileConfig::default();
+        let sec = secrets(&[]);
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile,
+            sec,
+            vec![Arc::new(OpenCliSiteAdapter::with_bin("pubmed", bin).unwrap())],
+        );
+        let _ = engine
+            .run_query(QueryOptions {
+                question: "rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["opencli:pubmed".into()]),
+                exclude_sources: vec!["opencli:pubmed".into()],
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await;
+        assert!(!log.exists(), "excluded explicit opencli:pubmed must never spawn");
+    }
+
+    // 4) alias `academic` and whole `group/academic` with academic disabled: zero spawn.
+    for (label, opts) in [
+        (
+            "alias",
+            QueryOptions {
+                question: "rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["academic".into()]),
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "group",
+            QueryOptions {
+                question: "rust".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["group/academic".into()]),
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = mock_opencli_spawn_log(dir.path(), &format!("mock-opencli-b1-{label}"));
+        let profile = ProfileConfig {
+            disabled_sources: vec!["academic".into()],
+            ..Default::default()
+        };
+        let sec = secrets(&[]);
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile,
+            sec,
+            vec![
+                Arc::new(OpenCliAdapter::with_bin(bin.clone())),
+                Arc::new(OpenCliSiteAdapter::with_bin("pubmed", bin).unwrap()),
+            ],
+        );
+        let _ = engine.run_query(opts).await;
+        assert!(!log.exists(), "disabled academic {label} must never spawn opencli");
+    }
+}
+
+const PROBE_SECRET_KEYS: [&str; 7] = [
+    "OPENALEX_API_KEY",
+    "LINKUP_API_KEY",
+    "BOCHA_API_KEY",
+    "SERPER_API_KEY",
+    "VALYU_API_KEY_WORK",
+    "VALYU_API_KEY_PERSONAL",
+    "VALYU_API_KEY",
+];
+
+#[test]
+fn m1_child_env_presence_probe_helper() {
+    if std::env::var_os("WRR_ENV_PROBE").is_none() {
+        return;
+    }
+    let bits: String = PROBE_SECRET_KEYS
+        .iter()
+        .map(|k| if std::env::var_os(k).is_some() { '1' } else { '0' })
+        .collect();
+    println!("WRR_ENV_BITS={bits}");
+}
+
+fn parse_probe_bits(stdout: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("WRR_ENV_BITS="))
+        .unwrap_or_else(|| panic!("probe helper produced no bits: {text}"))
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+async fn m1_b2_six_keys_and_legacy_valyu_never_inherited_by_children_while_adapters_can_read() {
+    let exe = std::env::current_exe().unwrap();
+    let args = ["--exact", "m1_child_env_presence_probe_helper", "--nocapture"];
+
+    // Sync std child.
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args)
+        .env("WRR_ENV_PROBE", "1")
+        .env("HOME", std::env::temp_dir())
+        .env("USERPROFILE", std::env::temp_dir());
+    for (i, key) in PROBE_SECRET_KEYS.iter().enumerate() {
+        cmd.env(key, format!("fake-secret-{i}"));
+    }
+    sanitize_std_child_env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "sync probe failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(parse_probe_bits(&out.stdout), "0000000", "sync child must only see absence bits");
+
+    // Async tokio child.
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.args(args)
+        .env("WRR_ENV_PROBE", "1")
+        .env("HOME", std::env::temp_dir())
+        .env("USERPROFILE", std::env::temp_dir());
+    for (i, key) in PROBE_SECRET_KEYS.iter().enumerate() {
+        cmd.env(key, format!("fake-secret-{i}"));
+    }
+    sanitize_child_env(&mut cmd);
+    let out = cmd.output().await.unwrap();
+    assert!(out.status.success(), "async probe failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(parse_probe_bits(&out.stdout), "0000000", "async child must only see absence bits");
+
+    // Authorized official adapters still read the same keys via SecretStore.
+    let all = secrets(&[
+        ("OPENALEX_API_KEY", "k-oa"),
+        ("LINKUP_API_KEY", "k-lu"),
+        ("BOCHA_API_KEY", "k-bo"),
+        ("SERPER_API_KEY", "k-se"),
+        ("VALYU_API_KEY_WORK", "k-vw"),
+        ("VALYU_API_KEY_PERSONAL", "k-vp"),
+    ]);
+    assert_eq!(all.get_openalex_api_key().await.as_deref(), Some("k-oa"));
+    assert_eq!(all.get_linkup_api_key().await.as_deref(), Some("k-lu"));
+    assert_eq!(all.get_bocha_api_key().await.as_deref(), Some("k-bo"));
+    assert_eq!(all.get_serper_api_key().await.as_deref(), Some("k-se"));
+    assert_eq!(
+        all.get_valyu_api_keys().await,
+        vec!["k-vw".to_string(), "k-vp".to_string()]
+    );
+    let legacy = secrets(&[("VALYU_API_KEY", "k-vl")]);
+    assert_eq!(legacy.get_valyu_api_keys().await, vec!["k-vl".to_string()]);
+}
+
+#[tokio::test]
+async fn m1_b3_linkup_depth_only_explicit_deep_for_direct_and_group_multi_hop() {
+    // Explicit `--sources linkup` with max_hops=2 and no --deep must still send standard depth.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, captured) = spawn_http_stub(vec![ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Linkup Hit", "url": "https://example.com/l", "snippet": "ok"}]}),
+        )])
+        .await;
+        let sec = secrets(&[("LINKUP_API_KEY", "linkup-depth-key")]);
+        let linkup = LinkupAdapter::with_api_base(sec.clone(), format!("{}/v1", base));
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            ProfileConfig::default(),
+            sec,
+            vec![Arc::new(linkup)],
+        );
+        let _ = engine
+            .run_query(QueryOptions {
+                question: "rust async".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["linkup".into()]),
+                delivery_mode: DeliveryMode::Batch,
+                max_hops: 2,
+                ..Default::default()
+            }
+            .with_depth(false, Some(2)))
+            .await
+            .unwrap();
+        let reqs = captured.lock().unwrap();
+        assert!(!reqs.is_empty(), "direct linkup must have been called");
+        for req in reqs.iter() {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["depth"], "standard", "direct linkup without --deep must stay standard");
+        }
+    }
+
+    // Group web path also sends standard depth without explicit --deep.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, captured) = spawn_http_stub(vec![ResponseSpec::json(
+            200,
+            json!({"results": [{"name": "Linkup Group Hit", "url": "https://example.com/g", "snippet": "ok"}]}),
+        )])
+        .await;
+        let sec = secrets(&[("LINKUP_API_KEY", "linkup-depth-key")]);
+        let linkup = LinkupAdapter::with_api_base(sec.clone(), format!("{}/v1", base));
+        let brave_calls = Arc::new(AtomicUsize::new(0));
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            ProfileConfig::default(),
+            sec,
+            vec![
+                Arc::new(StubSearch {
+                    id: "brave".into(),
+                    calls: brave_calls.clone(),
+                    return_items: false,
+                }),
+                Arc::new(linkup),
+            ],
+        );
+        let _ = engine
+            .run_query(QueryOptions {
+                question: "rust async".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["group/web".into()]),
+                delivery_mode: DeliveryMode::Batch,
+                max_hops: 2,
+                allow_paid_providers: false,
+                ..Default::default()
+            }
+            .with_depth(false, Some(2)))
+            .await
+            .unwrap();
+        let reqs = captured.lock().unwrap();
+        assert!(!reqs.is_empty(), "group web must reach linkup after brave failure");
+        for req in reqs.iter() {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["depth"], "standard", "group linkup without --deep must stay standard");
+        }
+    }
+
+    // Jev multi-hop and max_hops>1 never set deep implicitly; only explicit deep does.
+    let hops_only = QueryOptions {
+        judge_mode: JudgeMode::Auto,
+        delivery_mode: DeliveryMode::Batch,
+        ..Default::default()
+    }
+    .with_depth(false, Some(2));
+    assert!(!hops_only.deep);
+    assert_eq!(hops_only.max_hops, 2);
+    let jev = QueryOptions {
+        judge_mode: JudgeMode::Jev,
+        delivery_mode: DeliveryMode::Batch,
+        ..Default::default()
+    }
+    .with_depth(false, None);
+    assert!(!jev.deep, "Jev multi-hop without --deep must stay non-deep");
+    assert!(jev.max_hops > 1);
+    let explicit_deep = QueryOptions {
+        judge_mode: JudgeMode::Auto,
+        delivery_mode: DeliveryMode::Batch,
+        ..Default::default()
+    }
+    .with_depth(true, Some(2));
+    assert!(explicit_deep.deep, "explicit --deep sets deep");
+}
+
+#[tokio::test]
+async fn m1_b4_mixed_direct_group_and_degraded_free_lane_keep_exa_zero_on_brave_hit() {
+    // 1) --sources github --group web --allow-paid: github runs directly; brave hit stops exa.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let github_calls = Arc::new(AtomicUsize::new(0));
+        let brave_calls = Arc::new(AtomicUsize::new(0));
+        let exa_calls = Arc::new(AtomicUsize::new(0));
+        let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            ProfileConfig::default(),
+            sec,
+            vec![
+                Arc::new(StubSearch {
+                    id: "github".into(),
+                    calls: github_calls.clone(),
+                    return_items: true,
+                }),
+                Arc::new(StubSearch {
+                    id: "brave".into(),
+                    calls: brave_calls.clone(),
+                    return_items: true,
+                }),
+                Arc::new(StubSearch {
+                    id: "exa".into(),
+                    calls: exa_calls.clone(),
+                    return_items: true,
+                }),
+            ],
+        );
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "rust async".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["github".into()]),
+                groups: vec!["web".into()],
+                allow_paid_providers: true,
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(github_calls.load(Ordering::SeqCst), 1, "direct github must run");
+        assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "group web brave must run");
+        assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "brave hit must prevent paid exa call");
+        assert!(resp.evidence.iter().any(|e| e.source == "github"));
+        assert!(resp.evidence.iter().any(|e| e.source == "brave"), "evidence={:?} meta={:?} errors={:?}", resp.evidence, resp.source_metadata, resp.source_errors);
+        assert!(!resp.evidence.iter().any(|e| e.source == "exa"));
+    }
+
+    // 2) Pure group web with only Brave + Exa; Brave has two recent failures (no open breaker)
+    //    but must still run before paid Exa and its hit stops Exa.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ledger = HashMap::from([(
+            "brave".to_string(),
+            ProviderHealthRecord {
+                quota_group: "brave".into(),
+                samples_24h: vec![
+                    HealthSample { ts_ms: now - 2000, latency_ms: 5, ok: false },
+                    HealthSample { ts_ms: now - 1000, latency_ms: 5, ok: false },
+                ],
+                ..Default::default()
+            },
+        )]);
+        std::fs::write(
+            state_dir.join("health-ledger.json"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let brave_calls = Arc::new(AtomicUsize::new(0));
+        let exa_calls = Arc::new(AtomicUsize::new(0));
+        let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+        let profile = ProfileConfig {
+            disabled_sources: vec![
+                "linkup".into(),
+                "monid:tinyfish_search".into(),
+                "valyu".into(),
+                "composio:yousearch".into(),
+                "bridge:wiki_zh".into(),
+                "bridge:wiki_en".into(),
+                "tavily".into(),
+                "bocha".into(),
+                "serper".into(),
+            ],
+            ..Default::default()
+        };
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile,
+            sec,
+            vec![
+                Arc::new(StubSearch {
+                    id: "brave".into(),
+                    calls: brave_calls.clone(),
+                    return_items: true,
+                }),
+                Arc::new(StubSearch {
+                    id: "exa".into(),
+                    calls: exa_calls.clone(),
+                    return_items: true,
+                }),
+            ],
+        );
+        let resp = engine
+            .run_query(QueryOptions {
+                question: "rust async".into(),
+                judge_mode: JudgeMode::Heuristic,
+                explicit_sources: Some(vec!["group/web".into()]),
+                allow_paid_providers: true,
+                delivery_mode: DeliveryMode::Fast,
+                max_hops: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "degraded free brave runs before paid exa");
+        assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "brave hit stops paid exa");
+        assert!(resp.evidence.iter().any(|e| e.source == "brave"), "evidence={:?} meta={:?} errors={:?}", resp.evidence, resp.source_metadata, resp.source_errors);
+        assert!(!resp.evidence.iter().any(|e| e.source == "exa"));
+    }
+}
+
+#[tokio::test]
+async fn m1_b5_automatic_query_never_forces_exa_when_brave_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+    let engine = engine_with_profile_and_stubs(
+        dir.path(),
+        ProfileConfig::default(),
+        sec,
+        vec![
+            Arc::new(StubSearch {
+                id: "brave".into(),
+                calls: brave_calls.clone(),
+                return_items: true,
+            }),
+            Arc::new(StubSearch {
+                id: "exa".into(),
+                calls: exa_calls.clone(),
+                return_items: true,
+            }),
+        ],
+    );
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "aurora storm forecast".into(),
+            judge_mode: JudgeMode::Heuristic,
+            allow_paid_providers: true,
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("automatic free-first query must succeed");
+    assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "brave must run automatically");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "automatic path must not force paid exa after brave success");
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"), "evidence={:?} meta={:?} errors={:?}", resp.evidence, resp.source_metadata, resp.source_errors);
+    assert!(!resp.evidence.iter().any(|e| e.source == "exa"));
+}
+
+#[tokio::test]
+async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok_academic_zero() {
+    let tenants = ["aidali", "zhongye", "shared", "person-dasheng", "person-naomi"];
+    let profiles: Vec<ProfileConfig> = tenants
+        .iter()
+        .map(|t| synthetic_isolated_profile(t))
+        .collect();
+    let signatures: std::collections::HashSet<String> = profiles
+        .iter()
+        .map(|p| {
+            format!(
+                "{}|{}|{}",
+                p.tenant_taint.join(","),
+                p.obsidian_vault_roots.join(","),
+                p.disabled_sources.join(",")
+            )
+        })
+        .collect();
+    assert_eq!(signatures.len(), 5, "five synthetic tenant configurations must be distinct");
+
+    let private_repo_response = json!({
+        "items": [{
+            "full_name": "tenant/private-secret",
+            "html_url": "https://github.com/tenant/private-secret",
+            "private": true,
+            "description": "PRIVATE_STUB_SECRET_DO_NOT_SURFACE",
+            "stargazers_count": 7
+        }]
+    });
+    let academic_ids = [
+        "openalex",
+        "arxiv",
+        "opencli:pubmed",
+        "opencli:semanticscholar",
+        "opencli:openreview",
+        "opencli:hf",
+        "valyu",
+    ];
+
+    for (tenant, profile) in tenants.iter().zip(profiles.iter()) {
+        assert!(profile.is_isolated());
+        assert!(profile.effective_github_public_only());
+        let dir = tempfile::tempdir().unwrap();
+        let (gh_base, _gh_cap) = spawn_http_stub(vec![
+            ResponseSpec::json(200, private_repo_response.clone()),
+            ResponseSpec::json(200, private_repo_response.clone()),
+        ])
+        .await;
+        let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
+        let gh = GitHubAdapter::with_api_base(sec.clone(), gh_base, None).with_profile(profile.clone());
+        let brave_calls = Arc::new(AtomicUsize::new(0));
+        let mut stubs: Vec<Arc<dyn SourceAdapter>> = vec![
+            Arc::new(gh),
+            Arc::new(StubSearch {
+                id: "brave".into(),
+                calls: brave_calls.clone(),
+                return_items: true,
+            }),
+        ];
+        let mut academic_counters: HashMap<String, Arc<AtomicUsize>> = HashMap::new();
+        for id in academic_ids {
+            let counter = Arc::new(AtomicUsize::new(0));
+            academic_counters.insert(id.to_string(), counter.clone());
+            stubs.push(Arc::new(StubSearch {
+                id: id.to_string(),
+                calls: counter,
+                return_items: true,
+            }));
+        }
+        let engine = engine_with_profile_and_stubs(
+            dir.path(),
+            profile.clone(),
+            sec,
+            stubs,
+        );
+
+        // 1) Private explicit sources rejected fail-closed.
+        for private_id in ["obsidian_qmd", "linear", "hindsight", "sag"] {
+            let res = engine
+                .run_query(QueryOptions {
+                    question: "private notes".into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    explicit_sources: Some(vec![private_id.into()]),
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await;
+            assert!(res.is_err(), "{tenant}: private source {private_id} must be rejected");
+        }
+
+        // 2) Actual private GitHub stub response produces no evidence.
+        {
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: "rust tokio".into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    explicit_sources: Some(vec!["github".into()]),
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await;
+            if let Ok(resp) = resp {
+                assert!(
+                    !resp.evidence.iter().any(|e| e.source == "github"
+                        || e.title.contains("private-secret")
+                        || e.snippet.contains("PRIVATE_STUB_SECRET")
+                        || e.locator.contains("private-secret")),
+                    "{tenant}: private GitHub stub response must not produce results: {:?}",
+                    resp.evidence
+                );
+            }
+        }
+
+        // 3) Default public query still succeeds via brave.
+        {
+            let resp = engine
+                .run_query(QueryOptions {
+                    question: "rust tokio async".into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{tenant}: default public query must succeed: {e}"));
+            assert!(resp.evidence.iter().any(|e| e.source == "brave"), "{tenant}");
+            assert!(brave_calls.load(Ordering::SeqCst) >= 1, "{tenant}");
+            assert!(!resp
+                .evidence
+                .iter()
+                .any(|e| matches!(e.source.as_str(), "obsidian_qmd" | "linear" | "hindsight" | "sag")));
+        }
+
+        // 4) Academic whole group and alias make zero calls.
+        for (kind, sources) in [
+            ("group", vec!["group/academic".to_string()]),
+            ("alias", vec!["academic".to_string()]),
+        ] {
+            let res = engine
+                .run_query(QueryOptions {
+                    question: "rust paper".into(),
+                    judge_mode: JudgeMode::Heuristic,
+                    explicit_sources: Some(sources),
+                    allow_paid_providers: true,
+                    delivery_mode: DeliveryMode::Fast,
+                    max_hops: 1,
+                    ..Default::default()
+                })
+                .await;
+            let _ = res;
+            for id in academic_ids {
+                assert_eq!(
+                    academic_counters[id].load(Ordering::SeqCst),
+                    0,
+                    "{tenant}: disabled academic {kind} must make zero calls to {id}"
+                );
+            }
+        }
+    }
 }

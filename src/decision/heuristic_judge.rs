@@ -216,16 +216,19 @@ impl DecisionJudge for HeuristicJudge {
             }
         };
 
-        // Paid primary Exa Direct REST is ALWAYS #1 for external web/research queries when healthy,
-        // paired with independent multi-family web search companions.
-        if has("exa") {
-            push_unique(&mut selected, "exa");
+        // Free-first external web/research search companions. Paid Exa is only a fallback
+        // when no healthy free web source exists; it is never injected ahead of free lanes.
+        if has("brave") {
+            push_unique(&mut selected, "brave");
         }
         if has("tavily") {
             push_unique(&mut selected, "tavily");
         }
-        if has("brave") {
-            push_unique(&mut selected, "brave");
+        if has("linkup") {
+            push_unique(&mut selected, "linkup");
+        }
+        if has("valyu") {
+            push_unique(&mut selected, "valyu");
         }
         if has("composio:yousearch") {
             push_unique(&mut selected, "composio:yousearch");
@@ -233,13 +236,23 @@ impl DecisionJudge for HeuristicJudge {
         if has("bocha") {
             push_unique(&mut selected, "bocha");
         }
-        if !has("exa")
-            && !has("tavily")
-            && !has("brave")
-            && !has("composio:yousearch")
-            && has("monid:tinyfish_search")
-        {
+        if has("serper") {
+            push_unique(&mut selected, "serper");
+        }
+        if has("monid:tinyfish_search") {
             push_unique(&mut selected, "monid:tinyfish_search");
+        }
+        if !has("brave")
+            && !has("tavily")
+            && !has("linkup")
+            && !has("valyu")
+            && !has("composio:yousearch")
+            && !has("bocha")
+            && !has("serper")
+            && !has("monid:tinyfish_search")
+            && has("exa")
+        {
+            push_unique(&mut selected, "exa");
         }
 
         // Always consider internal vault alongside external sources (equal-rights routing)
@@ -648,10 +661,11 @@ impl DecisionJudge for HeuristicJudge {
             if next_queries.is_empty() {
                 next_queries.push(format!("{} limitations criticism benchmark", state.question));
             }
-            next_sources.push("exa".to_string());
-            next_sources.push("tavily".to_string());
             next_sources.push("brave".to_string());
+            next_sources.push("tavily".to_string());
             next_sources.push("composio:yousearch".to_string());
+            next_sources.push("linkup".to_string());
+            next_sources.push("valyu".to_string());
             next_sources.push("github".to_string());
             next_sources.push("academic".to_string());
         }

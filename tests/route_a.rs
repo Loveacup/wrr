@@ -104,20 +104,36 @@ fn cargo_tests_never_write_inherited_cache() {
 #[test]
 fn deep_overrides_fast_and_single_source() {
     use wrr::{decision::JudgeMode, types::DeliveryMode, verify::QueryOptions};
-    for (deep, hops, judge_mode) in [
-        (true, None, JudgeMode::Auto),
-        (false, Some(2), JudgeMode::Auto),
-        (false, None, JudgeMode::Jev),
-    ] {
-        let opts = QueryOptions {
-            judge_mode,
-            delivery_mode: DeliveryMode::Fast,
-            explicit_sources: Some(vec!["obsidian_qmd".into()]),
-            ..Default::default()
-        }
-        .with_depth(deep, hops);
-        assert!(opts.deep && opts.max_hops > 1 && opts.delivery_mode != DeliveryMode::Fast);
+    let explicit_deep = QueryOptions {
+        judge_mode: JudgeMode::Auto,
+        delivery_mode: DeliveryMode::Fast,
+        explicit_sources: Some(vec!["obsidian_qmd".into()]),
+        ..Default::default()
     }
+    .with_depth(true, None);
+    assert!(
+        explicit_deep.deep
+            && explicit_deep.max_hops > 1
+            && explicit_deep.delivery_mode != DeliveryMode::Fast
+    );
+
+    let max_hops_only = QueryOptions {
+        judge_mode: JudgeMode::Auto,
+        delivery_mode: DeliveryMode::Fast,
+        explicit_sources: Some(vec!["obsidian_qmd".into()]),
+        ..Default::default()
+    }
+    .with_depth(false, Some(2));
+    assert!(!max_hops_only.deep && max_hops_only.max_hops == 2);
+
+    let jev_multihop = QueryOptions {
+        judge_mode: JudgeMode::Jev,
+        delivery_mode: DeliveryMode::Fast,
+        explicit_sources: Some(vec!["obsidian_qmd".into()]),
+        ..Default::default()
+    }
+    .with_depth(false, None);
+    assert!(!jev_multihop.deep, "only explicit --deep may set deep");
 }
 
 #[test]

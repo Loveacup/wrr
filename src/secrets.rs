@@ -23,6 +23,13 @@ const SENSITIVE_CONTROL_VARS: &[&str] = &[
     "WRR_SERVE_TOKEN",
     "WRR_SAG_TOKEN",
     "HITHINK_FINANCE_API_KEY",
+    "OPENALEX_API_KEY",
+    "LINKUP_API_KEY",
+    "BOCHA_API_KEY",
+    "SERPER_API_KEY",
+    "VALYU_API_KEY_WORK",
+    "VALYU_API_KEY_PERSONAL",
+    "VALYU_API_KEY",
 ];
 
 /// Keep dedicated credentials and routing controls out of tool environments.

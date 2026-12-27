@@ -2,6 +2,7 @@
 //! origin, or to a loopback test stub (public hooks used by offline tests). Redirects are never
 //! followed so auth headers can never be forwarded to a cross-host hop.
 
+use anyhow::{anyhow, Result};
 use url::Url;
 
 pub fn is_loopback_url(raw: &str) -> bool {
@@ -64,13 +65,37 @@ pub fn resolve_loopback_or_official(provider: &str, candidate: &str, official: &
     official.trim_end_matches('/').to_string()
 }
 
-pub fn no_redirect_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+/// Fail-closed no-redirect HTTP client. Construction errors are retained and every request
+/// returns an error; we never fall back to reqwest's default redirect-following client.
+#[derive(Clone)]
+pub struct NoRedirectClient {
+    inner: std::result::Result<reqwest::Client, String>,
+}
+
+impl NoRedirectClient {
+    fn client(&self) -> Result<&reqwest::Client> {
+        self.inner
+            .as_ref()
+            .map_err(|reason| anyhow!("no_redirect_client_build_failed: {reason}"))
+    }
+
+    pub fn get(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self.client()?.get(url))
+    }
+
+    pub fn post(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self.client()?.post(url))
+    }
+}
+
+pub fn no_redirect_client(timeout_secs: u64) -> NoRedirectClient {
+    let inner = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_default()
+        .map_err(|err| err.to_string());
+    NoRedirectClient { inner }
 }
 
 /// True when a request URL is allowed to receive provider credentials: exact official origin
@@ -107,4 +132,20 @@ pub fn openalex_credential_url_allowed(url: &str) -> bool {
         && u.port_or_known_default() == Some(443)
         && u.username().is_empty()
         && u.password().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NoRedirectClient;
+
+    #[test]
+    fn no_redirect_client_failure_is_closed_not_default_client() {
+        let broken = NoRedirectClient {
+            inner: Err("synthetic_builder_failure".into()),
+        };
+        let get_err = broken.get("https://example.invalid/").expect_err("get must fail closed");
+        let post_err = broken.post("https://example.invalid/").expect_err("post must fail closed");
+        assert!(get_err.to_string().contains("no_redirect_client_build_failed"));
+        assert!(post_err.to_string().contains("no_redirect_client_build_failed"));
+    }
 }
