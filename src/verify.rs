@@ -52,6 +52,23 @@ impl std::fmt::Display for BreakerSkippedError {
 
 impl std::error::Error for BreakerSkippedError {}
 
+fn is_upstream_degradation_reason(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "missing_config" | "optional_unconfigured" | "skipped:missing_config"
+    )
+}
+
+fn hop_result_class(raw_candidates: usize, upstream_failure: bool) -> String {
+    if raw_candidates > 0 {
+        "observed".to_string()
+    } else if upstream_failure {
+        "empty_upstream_error".to_string()
+    } else {
+        "empty_verified".to_string()
+    }
+}
+
 fn build_skipped_source_metadata(
     skip_marker: &'static str,
     blocked_key: &str,
@@ -1883,6 +1900,7 @@ impl ResearchEngine {
         let mut active_checkpoint: Option<HostCheckpoint> = None;
         let mut pending_next_queries: Vec<String> = Vec::new();
         let mut pending_next_sources: Vec<String> = Vec::new();
+        let mut response_degraded = false;
         let mut rerank_cache: HashMap<(String, u8, u8, u64, u64), CachedRerank> = HashMap::new();
         let mut tried_source_queries: HashSet<(String, String)> = ledger
             .hop_trace
@@ -1897,6 +1915,7 @@ impl ResearchEngine {
 
         for hop in 1..=effective_max_hops {
             let hop_t0 = Instant::now();
+            let mut hop_upstream_failure = false;
             let plan_t0 = Instant::now();
             let mut judge_ms: u64;
             let prev_families = ledger.independent_primary_families();
@@ -2142,6 +2161,9 @@ impl ResearchEngine {
                     if let Some((skip_marker, blocked_key, rt, remaining_ms)) =
                         self.sources.blocked_skip_info(id, group.as_deref(), now_ms)
                     {
+                        if skip_marker != "skipped:missing_config" {
+                            hop_upstream_failure = true;
+                        }
                         let bridge_entry = bridge
                             .get(id)
                             .and_then(|a| serde_json::to_value(&a.entry).ok());
@@ -2167,6 +2189,7 @@ impl ResearchEngine {
                             "skipped:cooldown_429"
                         };
                         let remaining_ms = notice.until_ms.saturating_sub(now_ms_u64);
+                        hop_upstream_failure = true;
                         source_metadata.insert(
                             id.clone(),
                             json!({
@@ -2416,6 +2439,8 @@ impl ResearchEngine {
                 }
             };
 
+            let hop_metric_ids = selected_source_ids.clone();
+            let runtime_baseline = self.sources.runtime_metric_baseline(&hop_metric_ids);
             let mut search_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
             let mut search_futs = Vec::new();
             for (src_id, qs) in &dialect_queries {
@@ -2614,6 +2639,9 @@ impl ResearchEngine {
                     }
                     Err(e) => {
                         if let Some(skipped) = e.downcast_ref::<BreakerSkippedError>() {
+                            if skipped.skip_marker != "skipped:missing_config" {
+                                hop_upstream_failure = true;
+                            }
                             let bridge_entry = bridge
                                 .get(&src)
                                 .and_then(|a| serde_json::to_value(&a.entry).ok());
@@ -2637,6 +2665,9 @@ impl ResearchEngine {
                                 }
                             }
                             let (_, reason) = classify_error(&e.to_string());
+                            if is_upstream_degradation_reason(&reason) {
+                                hop_upstream_failure = true;
+                            }
                             if let Some(adapter) = bridge.get(&src) {
                                 let state = self.sources.runtime_snapshot(&src);
                                 source_metadata.insert(src.clone(), json!({
@@ -2648,6 +2679,9 @@ impl ResearchEngine {
                         }
                     }
                 }
+            }
+            if hop_upstream_failure {
+                response_degraded = true;
             }
             if let Some(ce) = first_captcha_err {
                 if selected_source_ids.len() == 1
@@ -2883,7 +2917,7 @@ impl ResearchEngine {
                 early_stop_reason = Some(reason.clone());
                 last_rationale = reason.clone();
                 last_sufficient = pre_rerank_families >= 1;
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -2906,7 +2940,7 @@ impl ResearchEngine {
                     attempts: runtime_attempts,
                     breaker_state: runtime_state,
                     actual_model: last_actual_model.clone(),
-                    result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
+                    result_class: hop_result_class(raw_candidates_count, hop_upstream_failure),
                 };
                 if let Some(ref mut emit) = emitter {
                     emit(json!({ "event": "hop_complete", "hop": hop, "trace": trace }));
@@ -3065,7 +3099,7 @@ impl ResearchEngine {
                     last_sufficient = cur_families >= 1;
                 }
                 last_rationale = breaker_reason.clone();
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -3088,7 +3122,7 @@ impl ResearchEngine {
                     attempts: runtime_attempts,
                     breaker_state: runtime_state,
                     actual_model: last_actual_model.clone(),
-                    result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
+                    result_class: hop_result_class(raw_candidates_count, hop_upstream_failure),
                 };
                 if let Some(ref mut emit) = emitter {
                     emit(json!({ "event": "hop_complete", "hop": hop, "trace": trace }));
@@ -3232,7 +3266,7 @@ impl ResearchEngine {
                 "stop_insufficient"
             };
 
-            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics(&selected_source_ids);
+            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
             let trace = HopTrace {
                 hop,
                 judge_backend: last_judge_backend.clone(),
@@ -3255,7 +3289,7 @@ impl ResearchEngine {
                 attempts: runtime_attempts,
                 breaker_state: runtime_state,
                 actual_model: last_actual_model.clone(),
-                result_class: if raw_candidates_count == 0 { "empty".to_string() } else { "observed".to_string() },
+                result_class: hop_result_class(raw_candidates_count, hop_upstream_failure),
             };
             if let Some(ref mut emit) = emitter {
                 if let Some(ref cp) = active_checkpoint {
@@ -3312,7 +3346,14 @@ impl ResearchEngine {
             &active_checkpoint,
         );
         let safe_summary = self.secrets.redact(&summary).await;
-        let status = QueryResponse::status_for_checkpoint(&active_checkpoint);
+        let unresolved_gaps = ledger.unresolved_gap_count();
+        let degraded = response_degraded
+            || source_errors.values().any(|r| is_upstream_degradation_reason(r))
+            || ledger
+                .hop_trace
+                .iter()
+                .any(|t| t.result_class == "empty_upstream_error");
+        let status = QueryResponse::status_for_outcome(&active_checkpoint, unresolved_gaps, degraded);
         ledger.status = Some(status.clone());
         let ledger_path = self
             .save_session_ledger(&mut ledger, &base_taint)?

@@ -780,11 +780,12 @@ pub struct HopTrace {
     pub breaker_state: String,
     #[serde(default = "default_unknown_model")]
     pub actual_model: String,
-    #[serde(default)]
+    #[serde(default = "default_result_class")]
     pub result_class: String,
 }
 
 fn default_unknown_model() -> String { "unknown".to_string() }
+fn default_result_class() -> String { "empty".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResponse {
@@ -833,8 +834,23 @@ impl QueryResponse {
     }
 
     pub fn status_for_checkpoint(checkpoint: &Option<HostCheckpoint>) -> String {
+        Self::status_for_outcome(checkpoint, 0, false)
+    }
+
+    /// Outcome-aware status while preserving legacy checkpoint/ok behavior.
+    /// `degraded` covers upstream errors, timeouts and breaker skips; `ok_with_gaps`
+    /// flags unresolved gaps without hiding them behind a plain `ok`.
+    pub fn status_for_outcome(
+        checkpoint: &Option<HostCheckpoint>,
+        unresolved_gaps: usize,
+        degraded: bool,
+    ) -> String {
         if checkpoint.is_some() {
             "checkpoint".to_string()
+        } else if degraded {
+            "degraded".to_string()
+        } else if unresolved_gaps > 0 {
+            "ok_with_gaps".to_string()
         } else {
             "ok".to_string()
         }
@@ -1014,8 +1030,9 @@ mod tests {
             vec!["tikhub-reddit", "composio:reddit", "github"]
         );
         assert_eq!(QueryResponse::status_for_checkpoint(&None), "ok");
-        assert_eq!(
-            QueryResponse::status_for_checkpoint(&Some(HostCheckpoint::HeavyActionGate {
+        assert_eq!(QueryResponse::status_for_outcome(&None, 2, false), "ok_with_gaps");
+        assert_eq!(QueryResponse::status_for_outcome(&None, 2, true), "degraded");
+        assert_eq!(QueryResponse::status_for_checkpoint(&Some(HostCheckpoint::HeavyActionGate {
                 action: "deep".into(),
                 estimated_scope: "10".into(),
                 rationale: "gate".into(),

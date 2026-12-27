@@ -184,6 +184,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Garbage-collect expired sessions/orphan locks and safely rotate operations.jsonl
+    Gc {
+        /// Retention window in days for inactive session ledgers
+        #[arg(long, default_value_t = 14)]
+        days: u64,
+        /// Explicitly delete expired entries and rotate the operations log (default: dry-run)
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        /// Explicitly request read-only dry-run mode (the default; conflicts with --apply)
+        #[arg(long, default_value_t = false, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
@@ -686,6 +701,32 @@ async fn run(cli: Cli) -> Result<()> {
                         agg.draft_path
                     );
                 }
+            }
+        }
+        Commands::Gc { days, apply, dry_run, json } => {
+            if dry_run && apply {
+                anyhow::bail!("--dry-run and --apply are mutually exclusive");
+            }
+            let cache_dir = resolved_cache_dir();
+            let report = wrr::session::gc_cache(&cache_dir, days, apply)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "WRR GC (dry_run={}, days={}): sessions_scanned={} expired_sessions={} removed_sessions={} orphan_locks={} removed_orphan_locks={} skipped_active_locks={} skipped_held_sessions={} operations_bytes={} operations_rotated={} archive={}",
+                    report.dry_run,
+                    report.days,
+                    report.sessions_scanned,
+                    report.expired_sessions,
+                    report.expired_sessions_removed,
+                    report.orphan_locks,
+                    report.orphan_locks_removed,
+                    report.skipped_active_locks,
+                    report.skipped_held_sessions,
+                    report.operations_bytes,
+                    report.operations_rotated,
+                    report.operations_archive.as_deref().unwrap_or("-")
+                );
             }
         }
     }

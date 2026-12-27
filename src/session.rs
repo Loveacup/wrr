@@ -1,5 +1,6 @@
 use crate::profile::resolved_cache_dir;
 use crate::types::{now_rfc3339, EvidenceGap, EvidenceItem, EvidenceTier, HopTrace, ReadDepth};
+use chrono::{DateTime, Utc};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -21,6 +22,31 @@ mod platform_lock {
     impl FileLockGuard {
         pub fn acquire(lock_path: &Path) -> std::io::Result<Self> {
             Self::acquire_inner(lock_path, false)
+        }
+
+        pub fn try_acquire(lock_path: &Path) -> std::io::Result<Option<Self>> {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(lock_path)?;
+            let fd = file.as_raw_fd();
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Some(Self { file }));
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    return Ok(None);
+                }
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
         }
 
         pub(super) fn acquire_inner(lock_path: &Path, bounded: bool) -> std::io::Result<Self> {
@@ -126,6 +152,32 @@ mod platform_lock {
         }
     }
 
+    impl FileLockGuard {
+        pub fn try_acquire(lock_path: &Path) -> std::io::Result<Option<Self>> {
+            if let Ok(meta) = std::fs::metadata(lock_path) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = SystemTime::now().duration_since(modified) {
+                        if age >= STALE_LOCK_AGE {
+                            let _ = std::fs::remove_file(lock_path);
+                        }
+                    }
+                }
+            }
+            match OpenOptions::new().write(true).create_new(true).open(lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    let _ = file.flush();
+                    Ok(Some(Self {
+                        file: Some(file),
+                        path: lock_path.to_path_buf(),
+                    }))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
     impl Drop for FileLockGuard {
         fn drop(&mut self) {
             // Release OS file handle before unlinking (required on Windows).
@@ -153,6 +205,60 @@ pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
     }
     FileLockGuard::acquire(lock_path)
         .with_context(|| format!("failed to lock {}", lock_path.display()))
+}
+
+/// Non-blocking lock acquisition; returns `Ok(None)` when another holder is active.
+pub fn try_acquire_file_lock(lock_path: &Path) -> Result<Option<FileLockGuard>> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
+    }
+    FileLockGuard::try_acquire(lock_path)
+        .with_context(|| format!("failed to inspect lock {}", lock_path.display()))
+}
+
+/// Read-only check whether an existing lock file is currently held by a live process.
+pub fn is_lock_active(lock_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+        else {
+            return false;
+        };
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                unsafe {
+                    let _ = libc::flock(fd, libc::LOCK_UN);
+                }
+                return false;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return true;
+            }
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = std::fs::metadata(lock_path) else {
+            return false;
+        };
+        meta.modified()
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_none_or(|age| age < std::time::Duration::from_secs(60))
+    }
 }
 
 /// Atomically writes `bytes` to `target` via sibling temp file -> `sync_all()` -> `rename()`.
@@ -518,6 +624,185 @@ impl SessionLedger {
     pub fn unresolved_gap_count(&self) -> usize {
         self.open_gaps.iter().filter(|g| !g.resolved).count()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub days: u64,
+    pub sessions_scanned: usize,
+    pub expired_sessions: usize,
+    pub expired_sessions_removed: usize,
+    pub orphan_locks: usize,
+    pub orphan_locks_removed: usize,
+    pub skipped_active_locks: usize,
+    pub skipped_held_sessions: usize,
+    pub operations_bytes: u64,
+    pub operations_rotated: bool,
+    pub operations_archive: Option<String>,
+}
+
+impl Default for GcReport {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            days: 14,
+            sessions_scanned: 0,
+            expired_sessions: 0,
+            expired_sessions_removed: 0,
+            orphan_locks: 0,
+            orphan_locks_removed: 0,
+            skipped_active_locks: 0,
+            skipped_held_sessions: 0,
+            operations_bytes: 0,
+            operations_rotated: false,
+            operations_archive: None,
+        }
+    }
+}
+
+fn collect_session_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_session_files(&path, out);
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn session_expired_at(path: &Path, cutoff_ms: i64) -> bool {
+    let embedded_ms = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("updated_at")
+                .or_else(|| value.get("created_at"))
+                .and_then(|v| v.as_str())
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc).timestamp_millis())
+        });
+    let mtime_ms = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+    let anchor = match (embedded_ms, mtime_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    anchor.is_some_and(|timestamp| timestamp < cutoff_ms)
+}
+
+/// Cleans expired session ledgers and orphan locks, and rotates the operations log.
+/// Default (`apply=false`) is strictly read-only: no files or directories are created or changed.
+pub fn gc_cache(cache_dir: &Path, days: u64, apply: bool) -> Result<GcReport> {
+    let mut report = GcReport {
+        dry_run: !apply,
+        days,
+        ..Default::default()
+    };
+    let rotation = crate::telemetry::rotate_operations_log_in(
+        cache_dir,
+        crate::telemetry::OPERATIONS_ROTATE_BYTES,
+        apply,
+    )?;
+    report.operations_bytes = rotation.bytes;
+    report.operations_rotated = rotation.rotated;
+    report.operations_archive = rotation.archive;
+
+    let sessions_dir = cache_dir.join("sessions");
+    if !sessions_dir.is_dir() {
+        return Ok(report);
+    }
+    let mut files = Vec::new();
+    collect_session_files(&sessions_dir, &mut files);
+    files.sort();
+    let now_ms = Utc::now().timestamp_millis();
+    let days_ms = days
+        .saturating_mul(86_400_000)
+        .min(i64::MAX as u64) as i64;
+    let cutoff_ms = now_ms.saturating_sub(days_ms);
+
+    let lock_files: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("lock"))
+        .cloned()
+        .collect();
+    let json_files: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .cloned()
+        .collect();
+
+    for json_path in &json_files {
+        report.sessions_scanned += 1;
+        if !session_expired_at(json_path, cutoff_ms) {
+            continue;
+        }
+        let lock_path = SessionLedger::lock_path_for(json_path);
+        if lock_path.exists() && is_lock_active(&lock_path) {
+            report.skipped_held_sessions += 1;
+            continue;
+        }
+        if !apply {
+            report.expired_sessions += 1;
+            continue;
+        }
+        let Some(guard) = try_acquire_file_lock(&lock_path)? else {
+            report.skipped_held_sessions += 1;
+            continue;
+        };
+        if json_path.exists() {
+            std::fs::remove_file(json_path)?;
+            report.expired_sessions += 1;
+            report.expired_sessions_removed += 1;
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        drop(guard);
+    }
+
+    for lock_path in &lock_files {
+        if !lock_path.exists() {
+            continue;
+        }
+        let json_path = lock_path.with_extension("json");
+        if json_path.exists() {
+            continue;
+        }
+        if is_lock_active(lock_path) {
+            report.skipped_active_locks += 1;
+            continue;
+        }
+        if !apply {
+            report.orphan_locks += 1;
+            continue;
+        }
+        match try_acquire_file_lock(lock_path)? {
+            Some(guard) => {
+                if lock_path.exists() {
+                    std::fs::remove_file(lock_path)?;
+                    report.orphan_locks += 1;
+                    report.orphan_locks_removed += 1;
+                }
+                drop(guard);
+            }
+            None => {
+                report.skipped_active_locks += 1;
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn depth_rank(d: ReadDepth) -> u8 {

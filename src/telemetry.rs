@@ -115,6 +115,55 @@ pub fn sanitize_feedback_text(input: &str) -> String {
     s.into_owned()
 }
 
+fn has_http_status(low: &str, predicate: impl Fn(u16) -> bool) -> bool {
+    static RE_HTTP_STATUS: OnceLock<Regex> = OnceLock::new();
+    let re = RE_HTTP_STATUS.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:http(?:_status)?(?:/\d(?:\.\d)?)?|status(?:_code)?|code)[\s"']*[:=_-]?[\s"']*(\d{3})\b"#,
+        )
+        .unwrap()
+    });
+    re.captures_iter(low)
+        .filter_map(|caps| caps.get(1).and_then(|m| m.as_str().parse::<u16>().ok()))
+        .any(|code| predicate(code))
+}
+
+fn has_missing_config_context(low: &str) -> bool {
+    static RE_MISSING_CONFIG: OnceLock<Regex> = OnceLock::new();
+    static RE_NOT_INSTALLED: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MISSING_CONFIG.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bmissing\s+(?:[a-z0-9_.:-]+\s+){0,2}[a-z0-9_.:-]*(?:config(?:uration)?|api[_-]?key|key|token|secret|credential|auth|env(?:ironment)?|setting|profile|variable|binary|install|cli|package|module)\b",
+        )
+        .unwrap()
+    });
+    let not_installed = RE_NOT_INSTALLED
+        .get_or_init(|| Regex::new(r"(?i)\bnot\s+installed\b").unwrap());
+    low.contains("missing_config") || re.is_match(low) || not_installed.is_match(low)
+}
+
+fn has_auth_context(low: &str) -> bool {
+    static RE_AUTH: OnceLock<Regex> = OnceLock::new();
+    let re = RE_AUTH.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:expired_auth_or_session|unauthori[sz]ed|401\s+unauthorized|403\s+forbidden|authentication\s+(?:failed|required)|auth(?:entication)?\s+required|auth\s+failed|invalid\s+(?:credentials|token|cookie|session)|login\s+required|not\s+logged\s+in|please\s+log\s+in|session\s+(?:expired|invalid|revoked|unauthorized|token(?:\s+expired)?|cookie(?:\s+expired)?)|(?:expired|invalid)\s+session|cookie\s+(?:expired|invalid)|extension\s+(?:auth|login|session|expired|disconnected|not\s+connected|unavailable)|bridge\s+(?:auth|login|session|expired|unauthorized|forbidden|not\s+authenticated))\b",
+        )
+        .unwrap()
+    });
+    re.is_match(low)
+}
+
+fn has_upstream_5xx_context(low: &str) -> bool {
+    static RE_5XX: OnceLock<Regex> = OnceLock::new();
+    let re = RE_5XX.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+time-?out|unreachable)\b",
+        )
+        .unwrap()
+    });
+    has_http_status(low, |code| (500..=599).contains(&code)) || re.is_match(low)
+}
+
 pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     let low = err_text.to_ascii_lowercase();
     if low.contains("captcha_required") || low.contains("verification wall") {
@@ -123,7 +172,7 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     if low.contains("optional_unconfigured") || low.contains("not configured (optional)") {
         return (FaultClass::OptionalUnconfigured, "optional_unconfigured".to_string());
     }
-    if low.contains("missing_config") || low.contains("missing ") || low.contains("not installed") {
+    if has_missing_config_context(&low) {
         return (FaultClass::MissingConfig, "missing_config".to_string());
     }
     if low.contains("skipped:quota_exhausted") {
@@ -134,10 +183,6 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     }
     if low.contains("quota_exhausted")
         || low.contains("quota exhausted")
-        || low.contains("http 402")
-        || low.contains("status 402")
-        || low.contains("http 432")
-        || low.contains("status 432")
         || low.contains("payment required")
         || low.contains("credit limit")
         || low.contains("credits exhausted")
@@ -146,25 +191,20 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
         || low.contains("insufficient credits")
         || low.contains("insufficient balance")
         || (low.contains("432") && low.contains("quota"))
+        || has_http_status(&low, |code| matches!(code, 402 | 432))
     {
         return (FaultClass::UpstreamDegraded, "quota_exhausted".to_string());
     }
-    if low.contains("429") || low.contains("rate limit") || low.contains("too many requests") {
+    if low.contains("rate limit")
+        || low.contains("too many requests")
+        || has_http_status(&low, |code| code == 429)
+    {
         return (FaultClass::UpstreamDegraded, "http_429_rate_limited".to_string());
     }
     if low.starts_with("bridge ") || low.starts_with("invalid bridge ") {
         return (FaultClass::UpstreamDegraded, "fetch_bridge_error".to_string());
     }
-    if low.contains("expired_auth_or_session")
-        || low.contains("401")
-        || low.contains("403")
-        || low.contains("unauthorized")
-        || low.contains("login")
-        || low.contains("session")
-        || low.contains("extension")
-        || low.contains("bridge")
-        || low.contains("cookie")
-    {
+    if has_http_status(&low, |code| matches!(code, 401 | 403)) || has_auth_context(&low) {
         return (
             FaultClass::ExpiredAuthOrSession,
             "expired_auth_or_session".to_string(),
@@ -173,7 +213,7 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     if low.contains("timed out") || low.contains("timeout") {
         return (FaultClass::UpstreamDegraded, "timeout".to_string());
     }
-    if low.contains("http 5") || low.contains("502") || low.contains("503") || low.contains("unreachable") {
+    if has_upstream_5xx_context(&low) {
         return (FaultClass::UpstreamDegraded, "upstream_http_5xx".to_string());
     }
     (FaultClass::LocalFault, "runtime_error".to_string())
@@ -235,4 +275,70 @@ pub fn read_operations_from(path: &Path) -> Vec<OperationEvent> {
     raw.lines()
         .filter_map(|l| serde_json::from_str::<OperationEvent>(l.trim()).ok())
         .collect()
+}
+
+/// Operations log rotation threshold (1 MiB) and bounded archive count.
+pub const OPERATIONS_ROTATE_BYTES: u64 = 1_048_576;
+pub const OPERATIONS_ARCHIVE_KEEP: usize = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OperationsRotation {
+    pub bytes: u64,
+    pub rotated: bool,
+    pub archive: Option<String>,
+}
+
+/// Safely rotates `operations.jsonl` under the same advisory lock used by appends.
+/// Dry-run mode only inspects metadata and never creates or changes files.
+pub fn rotate_operations_log_in(
+    cache_dir: &Path,
+    max_bytes: u64,
+    apply: bool,
+) -> anyhow::Result<OperationsRotation> {
+    let path = cache_dir.join("operations.jsonl");
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if bytes <= max_bytes || bytes == 0 {
+        return Ok(OperationsRotation {
+            bytes,
+            rotated: false,
+            archive: None,
+        });
+    }
+    if !apply {
+        return Ok(OperationsRotation {
+            bytes,
+            rotated: true,
+            archive: Some("operations.jsonl.1".to_string()),
+        });
+    }
+    let lock_path = cache_dir.join("operations.lock");
+    let _guard = acquire_file_lock(&lock_path)?;
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if bytes <= max_bytes || bytes == 0 {
+        return Ok(OperationsRotation {
+            bytes,
+            rotated: false,
+            archive: None,
+        });
+    }
+    for idx in (1..OPERATIONS_ARCHIVE_KEEP).rev() {
+        let src = cache_dir.join(format!("operations.jsonl.{idx}"));
+        let dst = cache_dir.join(format!("operations.jsonl.{}", idx + 1));
+        if src.is_file() {
+            let _ = std::fs::remove_file(&dst);
+            std::fs::rename(&src, &dst)?;
+        }
+    }
+    let first = cache_dir.join("operations.jsonl.1");
+    if first.exists() {
+        let _ = std::fs::remove_file(&first);
+    }
+    std::fs::rename(&path, &first)?;
+    let empty = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+    empty.sync_all()?;
+    Ok(OperationsRotation {
+        bytes,
+        rotated: true,
+        archive: Some("operations.jsonl.1".to_string()),
+    })
 }

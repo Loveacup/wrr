@@ -792,17 +792,80 @@ impl SourceRegistry {
         serde_json::to_value(dynamic_channel_labels(id, id)).unwrap_or_default()
     }
 
+    fn worst_breaker_state(current: &mut u8, runtime: &ProviderRuntime) {
+        use crate::provider::BreakerState;
+        let rank = match runtime.state {
+            BreakerState::Open => 2,
+            BreakerState::HalfOpen => 1,
+            BreakerState::Closed => 0,
+        };
+        if rank > *current {
+            *current = rank;
+        }
+    }
+
+    /// Captures per-source lifetime counters before a hop so `runtime_metrics_since`
+    /// can report only attempts/cost incurred during that hop.
+    pub fn runtime_metric_baseline(&self, ids: &[String]) -> HashMap<String, (u64, f64)> {
+        let mut baseline = HashMap::new();
+        for id in ids {
+            let runtime = self.runtime_snapshot(id);
+            baseline.insert(
+                id.clone(),
+                (
+                    runtime.accounting.attempts,
+                    runtime.accounting.total_cost_usd,
+                ),
+            );
+        }
+        baseline
+    }
+
+    /// Returns hop-local attempts/cost deltas and the worst breaker state
+    /// (`open > half_open > closed`) across the selected sources.
+    pub fn runtime_metrics_since(
+        &self,
+        before: &HashMap<String, (u64, f64)>,
+        ids: &[String],
+    ) -> (u64, f64, String) {
+        let mut attempts = 0;
+        let mut cost = 0.0;
+        let mut worst = 0u8;
+        for id in ids {
+            let runtime = self.runtime_snapshot(id);
+            let (prev_attempts, prev_cost) = before.get(id).copied().unwrap_or((0, 0.0));
+            attempts += runtime.accounting.attempts.saturating_sub(prev_attempts);
+            let delta_cost = runtime.accounting.total_cost_usd - prev_cost;
+            if delta_cost.is_finite() && delta_cost > 0.0 {
+                cost += delta_cost;
+            }
+            Self::worst_breaker_state(&mut worst, &runtime);
+        }
+        let state = match worst {
+            2 => "open",
+            1 => "half_open",
+            _ => "closed",
+        };
+        (attempts, cost, state.to_string())
+    }
+
+    /// Lifetime totals (kept for compatibility) with the worst breaker state across sources.
     pub fn runtime_metrics(&self, ids: &[String]) -> (u64, f64, String) {
         let mut attempts = 0;
         let mut cost = 0.0;
-        let mut state = "closed".to_string();
+        let mut worst = 0u8;
         for id in ids {
             let runtime = self.runtime_snapshot(id);
             attempts += runtime.accounting.attempts;
             cost += runtime.accounting.total_cost_usd;
-            state = format!("{:?}", runtime.state).to_ascii_lowercase();
+            Self::worst_breaker_state(&mut worst, &runtime);
         }
-        (attempts, cost, state)
+        let state = match worst {
+            2 => "open",
+            1 => "half_open",
+            _ => "closed",
+        };
+        (attempts, cost, state.to_string())
     }
 
     /// Fails closed when any explicitly requested source ID is disabled.
@@ -2873,5 +2936,67 @@ mod runtime_tests {
         assert_eq!(m, "skipped:breaker_open");
         assert_eq!(k, "@quota:pool");
         assert_eq!(rem, 15_000);
+    }
+
+    #[test]
+    fn runtime_metrics_since_reports_hop_deltas_and_worst_breaker_state() {
+        let dir = tempdir().unwrap();
+        let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        registry.set_cache_dir(dir.path().to_path_buf());
+        let file = dir.path().join("provider_runtime.json");
+
+        let mut closed = crate::provider::ProviderRuntime::default();
+        closed.accounting.attempts = 5;
+        closed.accounting.total_cost_usd = 2.5;
+        let mut open = crate::provider::ProviderRuntime {
+            state: crate::provider::BreakerState::Open,
+            ..Default::default()
+        };
+        open.accounting.attempts = 4;
+        open.accounting.total_cost_usd = 1.0;
+        let mut half = crate::provider::ProviderRuntime {
+            state: crate::provider::BreakerState::HalfOpen,
+            ..Default::default()
+        };
+        half.accounting.attempts = 2;
+        half.accounting.total_cost_usd = 0.5;
+        let map = HashMap::from([
+            ("closed_src".to_string(), closed),
+            ("open_src".to_string(), open),
+            ("half_src".to_string(), half),
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&map).unwrap()).unwrap();
+        registry.refresh_runtime_readonly();
+
+        let ids = vec![
+            "closed_src".to_string(),
+            "open_src".to_string(),
+            "half_src".to_string(),
+        ];
+        let baseline = registry.runtime_metric_baseline(&ids);
+        SourceRegistry::update_file(&file, None, |map| {
+            let closed = map.get_mut("closed_src").unwrap();
+            closed.accounting.attempts += 3;
+            closed.accounting.total_cost_usd += 0.75;
+            let open = map.get_mut("open_src").unwrap();
+            open.accounting.attempts += 1;
+            open.accounting.total_cost_usd += 0.25;
+            let half = map.get_mut("half_src").unwrap();
+            half.accounting.attempts += 2;
+            half.accounting.total_cost_usd += 0.5;
+        })
+        .unwrap();
+        registry.refresh_runtime_readonly();
+
+        let (attempts, cost, state) = registry.runtime_metrics_since(&baseline, &ids);
+        assert_eq!(attempts, 6);
+        assert!((cost - 1.5).abs() < 1e-9);
+        assert_eq!(state, "open");
+
+        let half_ids = vec!["closed_src".to_string(), "half_src".to_string()];
+        let (_, _, half_state) = registry.runtime_metrics_since(&baseline, &half_ids);
+        assert_eq!(half_state, "half_open");
+        assert_eq!(registry.runtime_metrics(&half_ids).2, "half_open");
+        assert_eq!(registry.runtime_metrics(&["closed_src".to_string()]).2, "closed");
     }
 }
