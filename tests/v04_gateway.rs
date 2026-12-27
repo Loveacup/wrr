@@ -1959,6 +1959,8 @@ async fn r2_concerns_partial_overlay_deny_unknown_mixed_order_and_transient_rete
         .with_adapter(Arc::new(StubSearch { id: "exa", calls: exa_calls.clone(), fail_msg: None }))
         .with_adapter(Arc::new(StubSearch { id: "brave", calls: brave_calls.clone(), fail_msg: None }));
     let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_profile(ProfileConfig::default())
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
         .with_cache_dir(dir.path().join("cache"))
         .with_state_dir(dir.path().join("state"));
     let mixed = eng

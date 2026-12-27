@@ -2444,9 +2444,8 @@ impl ResearchEngine {
             // Execute `order` groups sequentially with automatic failover to the next ready member.
             for (_gid, members) in &order_group_plans {
                 for src_id in members {
-                    let is_direct_explicit = direct_explicit_ids.contains(&src_id.to_ascii_lowercase());
                     if let Some(&got) = parallel_ran_got_items.get(src_id) {
-                        if got && !is_direct_explicit {
+                        if got {
                             break;
                         }
                         continue;

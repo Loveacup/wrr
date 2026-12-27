@@ -1759,6 +1759,48 @@ async fn m1_b4_mixed_direct_group_and_degraded_free_lane_keep_exa_zero_on_brave_
 }
 
 #[tokio::test]
+async fn m1_b4b_explicit_member_hit_in_mixed_group_stops_paid_tail_deterministically() {
+    // Deterministic clean-config reproduction of the mixed direct/group ordering bug:
+    // `--sources brave,group/web` on builtin channels must run explicit brave once and stop
+    // the ordered free lane before paid Exa (no dependency on host ~/.config/wrr state).
+    let dir = tempfile::tempdir().unwrap();
+    let brave_calls = Arc::new(AtomicUsize::new(0));
+    let exa_calls = Arc::new(AtomicUsize::new(0));
+    let engine = engine_with_profile_and_stubs(
+        dir.path(),
+        ProfileConfig::default(),
+        secrets(&[]),
+        vec![
+            Arc::new(StubSearch {
+                id: "brave".into(),
+                calls: brave_calls.clone(),
+                return_items: true,
+            }),
+            Arc::new(StubSearch {
+                id: "exa".into(),
+                calls: exa_calls.clone(),
+                return_items: true,
+            }),
+        ],
+    );
+    let resp = engine
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            explicit_sources: Some(vec!["brave".into(), "group/web".into()]),
+            delivery_mode: DeliveryMode::Fast,
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(brave_calls.load(Ordering::SeqCst), 1, "explicit brave must run exactly once");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0, "brave hit in mixed group must stop paid exa");
+    assert!(resp.evidence.iter().any(|e| e.source == "brave"));
+    assert!(!resp.evidence.iter().any(|e| e.source == "exa"));
+}
+
+#[tokio::test]
 async fn m1_b5_automatic_query_never_forces_exa_when_brave_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let brave_calls = Arc::new(AtomicUsize::new(0));
