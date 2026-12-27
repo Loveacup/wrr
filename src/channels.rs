@@ -155,7 +155,7 @@ impl GroupConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelsConfig {
     #[serde(default = "default_schema_version")]
@@ -168,6 +168,14 @@ pub struct ChannelsConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub groups: Vec<GroupConfig>,
+    /// Optional M2 per-process cost cap overrides. Missing block => code defaults.
+    #[serde(
+        default,
+        alias = "cost_limits",
+        alias = "cost_caps",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cost_cap: Option<crate::usage_ledger::CostCapConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -205,6 +213,8 @@ struct RawChannelsFile {
     providers: Vec<RawProviderOverlay>,
     #[serde(default)]
     groups: Vec<GroupConfig>,
+    #[serde(default, alias = "cost_limits", alias = "cost_caps")]
+    cost_cap: Option<crate::usage_ledger::CostCapConfig>,
 }
 
 fn default_schema_version() -> u32 {
@@ -504,6 +514,7 @@ pub fn builtin_default_channels() -> ChannelsConfig {
         replace_defaults: false,
         providers,
         groups,
+        cost_cap: None,
     }
 }
 
@@ -594,6 +605,9 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
         "unsupported channels.json schema_version {} (expected 1)",
         incoming.schema_version
     );
+    if let Some(ref cap) = incoming.cost_cap {
+        cap.validate().context("invalid channels cost_cap block")?;
+    }
 
     let validate_provider = |prov: &mut ProviderConfig| -> Result<()> {
         prov.restrictions = normalize_source_ids(std::mem::take(&mut prov.restrictions));
@@ -688,12 +702,16 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
             replace_defaults: true,
             providers,
             groups,
+            cost_cap: incoming.cost_cap,
         });
     }
 
     // Partial overlay onto built-in defaults by ID so overriding e.g. `restrictions`
     // preserves built-in `billing`, `disabled`, `disabled_reason`, `quota_group`, and `kind`.
     let mut base = builtin_default_channels();
+    if incoming.cost_cap.is_some() {
+        base.cost_cap = incoming.cost_cap.clone();
+    }
     if let Some(locked) = incoming.default_paid_locked {
         base.default_paid_locked = locked;
     }

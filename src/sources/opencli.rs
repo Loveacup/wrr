@@ -1343,6 +1343,8 @@ impl SourceAdapter for AgentReachAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }
@@ -1551,6 +1553,8 @@ impl SourceAdapter for OpenCliSiteAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

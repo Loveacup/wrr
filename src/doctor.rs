@@ -35,6 +35,62 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio::process::Command;
 
+
+/// Official trusted HTTPS host allowlist for live doctor probes. Configuration/env-injected
+/// custom endpoints must never receive HTTP requests or credentials.
+fn trusted_official_probe_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else { return false; };
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    if u.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = u.host_str() else { return false; };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "api.exa.ai"
+            | "api.tavily.com"
+            | "api.search.brave.com"
+            | "api.bochaai.com"
+            | "api.github.com"
+            | "api.deepseek.com"
+            | "api.x.ai"
+            | "generativelanguage.googleapis.com"
+            | "api.oaipro.com"
+            | "api.openalex.org"
+            | "export.arxiv.org"
+            | "api.linear.app"
+            | "crates.io"
+            | "pypi.org"
+            | "registry.npmjs.org"
+            | "api.monid.ai"
+            | "backend.composio.dev"
+            | "api.fxtwitter.com"
+            | "api.bilibili.com"
+    )
+}
+
+/// Explicit loopback-only test hooks (`probe_*_with_base` / `probe_*_with_*`) may target
+/// loopback stubs; all other endpoints must still be official HTTPS hosts.
+fn trusted_explicit_hook_url(raw: &str) -> bool {
+    trusted_official_probe_url(raw)
+        || crate::sources::endpoint_guard::is_loopback_url(raw)
+}
+
+fn untrusted_probe_health(id: &str, category: &str) -> ChannelHealth {
+    ChannelHealth {
+        id: id.to_string(),
+        category: category.to_string(),
+        status: HealthStatus::Degraded,
+        latency_ms: Some(0),
+        endpoint: Some("[untrusted-endpoint-blocked]".to_string()),
+        models: vec![],
+        detail: "untrusted_endpoint_blocked: doctor only probes whitelisted official HTTPS hosts (custom config/env endpoints are never contacted and receive no credentials)".to_string(),
+    }
+}
+
 fn disabled_channel(id: &str, category: &str) -> ChannelHealth {
     ChannelHealth {
         id: id.to_string(),
@@ -321,6 +377,16 @@ async fn doctor_with_hub_and_profile(
             ch.detail = format!("breaker {:?}, last fault {}", state.state, state.accounting.last_fault);
         }
     }
+    // Never echo a configured/env-injected untrusted endpoint URL in the report.
+    for ch in &mut channels {
+        if let Some(ref ep) = ch.endpoint {
+            if (ep.starts_with("http://") || ep.starts_with("https://"))
+                && !trusted_official_probe_url(ep)
+            {
+                ch.endpoint = Some("[redacted-untrusted-endpoint]".to_string());
+            }
+        }
+    }
     let cache_path = health_cache_path();
     let report = DoctorReport {
         remote_hub: serde_json::json!({
@@ -503,6 +569,9 @@ async fn probe_local_h200(
 ) -> ChannelHealth {
     let base = resolved_local_judge_url();
     let model = resolved_local_judge_model();
+    if live && !trusted_official_probe_url(&base) {
+        return untrusted_probe_health("judge:local", "decision_backend");
+    }
     let key = secrets.get_local_judge_api_key().await;
     if !live {
         return ChannelHealth {
@@ -576,6 +645,9 @@ async fn probe_magpie_nas(live: bool, lan_client: &reqwest::Client) -> ChannelHe
             detail: "optional_unconfigured: set WRR_MAGPIE_URL or magpie_url in profile.json to monitor optional fallback gateway".to_string(),
         };
     };
+    if live && !trusted_official_probe_url(&ep) {
+        return untrusted_probe_health("gateway:magpie_nas", "decision_backend");
+    }
     if !live {
         return ChannelHealth {
             id: "gateway:magpie_nas".to_string(),
@@ -797,6 +869,9 @@ pub async fn probe_deepseek_with_models_url(
     models_url: &str,
     anthropic_url: &str,
 ) -> ChannelHealth {
+    if live && (!trusted_explicit_hook_url(models_url) || !trusted_explicit_hook_url(anthropic_url)) {
+        return untrusted_probe_health("model_search:deepseek", "model_search");
+    }
     let Some(key) = secrets.get_deepseek_api_key().await else {
         return ChannelHealth {
             id: "model_search:deepseek".to_string(),
@@ -886,6 +961,9 @@ async fn probe_deepseek(
     client: &reqwest::Client,
 ) -> ChannelHealth {
     let anthropic_url = resolved_deepseek_anthropic_url();
+    if live && (!trusted_official_probe_url(&anthropic_url) || !trusted_official_probe_url("https://api.deepseek.com/models")) {
+        return untrusted_probe_health("model_search:deepseek", "model_search");
+    }
     probe_deepseek_with_models_url(
         live,
         secrets,
@@ -907,6 +985,13 @@ pub async fn probe_grok_with_config(
     allow_opencli_fallback: bool,
     opencli_bin: Option<PathBuf>,
 ) -> ChannelHealth {
+    if live {
+        let bad_xai = !xai_models_url.trim().is_empty() && !trusted_explicit_hook_url(xai_models_url);
+        let bad_relay = relay_urls.iter().any(|u| !trusted_explicit_hook_url(u));
+        if bad_xai || bad_relay {
+            return untrusted_probe_health("model_search:grok", "model_search");
+        }
+    }
     let xai_key = secrets.get_xai_api_key().await;
     let relay_key = secrets.get_grok_relay_api_key().await;
     let has_relay = relay_key.is_some() && !relay_urls.is_empty();
@@ -1136,7 +1221,10 @@ async fn probe_grok(
     secrets: &SecretStore,
     client: &reqwest::Client,
 ) -> ChannelHealth {
-    let relay_urls = resolved_grok_relay_urls();
+    let relay_urls: Vec<String> = resolved_grok_relay_urls()
+        .into_iter()
+        .filter(|u| trusted_official_probe_url(u))
+        .collect();
     let relay_model = resolved_grok_relay_model();
     let prefer_opencli = resolved_grok_prefer_opencli();
     let allow_opencli_fallback = resolved_grok_allow_opencli_fallback();
@@ -1161,6 +1249,9 @@ pub async fn probe_exa_with_base(
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/search", api_base.trim_end_matches('/'));
+    if live && !trusted_explicit_hook_url(api_base) {
+        return untrusted_probe_health("exa", "primary_source");
+    }
     if let Some(key) = secrets.get_exa_api_key().await {
         if !live {
             return ChannelHealth {
@@ -1443,6 +1534,9 @@ pub async fn probe_tavily_with_base(
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/search", api_base.trim_end_matches('/'));
+    if live && !trusted_explicit_hook_url(api_base) {
+        return untrusted_probe_health("tavily", "primary_source");
+    }
     let Some(key) = secrets.get_tavily_api_key().await else {
         return ChannelHealth {
             id: "tavily".to_string(),
@@ -1541,6 +1635,9 @@ pub async fn probe_brave_with_base(
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/res/v1/web/search", api_base.trim_end_matches('/'));
+    if live && !trusted_explicit_hook_url(api_base) {
+        return untrusted_probe_health("brave", "primary_source");
+    }
     let Some(key) = secrets.get_brave_api_key().await else {
         return ChannelHealth {
             id: "brave".to_string(),
@@ -1635,6 +1732,9 @@ pub async fn probe_bocha_with_base(
     api_base: &str,
 ) -> ChannelHealth {
     let ep = format!("{}/v1/web-search", api_base.trim_end_matches('/'));
+    if live && !trusted_explicit_hook_url(api_base) {
+        return untrusted_probe_health("bocha", "primary_source");
+    }
     let Some(key) = secrets.get_bocha_api_key().await else {
         return ChannelHealth {
             id: "bocha".to_string(),
@@ -1890,6 +1990,9 @@ pub async fn probe_github_with_profile(
     profile: &crate::profile::ProfileConfig,
 ) -> ChannelHealth {
     let base = api_base.trim_end_matches('/');
+    if live && !trusted_explicit_hook_url(base) {
+        return untrusted_probe_health("github", "primary_source");
+    }
     if profile.effective_github_public_only() {
         if !live {
             return ChannelHealth {
@@ -2693,6 +2796,9 @@ async fn probe_sag(live: bool, secrets: &SecretStore, lan_client: &reqwest::Clie
             detail: "WRR_SAG_URL configured (shared obsidian source_family dedup enabled)".to_string(),
         };
     }
+    if !trusted_official_probe_url(&url) {
+        return untrusted_probe_health("sag", "optional_local");
+    }
     let t0 = Instant::now();
     match lan_client.get(&url).send().await {
         Ok(r) if r.status().as_u16() < 500 => ChannelHealth {
@@ -2739,6 +2845,9 @@ async fn probe_hindsight(live: bool, lan_client: &reqwest::Client) -> ChannelHea
             models: vec!["hindsight-readonly".into()],
             detail: "WRR_ENABLE_HINDSIGHT=1 opt-in enabled".to_string(),
         };
+    }
+    if !trusted_official_probe_url(&url) {
+        return untrusted_probe_health("hindsight", "optional_local");
     }
     let t0 = Instant::now();
     match lan_client.get(format!("{}/health", url.trim_end_matches('/'))).send().await {

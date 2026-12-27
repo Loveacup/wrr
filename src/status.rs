@@ -146,6 +146,46 @@ pub struct StatusReport {
     pub quotas: Option<BTreeMap<String, QuotaBucketStatus>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topology: Option<StatusTopology>,
+    /// Privacy-safe per-subject usage/cost summary from the append-only M2 ledger.
+    #[serde(default)]
+    pub usage_summary: crate::usage_ledger::UsageSummary,
+    #[serde(default)]
+    pub cost_summary: crate::usage_ledger::CostSummary,
+}
+
+
+static RE_STATUS_URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+fn sanitize_status_text(raw: &str) -> String {
+    let url_re = RE_STATUS_URL.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+|op://[^\s\"'<>]+"#).unwrap()
+    });
+    let mut s = url_re.replace_all(raw, "[redacted-url]").into_owned();
+    // Generic absolute/vault path patterns (including URL-less endpoints and local vault paths).
+    let path_re = regex::Regex::new(r#"(?i)(?:/Users/[^\s\"'<>]+|/home/[^\s\"'<>]+|/Volumes/[^\s\"'<>]+|~/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+|[^\s\"'<>]+\.md\b)"#).unwrap();
+    s = path_re.replace_all(&s, "[redacted-path]").into_owned();
+    crate::telemetry::sanitize_error_text(&s)
+}
+
+/// Only URL-like / path-like configured labels are replaced; ordinary IDs remain unchanged.
+fn privacy_safe_label(raw: &str) -> String {
+    let t = raw.trim();
+    let no_ws = !t.chars().any(char::is_whitespace);
+    let url_or_path = t.contains("://")
+        || t.to_ascii_lowercase().starts_with("op://")
+        || t.starts_with('/')
+        || t.starts_with("~/")
+        || t.contains('\\')
+        || t.contains('@')
+        || t.to_ascii_lowercase().ends_with(".md")
+        || (no_ws
+            && t.contains('.')
+            && (t.contains('/') || t.contains('?') || t.contains('=') || t.contains(':')));
+    if url_or_path {
+        "[redacted]".to_string()
+    } else {
+        t.to_string()
+    }
 }
 
 fn masked_remote_endpoint(raw: &str) -> String {
@@ -153,9 +193,9 @@ fn masked_remote_endpoint(raw: &str) -> String {
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(|u| {
+            // Scheme-free masked marker: status must never echo a URL-shaped configured endpoint.
             format!(
-                "{}://***:{}",
-                u.scheme(),
+                "redacted-endpoint:{}",
                 u.port_or_known_default().unwrap_or_default()
             )
         })
@@ -335,8 +375,10 @@ pub fn build_status_report(
         let pcfg = channels_state.config.provider(&pid);
         let kind = pcfg.map(|p| p.kind.clone()).unwrap_or_else(|| "search".to_string());
         let billing = billing_str(channels_state.config.provider_billing(&pid));
-        let qg = channels_state.config.provider_quota_group(&pid);
-        let qkey = format!("@quota:{}", qg);
+        let qg_raw = channels_state.config.provider_quota_group(&pid);
+        let qg = privacy_safe_label(&qg_raw);
+        let pid_out = privacy_safe_label(&pid);
+        let qkey = format!("@quota:{}", qg_raw);
 
         let academic_family = matches!(
             pid.as_str(),
@@ -531,8 +573,8 @@ pub fn build_status_report(
         provider_map.insert(
             pid.clone(),
             ProviderStatus {
-                id: pid,
-                kind,
+                id: pid_out,
+                kind: privacy_safe_label(&kind),
                 billing,
                 quota_group: qg,
                 state: state.to_string(),
@@ -579,7 +621,7 @@ pub fn build_status_report(
                     .unwrap_or_else(|| "missing_config".to_string())
             };
             members_out.push(GroupMemberStatus {
-                provider_id: mem.provider_id.clone(),
+                provider_id: privacy_safe_label(&mem.provider_id),
                 state: member_state,
                 priority: mem.priority,
             });
@@ -592,11 +634,11 @@ pub fn build_status_report(
             _ => down_groups += 1,
         }
         groups_out.push(GroupStatus {
-            id: grp.id.clone(),
-            name: grp.name.clone(),
+            id: privacy_safe_label(&grp.id),
+            name: sanitize_status_text(&grp.name),
             routing: routing_str.to_string(),
             state: gstate,
-            active_primary,
+            active_primary: active_primary.map(|p| privacy_safe_label(&p)),
             members: members_out,
         });
     }
@@ -691,6 +733,7 @@ pub fn build_status_report(
 
     let stale = channels_state.last_reload_error.is_some() || any_freshness_stale;
     let is_full = view == StatusView::Full;
+    let (usage_summary, cost_summary) = crate::usage_ledger::summarize_usage_ledger(state_dir);
 
     StatusReport {
         schema_version: "wrr.status.v1".to_string(),
@@ -699,12 +742,17 @@ pub fn build_status_report(
         version: env!("CARGO_PKG_VERSION").to_string(),
         stale,
         config_revision: channels_state.config_revision.clone(),
-        config_reload_error: channels_state.last_reload_error.clone(),
+        config_reload_error: channels_state
+            .last_reload_error
+            .as_deref()
+            .map(sanitize_status_text),
         summary,
         groups: is_full.then_some(groups_out),
         providers: is_full.then_some(providers_out),
         quotas: is_full.then_some(quotas),
         topology: is_full.then_some(topology),
+        usage_summary,
+        cost_summary,
     }
 }
 

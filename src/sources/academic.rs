@@ -1015,6 +1015,8 @@ impl SourceAdapter for AcademicAdapter {
             published_at: first.published_at,
             updated_at: first.updated_at,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

@@ -433,6 +433,8 @@ impl ObsidianQmdAdapter {
             published_at: fm.published_at,
             updated_at: fm.updated_at,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 

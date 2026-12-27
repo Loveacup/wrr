@@ -1,5 +1,6 @@
 use super::{slice_lines, SourceAdapter};
 use crate::profile::{resolved_monid_api_base, resolved_monid_discovery_ttl_secs};
+use super::endpoint_guard::{is_loopback_url, is_official_origin};
 use crate::secrets::SecretStore;
 use crate::session::{acquire_file_lock, atomic_write_bytes, cache_root};
 use crate::types::{
@@ -357,12 +358,13 @@ pub struct MonidClient {
     memory_cache: RwLock<Option<MonidDiscoverySnapshot>>,
     poll_interval_ms: u64,
     discovery_ttl_override: Option<u64>,
+    allow_loopback_test_base: bool,
 }
 
 impl MonidClient {
     pub fn new(secrets: SecretStore) -> Self {
         let api_base = resolved_monid_api_base();
-        Self::build(secrets, api_base, None)
+        Self::build(secrets, api_base, None, false)
     }
 
     pub fn with_config(
@@ -370,12 +372,15 @@ impl MonidClient {
         api_base: impl Into<String>,
         cache_dir: PathBuf,
     ) -> Self {
-        Self::build(secrets, api_base.into(), Some(cache_dir))
+        let base = api_base.into();
+        let allow_loopback = is_loopback_url(&base);
+        Self::build(secrets, base, Some(cache_dir), allow_loopback)
     }
 
-    fn build(secrets: SecretStore, api_base: String, cache_dir: Option<PathBuf>) -> Self {
+    fn build(secrets: SecretStore, api_base: String, cache_dir: Option<PathBuf>, allow_loopback_test_base: bool) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(MONID_CLIENT_HEADER)
             .build()
             .unwrap_or_default();
@@ -387,6 +392,7 @@ impl MonidClient {
             memory_cache: RwLock::new(None),
             poll_interval_ms: MONID_DEFAULT_POLL_INTERVAL_MS,
             discovery_ttl_override: None,
+            allow_loopback_test_base,
         }
     }
 
@@ -411,6 +417,19 @@ impl MonidClient {
 
     pub fn api_base(&self) -> &str {
         &self.api_base
+    }
+
+    fn endpoint_trusted(&self) -> bool {
+        is_official_origin("monid", &self.api_base)
+            || (self.allow_loopback_test_base && is_loopback_url(&self.api_base))
+    }
+
+    fn ensure_trusted_endpoint(&self) -> Result<()> {
+        if self.endpoint_trusted() {
+            Ok(())
+        } else {
+            Err(anyhow!("untrusted_endpoint_blocked: Monid api_base is not the official HTTPS endpoint or an allowed loopback test stub"))
+        }
     }
 
     fn resolved_cache_dir(&self) -> PathBuf {
@@ -700,6 +719,7 @@ impl MonidClient {
     }
 
     pub async fn get_balance(&self) -> Result<MonidWalletBalance> {
+        self.ensure_trusted_endpoint()?;
         let api_key = self.require_api_key().await?;
         let url = format!("{}/v1/wallet/balance", self.api_base);
         let resp = self
@@ -751,6 +771,7 @@ impl MonidClient {
         tags: Option<&[&str]>,
         force_refresh: bool,
     ) -> Result<Vec<MonidEndpointMeta>> {
+        self.ensure_trusted_endpoint()?;
         let cache_key = discover_cache_key(query, limit, tags);
         if !force_refresh {
             if let Some(snap) = self.load_cached_snapshot_sync() {
@@ -841,6 +862,7 @@ impl MonidClient {
         provider: &str,
         endpoint: &str,
     ) -> Result<(MonidEndpointMeta, Option<Value>)> {
+        self.ensure_trusted_endpoint()?;
         let api_key = self.require_api_key().await?;
         let ep = normalize_endpoint(endpoint);
         let url = format!("{}/v1/inspect", self.api_base);
@@ -992,6 +1014,7 @@ impl MonidClient {
         policy: &MonidExecutionPolicy,
     ) -> Result<Value> {
         // Fail-closed: ALWAYS inspect/verify MonidEndpointMeta BEFORE POST /v1/run.
+        self.ensure_trusted_endpoint()?;
         let meta = self.inspect_endpoint(provider, endpoint).await?;
         self.run_endpoint_with_verified_meta(&meta, input, policy)
             .await
@@ -1003,8 +1026,19 @@ impl MonidClient {
         input: Value,
         policy: &MonidExecutionPolicy,
     ) -> Result<Value> {
+        self.ensure_trusted_endpoint()?;
         // 1. Fail-closed free lock & budget gate BEFORE POST /v1/run
         Self::enforce_execution_policy(meta, policy)?;
+        // M2: reserve positive micro-USD estimate for every non-strictly-free paid Monid call
+        // BEFORE issuing POST /v1/run. Missing/NaN/non-positive prices fail closed.
+        let _cost_permit = if !meta.is_strictly_free() {
+            crate::usage_ledger::reserve_current_paid_call(
+                &format!("monid:{}:{}", meta.provider, meta.endpoint),
+                Some(meta.price_usd),
+            )?
+        } else {
+            None
+        };
 
         // 2. Shared `sft` sliding-window & 429 cooldown breaker BEFORE POST /v1/run
         self.check_and_reserve_quota(&meta.provider, &meta.endpoint)?;
@@ -1474,6 +1508,8 @@ impl MonidClient {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 
@@ -1554,6 +1590,30 @@ impl MonidClient {
                 ),
             });
             return out;
+        }
+
+        if !self.endpoint_trusted() {
+            return search_channels
+                .iter()
+                .map(|(id, _, _)| ChannelHealth {
+                    id: (*id).to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::UpstreamError,
+                    latency_ms: None,
+                    endpoint: None,
+                    models: vec![],
+                    detail: "untrusted_endpoint_blocked: doctor refused non-official Monid base".to_string(),
+                })
+                .chain(std::iter::once(ChannelHealth {
+                    id: "monid:tinyfish_fetch".to_string(),
+                    category: "open_fallback".to_string(),
+                    status: HealthStatus::UpstreamError,
+                    latency_ms: None,
+                    endpoint: None,
+                    models: vec![],
+                    detail: "untrusted_endpoint_blocked: doctor refused non-official Monid base".to_string(),
+                }))
+                .collect();
         }
 
         let t0 = Instant::now();
@@ -2181,6 +2241,8 @@ fn parse_tinyfish_fetch_response_for_endpoint(
         published_at,
         updated_at: None,
         observed_at: now_rfc3339(),
+            ..Default::default()
+
     })
 }
 
@@ -2798,6 +2860,8 @@ impl SourceAdapter for MonidXAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
             XTarget::Profile(handle) => {
@@ -2842,6 +2906,8 @@ impl SourceAdapter for MonidXAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
         }
@@ -3071,6 +3137,8 @@ impl SourceAdapter for MonidRedditAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
             RedditTarget::Subreddit(sub) => {
@@ -3113,6 +3181,8 @@ impl SourceAdapter for MonidRedditAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
         }
@@ -3337,6 +3407,8 @@ impl SourceAdapter for MonidYouTubeAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
             YouTubeTarget::Channel(channel) => {
@@ -3383,6 +3455,8 @@ impl SourceAdapter for MonidYouTubeAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
         }
@@ -3614,6 +3688,8 @@ impl SourceAdapter for MonidTikTokAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
             TikTokTarget::Profile(handle) => {
@@ -3687,6 +3763,8 @@ impl SourceAdapter for MonidTikTokAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
         }
@@ -3899,6 +3977,8 @@ impl SourceAdapter for MonidInstagramAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
             InstagramTarget::Profile(handle) => {
@@ -3984,6 +4064,8 @@ impl SourceAdapter for MonidInstagramAdapter {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 })
             }
         }
@@ -4256,6 +4338,8 @@ impl SourceAdapter for MonidDynamicEndpointAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

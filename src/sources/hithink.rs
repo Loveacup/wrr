@@ -429,6 +429,8 @@ impl SourceAdapter for Adapter {
             metadata: data,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

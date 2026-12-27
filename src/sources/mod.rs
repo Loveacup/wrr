@@ -36,7 +36,7 @@ use crate::remote::RemoteHubClient;
 use crate::secrets::SecretStore;
 use crate::types::{
     canonicalize_locator, now_rfc3339, strip_sensitive_query, EvidenceItem, EvidenceTier,
-    HealthStatus, OpenOptions, OpenResponse, ReadDepth,
+    HealthStatus, OpenDepth, OpenOptions, OpenResponse, ReadDepth,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -225,6 +225,58 @@ pub fn build_dynamic_channel_catalog(
     }
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     entries
+}
+
+
+fn reserve_open_paid(
+    opts: &OpenOptions,
+    provider_id: &str,
+    explicit_estimate_usd: Option<f64>,
+) -> Result<Option<crate::usage_ledger::CostPermit>> {
+    match opts.cost_budget.as_ref() {
+        Some(budget) => budget
+            .reserve(provider_id, explicit_estimate_usd)
+            .map(Some)
+            .map_err(anyhow::Error::new),
+        None => Ok(None),
+    }
+}
+
+/// Swallows one fallback adapter failure into `source_errors`, except captcha/verification wall
+/// (must abort immediately with zero further fallback calls) and cost-cap rejections (surfaced
+/// to the caller so it can return the structured `cost_capped` response).
+fn push_open_error_or_abort(
+    e: anyhow::Error,
+    errors: &mut Vec<String>,
+    label: &str,
+) -> Result<()> {
+    let e = web_extract::normalize_captcha_error(e);
+    if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+        return Err(e);
+    }
+    errors.push(format!("{}: {}", label, crate::telemetry::sanitize_error_text(&e.to_string())));
+    Ok(())
+}
+
+fn absorb_open_upstream<T>(
+    res: Result<T>,
+    errors: &mut Vec<String>,
+    label: &str,
+) -> Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            let e = web_extract::normalize_captcha_error(e);
+            if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                return Err(e);
+            }
+            if e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some() {
+                return Err(e);
+            }
+            errors.push(format!("{}: {}", label, e));
+            Ok(None)
+        }
+    }
 }
 
 impl SourceRegistry {
@@ -1379,12 +1431,31 @@ impl SourceRegistry {
     pub async fn open_locator_with_options(
         &self,
         locator: &str,
-        opts: OpenOptions,
+        mut opts: OpenOptions,
     ) -> Result<OpenResponse> {
         let loc = locator.trim();
         // Route classification is intentionally before any l0 redirect or DNS work.
         let id = classify_open_route_id(loc, opts.l0_only)?;
         let ch_state_gate = self.channels_manager().snapshot();
+        let cost_budget = match opts.cost_budget.clone() {
+            Some(b) => b,
+            None => {
+                let deep = opts.depth == OpenDepth::Deep;
+                let cap = crate::usage_ledger::resolve_cost_cap_usd(
+                    opts.max_cost_usd,
+                    deep,
+                    ch_state_gate.config.cost_cap.as_ref(),
+                )?;
+                let ledger = crate::usage_ledger::UsageLedger::for_operation(
+                    self.effective_state_dir(),
+                    "open",
+                    opts.caller_id.as_deref(),
+                    std::env::var("WRR_PROFILE_NAME").ok().as_deref(),
+                );
+                crate::usage_ledger::CostBudget::new(cap, deep, ledger)?
+            }
+        };
+        opts.cost_budget = Some(cost_budget.clone());
         if let Some(ref allowed_groups) = opts.allowed_groups {
             let has_wildcard = allowed_groups.iter().any(|g| g == "*");
             if !has_wildcard
@@ -1407,20 +1478,82 @@ impl SourceRegistry {
         };
         let related_disabled: Vec<String> = related_disabled.iter().map(|id| (*id).to_owned()).collect();
         self.reject_disabled(related_disabled.iter())?;
-        let mut resp = if !self.hub.prefers(&id) {
-            self.open_local(loc, opts.clone()).await
-        } else {
-            match self.hub.open_with_options(loc, &opts).await {
-                Ok(result) => Ok(result),
-                Err(e) if self.hub.may_fallback(&e) => {
-                    let mut result = self.open_local(loc, opts.clone()).await
-                        .map_err(|local| anyhow!("{id}: remote: {e}; local: {local}"))?;
-                    mark_fallback(&mut result.metadata, &e);
-                    Ok(result)
+        let dispatch = async {
+            if !self.hub.prefers(&id) {
+                self.open_local(loc, opts.clone()).await
+            } else {
+                match self.hub.open_with_options(loc, &opts).await {
+                    Ok(result) => Ok(result),
+                    Err(e) if self.hub.may_fallback(&e) => {
+                        let e = web_extract::normalize_captcha_error(e);
+                        if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                            return Err(e);
+                        }
+                        let mut result = self.open_local(loc, opts.clone()).await
+                            .map_err(|local| anyhow!("{id}: remote: {e}; local: {local}"))?;
+                        mark_fallback(&mut result.metadata, &e);
+                        Ok(result)
+                    }
+                    Err(e) => {
+                        let e = web_extract::normalize_captcha_error(e);
+                        if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                            Err(e)
+                        } else {
+                            Err(anyhow!("{id}: remote: {e}"))
+                        }
+                    }
                 }
-                Err(e) => Err(anyhow!("{id}: remote: {e}")),
             }
-        }?;
+        };
+        let mut resp = match crate::usage_ledger::with_request_budget(cost_budget.clone(), dispatch).await {
+            Ok(r) => r,
+            Err(e) => {
+                let e = crate::sources::web_extract::normalize_captcha_error(e);
+                if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                    return Err(e);
+                }
+                if cost_budget.is_cost_capped() && !l0::is_ssrf_error(&e) {
+                    let safe_loc = strip_sensitive_query(loc);
+                    let mut r = OpenResponse {
+                        locator: safe_loc.clone(),
+                        canonical_key: canonicalize_locator(&safe_loc),
+                        source: "cost_capped".to_string(),
+                        title: "cost_capped".to_string(),
+                        tier: EvidenceTier::Primary,
+                        read_depth: ReadDepth::SnippetOnly,
+                        total_lines: 0,
+                        content: String::new(),
+                        metadata: serde_json::json!({"cost_capped": true}),
+                        observed_at: now_rfc3339(),
+                        ..Default::default()
+                    };
+                    r.apply_cost_budget(&cost_budget);
+                    return Ok(r);
+                }
+                return Err(e);
+            }
+        };
+        // Fail-closed verification-wall guard for every successful open response (Reddit MCP /
+        // Composio / TikHub / web fallback content signals).
+        if resp.metadata.get("has_captcha").and_then(|v| v.as_bool()) == Some(true)
+            || resp.metadata.get("captcha_required").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return Err(web_extract::CaptchaRequiredError {
+                wall_kind: "captcha_required".to_string(),
+                url: strip_sensitive_query(&resp.locator),
+                reason: format!("{} reported captcha_required; aborting without fallback", resp.source),
+            }
+            .into());
+        }
+        if !matches!(
+            resp.source.as_str(),
+            "obsidian_qmd" | "linear" | "github" | "packages" | "hithink" | "raw_md"
+        ) {
+            if let Some(ce) = web_extract::detect_verification_wall(&resp.content, &resp.locator, 200) {
+                return Err(ce.into());
+            }
+        }
+        resp.apply_cost_budget(&cost_budget);
         // Monotonic Sticky Taint propagation on OpenResponse.metadata["restrictions"].
         let ch = self.channels_manager().snapshot();
         let mut labels = crate::profile::resolved_tenant_taint();
@@ -1510,6 +1643,8 @@ impl SourceRegistry {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 });
             }
 
@@ -1552,7 +1687,7 @@ impl SourceRegistry {
                             if (self.is_github_public_only() || is_api_or_raw) && !unrecognized {
                                 return Err(e);
                             }
-                            upstream_errors.push(format!("github: {}", msg));
+                            push_open_error_or_abort(e, &mut upstream_errors, "github")?;
                         }
                     }
                 }
@@ -1562,8 +1697,16 @@ impl SourceRegistry {
                 let preferred_id = if is_arxiv { "arxiv" } else { "openalex" };
                 if !ch_cfg.is_provider_disabled(preferred_id) {
                     if let Some(ac) = self.get(preferred_id) {
-                        if let Ok(res) = ac.open(&effective_url, line_range).await {
-                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                        match ac.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                            }
+                            Err(e) => {
+                                let e = web_extract::normalize_captcha_error(e);
+                                if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -1573,8 +1716,16 @@ impl SourceRegistry {
                     && !ch_cfg.is_provider_disabled("arxiv")
                 {
                     if let Some(ac) = self.get("academic") {
-                        if let Ok(res) = ac.open(&effective_url, line_range).await {
-                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                        match ac.open(&effective_url, line_range).await {
+                            Ok(res) => {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
+                            }
+                            Err(e) => {
+                                let e = web_extract::normalize_captcha_error(e);
+                                if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some() {
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -1588,7 +1739,7 @@ impl SourceRegistry {
                     {
                         match self.x_public.open_x(&rec, &opts).await {
                             Ok(res) => return Ok(res),
-                            Err(e) => upstream_errors.push(format!("x_public: {}", e)),
+                            Err(e) => push_open_error_or_abort(e, &mut upstream_errors, "x_public")?,
                         }
                     }
                     if !ch_cfg.is_provider_disabled("monid:x") {
@@ -1601,7 +1752,7 @@ impl SourceRegistry {
                                         &sanitized_l0,
                                     ));
                                 }
-                                Err(e) => upstream_errors.push(format!("monid:x: {}", e)),
+                                Err(e) => push_open_error_or_abort(e, &mut upstream_errors, "monid:x")?,
                             }
                         }
                     }
@@ -1612,7 +1763,7 @@ impl SourceRegistry {
                     {
                         match self.bilibili_public.open_bilibili(&rec, &opts).await {
                             Ok(res) => return Ok(res),
-                            Err(e) => upstream_errors.push(format!("bilibili_public: {}", e)),
+                            Err(e) => push_open_error_or_abort(e, &mut upstream_errors, "bilibili_public")?,
                         }
                     }
                 }
@@ -1631,6 +1782,7 @@ impl SourceRegistry {
                         && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-wechat")
                     {
                         if let Some(tw) = self.get("tikhub-wechat") {
+                            let _permit = reserve_open_paid(&opts, "tikhub-wechat", None)?;
                             let t0 = std::time::Instant::now();
                             match tw.open(&effective_url, line_range).await {
                                 Ok(res) => {
@@ -1686,6 +1838,7 @@ impl SourceRegistry {
                                     ));
                                 }
                                 Err(e) => {
+                                    let e = web_extract::normalize_captcha_error(e);
                                     let ms = t0.elapsed().as_millis() as u64;
                                     let qg = ch_cfg.provider_quota_group("tikhub-wechat");
                                     let (_, rc) = crate::telemetry::classify_error(&e.to_string());
@@ -1720,15 +1873,15 @@ impl SourceRegistry {
                     };
                     if composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc) {
                         if let Some(reddit) = self.get("composio:reddit") {
-                            match reddit.open(&reddit_loc, line_range).await {
-                                Ok(res) => {
-                                    return Ok(finalize_http_open_response(
-                                        res,
-                                        &public_locator,
-                                        &sanitized_l0,
-                                    ));
-                                }
-                                Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
+                            let _permit = if ch_cfg.provider_billing("composio:reddit") == crate::channels::BillingMode::Paid {
+                                reserve_open_paid(&opts, "composio:reddit", None)?
+                            } else { None };
+                            if let Some(res) = absorb_open_upstream(
+                                reddit.open(&reddit_loc, line_range).await,
+                                &mut upstream_errors,
+                                "composio:reddit",
+                            )? {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                         }
                     }
@@ -1740,15 +1893,12 @@ impl SourceRegistry {
                         } else {
                             effective_url.as_str()
                         };
-                        match mr.open(mr_target, line_range).await {
-                            Ok(res) => {
-                                return Ok(finalize_http_open_response(
-                                    res,
-                                    &public_locator,
-                                    &sanitized_l0,
-                                ));
-                            }
-                            Err(e) => upstream_errors.push(format!("monid:reddit: {}", e)),
+                        if let Some(res) = absorb_open_upstream(
+                            mr.open(mr_target, line_range).await,
+                            &mut upstream_errors,
+                            "monid:reddit",
+                        )? {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
                     }
                     if caller_allow_paid
@@ -1758,58 +1908,47 @@ impl SourceRegistry {
                         && composio::ComposioRedditAdapter::is_reddit_post_locator(&reddit_loc)
                     {
                         if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                            match tikhub_reddit.open(&reddit_loc, line_range).await {
-                                Ok(res) => {
-                                    return Ok(finalize_http_open_response(
-                                        res,
-                                        &public_locator,
-                                        &sanitized_l0,
-                                    ));
-                                }
-                                Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
+                            let _permit = reserve_open_paid(&opts, "tikhub-reddit", None)?;
+                            if let Some(res) = absorb_open_upstream(
+                                tikhub_reddit.open(&reddit_loc, line_range).await,
+                                &mut upstream_errors,
+                                "tikhub-reddit",
+                            )? {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                         }
                     }
                 }
                 "youtube" => {
                     if let Some(my) = self.get("monid:youtube") {
-                        match my.open(&effective_url, line_range).await {
-                            Ok(res) => {
-                                return Ok(finalize_http_open_response(
-                                    res,
-                                    &public_locator,
-                                    &sanitized_l0,
-                                ));
-                            }
-                            Err(e) => upstream_errors.push(format!("monid:youtube: {}", e)),
+                        if let Some(res) = absorb_open_upstream(
+                            my.open(&effective_url, line_range).await,
+                            &mut upstream_errors,
+                            "monid:youtube",
+                        )? {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
                     }
                 }
                 "tiktok" => {
                     if let Some(mt) = self.get("monid:tiktok") {
-                        match mt.open(&effective_url, line_range).await {
-                            Ok(res) => {
-                                return Ok(finalize_http_open_response(
-                                    res,
-                                    &public_locator,
-                                    &sanitized_l0,
-                                ));
-                            }
-                            Err(e) => upstream_errors.push(format!("monid:tiktok: {}", e)),
+                        if let Some(res) = absorb_open_upstream(
+                            mt.open(&effective_url, line_range).await,
+                            &mut upstream_errors,
+                            "monid:tiktok",
+                        )? {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
                     }
                 }
                 "instagram" => {
                     if let Some(mi) = self.get("monid:instagram") {
-                        match mi.open(&effective_url, line_range).await {
-                            Ok(res) => {
-                                return Ok(finalize_http_open_response(
-                                    res,
-                                    &public_locator,
-                                    &sanitized_l0,
-                                ));
-                            }
-                            Err(e) => upstream_errors.push(format!("monid:instagram: {}", e)),
+                        if let Some(res) = absorb_open_upstream(
+                            mi.open(&effective_url, line_range).await,
+                            &mut upstream_errors,
+                            "monid:instagram",
+                        )? {
+                            return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                         }
                     }
                 }
@@ -1818,15 +1957,15 @@ impl SourceRegistry {
                     if composio::ComposioRedditAdapter::is_reddit_post_locator(loc) {
                         let safe_loc = strip_sensitive_query(loc);
                         if let Some(reddit) = self.get("composio:reddit") {
-                            match reddit.open(&safe_loc, line_range).await {
-                                Ok(res) => {
-                                    return Ok(finalize_http_open_response(
-                                        res,
-                                        &public_locator,
-                                        &sanitized_l0,
-                                    ));
-                                }
-                                Err(e) => upstream_errors.push(format!("composio:reddit: {}", e)),
+                            let _permit = if ch_cfg.provider_billing("composio:reddit") == crate::channels::BillingMode::Paid {
+                                reserve_open_paid(&opts, "composio:reddit", None)?
+                            } else { None };
+                            if let Some(res) = absorb_open_upstream(
+                                reddit.open(&safe_loc, line_range).await,
+                                &mut upstream_errors,
+                                "composio:reddit",
+                            )? {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                         }
                         if caller_allow_paid
@@ -1835,15 +1974,13 @@ impl SourceRegistry {
                             && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-reddit")
                         {
                             if let Some(tikhub_reddit) = self.get("tikhub-reddit") {
-                                match tikhub_reddit.open(&safe_loc, line_range).await {
-                                    Ok(res) => {
-                                        return Ok(finalize_http_open_response(
-                                            res,
-                                            &public_locator,
-                                            &sanitized_l0,
-                                        ));
-                                    }
-                                    Err(e) => upstream_errors.push(format!("tikhub-reddit: {}", e)),
+                                let _permit = reserve_open_paid(&opts, "tikhub-reddit", None)?;
+                                if let Some(res) = absorb_open_upstream(
+                                    tikhub_reddit.open(&safe_loc, line_range).await,
+                                    &mut upstream_errors,
+                                    "tikhub-reddit",
+                                )? {
+                                    return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                                 }
                             }
                         }
@@ -1851,15 +1988,12 @@ impl SourceRegistry {
                         detect_social_profile_adapter_id(&effective_url)
                     {
                         if let Some(adapter) = self.get(monid_id) {
-                            match adapter.open(&effective_url, line_range).await {
-                                Ok(res) => {
-                                    return Ok(finalize_http_open_response(
-                                        res,
-                                        &public_locator,
-                                        &sanitized_l0,
-                                    ));
-                                }
-                                Err(e) => upstream_errors.push(format!("{}: {}", monid_id, e)),
+                            if let Some(res) = absorb_open_upstream(
+                                adapter.open(&effective_url, line_range).await,
+                                &mut upstream_errors,
+                                monid_id,
+                            )? {
+                                return Ok(finalize_http_open_response(res, &public_locator, &sanitized_l0));
                             }
                         }
                     }
@@ -2046,6 +2180,8 @@ impl SourceRegistry {
                                 published_at: None,
                                 updated_at: None,
                                 observed_at: now_rfc3339(),
+            ..Default::default()
+
                             });
                         }
                     }
@@ -2166,6 +2302,8 @@ impl SourceRegistry {
                                         published_at: doc.published_at,
                                         updated_at: None,
                                         observed_at: now_rfc3339(),
+            ..Default::default()
+
                                     };
                                     if text.chars().count() >= 240 {
                                         return Ok(opened);
@@ -2195,36 +2333,52 @@ impl SourceRegistry {
             && self.monid.has_api_key().await
         {
             let tf_policy = monid::MonidExecutionPolicy::free_only();
-            if let Ok(tf_resp) = self.monid.tinyfish_fetch(url, line_range, &tf_policy).await {
-                if let Some(captcha_err) =
-                    web_extract::detect_verification_wall(&tf_resp.content, url, 200)
-                {
-                    return Err(captcha_err.into());
+            match self.monid.tinyfish_fetch(url, line_range, &tf_policy).await {
+                Ok(tf_resp) => {
+                    if let Some(captcha_err) =
+                        web_extract::detect_verification_wall(&tf_resp.content, url, 200)
+                    {
+                        return Err(captcha_err.into());
+                    }
+                    if tf_resp.content.trim().chars().count() >= 180 {
+                        return Ok(tf_resp);
+                    }
+                    if !tf_resp.content.trim().is_empty() {
+                        tinyfish_fallback = Some(tf_resp);
+                    }
                 }
-                if tf_resp.content.trim().chars().count() >= 180 {
-                    return Ok(tf_resp);
-                }
-                if !tf_resp.content.trim().is_empty() {
-                    tinyfish_fallback = Some(tf_resp);
+                Err(e) => {
+                    let e = web_extract::normalize_captcha_error(e);
+                    if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some()
+                        || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                    {
+                        return Err(e);
+                    }
                 }
             }
             if opts.allow_paid_monid {
                 let paid_policy = monid::MonidExecutionPolicy::from_open_options(opts);
-                if let Ok(paid_resp) = self
-                    .monid
-                    .tinyfish_fetch_paid(url, line_range, &paid_policy)
-                    .await
-                {
-                    if let Some(captcha_err) =
-                        web_extract::detect_verification_wall(&paid_resp.content, url, 200)
-                    {
-                        return Err(captcha_err.into());
+                match self.monid.tinyfish_fetch_paid(url, line_range, &paid_policy).await {
+                    Ok(paid_resp) => {
+                        if let Some(captcha_err) =
+                            web_extract::detect_verification_wall(&paid_resp.content, url, 200)
+                        {
+                            return Err(captcha_err.into());
+                        }
+                        if paid_resp.content.trim().chars().count() >= 180 {
+                            return Ok(paid_resp);
+                        }
+                        if !paid_resp.content.trim().is_empty() && tinyfish_fallback.is_none() {
+                            tinyfish_fallback = Some(paid_resp);
+                        }
                     }
-                    if paid_resp.content.trim().chars().count() >= 180 {
-                        return Ok(paid_resp);
-                    }
-                    if !paid_resp.content.trim().is_empty() && tinyfish_fallback.is_none() {
-                        tinyfish_fallback = Some(paid_resp);
+                    Err(e) => {
+                        let e = web_extract::normalize_captcha_error(e);
+                        if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some()
+                            || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                        {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -2234,12 +2388,28 @@ impl SourceRegistry {
         let mut exa_fallback: Option<OpenResponse> = None;
         if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
             if let Some(exa) = self.get("exa") {
-                if let Ok(exa_resp) = exa.open(url, line_range).await {
-                    if exa_resp.content.trim().chars().count() >= 180 {
-                        return Ok(exa_resp);
+                let _permit = reserve_open_paid(opts, "exa", None)?;
+                match exa.open(url, line_range).await {
+                    Ok(exa_resp) => {
+                        if let Some(captcha_err) =
+                            web_extract::detect_verification_wall(&exa_resp.content, url, 200)
+                        {
+                            return Err(captcha_err.into());
+                        }
+                        if exa_resp.content.trim().chars().count() >= 180 {
+                            return Ok(exa_resp);
+                        }
+                        if !exa_resp.content.trim().is_empty() {
+                            exa_fallback = Some(exa_resp);
+                        }
                     }
-                    if !exa_resp.content.trim().is_empty() {
-                        exa_fallback = Some(exa_resp);
+                    Err(e) => {
+                        let e = web_extract::normalize_captcha_error(e);
+                        if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some()
+                            || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                        {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -2256,9 +2426,25 @@ impl SourceRegistry {
             && !self.is_disabled("composio:firecrawl")
             && !ch_cfg.is_group_member_disabled(&extract_group, "composio:firecrawl")
         {
-            if let Ok(fc_resp) = self.composio.firecrawl_scrape(url, line_range).await {
-                if !fc_resp.content.trim().is_empty() {
-                    return Ok(fc_resp);
+            let _permit = reserve_open_paid(opts, "composio:firecrawl", None)?;
+            match self.composio.firecrawl_scrape(url, line_range).await {
+                Ok(fc_resp) => {
+                    if let Some(captcha_err) =
+                        web_extract::detect_verification_wall(&fc_resp.content, url, 200)
+                    {
+                        return Err(captcha_err.into());
+                    }
+                    if !fc_resp.content.trim().is_empty() {
+                        return Ok(fc_resp);
+                    }
+                }
+                Err(e) => {
+                    let e = web_extract::normalize_captcha_error(e);
+                    if e.downcast_ref::<web_extract::CaptchaRequiredError>().is_some()
+                        || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                    {
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -2494,6 +2680,8 @@ mod tests {
                     published_at: None,
                     updated_at: None,
                     observed_at: now_rfc3339(),
+            ..Default::default()
+
                 }))),
             })
         }

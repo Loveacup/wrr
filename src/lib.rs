@@ -15,4 +15,5 @@ pub mod sources;
 pub mod status;
 pub mod telemetry;
 pub mod types;
+pub mod usage_ledger;
 pub mod verify;

@@ -3,6 +3,7 @@ use crate::profile::{
     load_profile, ComposioCustomSourceConfig, ProfileConfig, DEFAULT_COMPOSIO_DISCOVERY_TTL_SECS,
 };
 use crate::secrets::SecretStore;
+use super::endpoint_guard::is_loopback_url;
 use crate::session::{atomic_write_bytes, cache_root};
 use crate::types::{
     canonicalize_locator, normalize_partial_timestamp, now_rfc3339, ChannelHealth, EvidenceItem,
@@ -142,6 +143,7 @@ pub struct ComposioClient {
     cache_dir: RwLock<Option<PathBuf>>,
     profile_override: Option<ProfileConfig>,
     memory_cache: RwLock<Option<ComposioDiscoverySnapshot>>,
+    allow_loopback_test_base: bool,
 }
 
 impl ComposioClient {
@@ -151,7 +153,7 @@ impl ComposioClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_COMPOSIO_API_BASE.to_string());
-        Self::build(secrets, api_base, None, None)
+        Self::build(secrets, api_base, None, None, false)
     }
 
     pub fn with_config(
@@ -160,7 +162,9 @@ impl ComposioClient {
         cache_dir: PathBuf,
         profile: ProfileConfig,
     ) -> Self {
-        Self::build(secrets, api_base.into(), Some(cache_dir), Some(profile))
+        let base = api_base.into();
+        let allow_loopback = is_loopback_url(&base);
+        Self::build(secrets, base, Some(cache_dir), Some(profile), allow_loopback)
     }
 
     fn build(
@@ -168,9 +172,11 @@ impl ComposioClient {
         api_base: String,
         cache_dir: Option<PathBuf>,
         profile_override: Option<ProfileConfig>,
+        allow_loopback_test_base: bool,
     ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(COMPOSIO_USER_AGENT)
             .build()
             .unwrap_or_default();
@@ -181,6 +187,7 @@ impl ComposioClient {
             cache_dir: RwLock::new(cache_dir),
             profile_override,
             memory_cache: RwLock::new(None),
+            allow_loopback_test_base,
         }
     }
 
@@ -195,6 +202,22 @@ impl ComposioClient {
 
     pub fn api_base(&self) -> &str {
         &self.api_base
+    }
+
+    fn endpoint_trusted(&self) -> bool {
+        let trimmed = self.api_base.trim().trim_end_matches('/');
+        trimmed == DEFAULT_COMPOSIO_API_BASE
+            || (self.allow_loopback_test_base && is_loopback_url(trimmed))
+    }
+
+    fn ensure_trusted_endpoint(&self) -> Result<()> {
+        if self.endpoint_trusted() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "untrusted_endpoint_blocked: Composio base must be the official HTTPS endpoint or an allowed loopback test stub"
+            ))
+        }
     }
 
     fn effective_profile(&self) -> ProfileConfig {
@@ -287,6 +310,7 @@ impl ComposioClient {
     }
 
     async fn fetch_json_get(&self, api_key: &str, url: &str) -> Result<(u16, Value)> {
+        self.ensure_trusted_endpoint()?;
         let resp = self
             .client
             .get(url)
@@ -685,6 +709,7 @@ impl ComposioClient {
                 .join(" ").chars().take(400).collect();
             arguments["query"] = json!(bounded.trim_end());
         }
+        self.ensure_trusted_endpoint()?;
         let api_key = self
             .secrets
             .get_composio_api_key()
@@ -1956,6 +1981,8 @@ impl ComposioRedditAdapter {
             published_at: state.published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }
@@ -2642,6 +2669,8 @@ pub fn parse_firecrawl_open_response(
         published_at: None,
         updated_at: None,
         observed_at: now_rfc3339(),
+            ..Default::default()
+
     })
 }
 

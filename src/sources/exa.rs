@@ -25,6 +25,7 @@ impl ExaDirectAdapter {
     pub fn with_api_base(secrets: SecretStore, api_base: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("wrr/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -219,6 +220,8 @@ impl ExaDirectAdapter {
             published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

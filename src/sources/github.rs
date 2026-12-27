@@ -313,6 +313,7 @@ impl GitHubAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
         }
     }
 
@@ -861,6 +862,8 @@ impl GitHubAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 
@@ -976,6 +979,8 @@ impl GitHubAdapter {
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1033,6 +1038,8 @@ impl GitHubAdapter {
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1081,6 +1088,8 @@ impl GitHubAdapter {
                     val.get("updated_at").and_then(|v| v.as_str()),
                 ),
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1175,6 +1184,8 @@ impl GitHubAdapter {
                 published_at,
                 updated_at,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1634,6 +1645,8 @@ impl SourceAdapter for GitHubAdapter {
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1682,6 +1695,8 @@ impl SourceAdapter for GitHubAdapter {
                     val.get("updated_at").and_then(|v| v.as_str()),
                 ),
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -1716,6 +1731,8 @@ impl SourceAdapter for GitHubAdapter {
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 

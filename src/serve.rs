@@ -171,6 +171,8 @@ struct ServeQueryPayload {
     allow_paid_monid: Option<bool>,
     #[serde(default)]
     max_monid_usd: Option<f64>,
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +198,8 @@ struct ServeOpenPayload {
     allow_paid_monid: Option<bool>,
     #[serde(default)]
     max_monid_usd: Option<f64>,
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
 }
 
 pub async fn run_serve(bind_str: &str) -> Result<()> {
@@ -502,6 +506,23 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 )
             } else {
                 match serde_json::from_slice::<ServeOpenPayload>(&req.body) {
+                    Ok(payload)
+                        if payload.max_cost_usd.is_some_and(|v| {
+                            crate::usage_ledger::validate_explicit_max_cost_usd(v).is_err()
+                        }) =>
+                    {
+                        let msg = crate::usage_ledger::validate_explicit_max_cost_usd(
+                            payload.max_cost_usd.unwrap_or(0.0),
+                        )
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "invalid max_cost_usd".to_string());
+                        (
+                            400,
+                            "Bad Request",
+                            json!({"error": "invalid_max_cost_usd", "message": msg}),
+                        )
+                    }
                     Ok(payload) => {
                         let ch_state = state.channels.snapshot();
                         let l0_only = payload.l0_only.unwrap_or(false);
@@ -587,6 +608,10 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 caller_allow_paid: Some(caller.allow_paid),
                                 allowed_groups: caller.effective_allowed_groups(),
                                 tenant_taint: caller.tenant_taint.clone(),
+                                max_cost_usd: payload.max_cost_usd,
+                                caller_id: Some(caller.id.clone()),
+                                cost_budget: None,
+                                ..Default::default()
                             };
                             match state
                                 .engine
@@ -634,6 +659,23 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                 )
             } else {
                 match serde_json::from_slice::<ServeQueryPayload>(&req.body) {
+                    Ok(payload)
+                        if payload.max_cost_usd.is_some_and(|v| {
+                            crate::usage_ledger::validate_explicit_max_cost_usd(v).is_err()
+                        }) =>
+                    {
+                        let msg = crate::usage_ledger::validate_explicit_max_cost_usd(
+                            payload.max_cost_usd.unwrap_or(0.0),
+                        )
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "invalid max_cost_usd".to_string());
+                        (
+                            400,
+                            "Bad Request",
+                            json!({"error": "invalid_max_cost_usd", "message": msg}),
+                        )
+                    }
                     Ok(payload) => {
                         let ch_state = state.channels.snapshot();
                         let mut req_groups = payload.groups;
@@ -726,6 +768,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 allow_paid_providers: caller.allow_paid,
                                 allowed_groups: caller_allowed_groups,
                                 incoming_hop,
+                                max_cost_usd: payload.max_cost_usd,
+                                caller_id: Some(caller.id.clone()),
                                 ..Default::default()
                             }
                             .with_depth(payload.deep, payload.max_hops);

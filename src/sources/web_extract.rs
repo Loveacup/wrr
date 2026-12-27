@@ -25,6 +25,42 @@ impl std::fmt::Display for CaptchaRequiredError {
 
 impl std::error::Error for CaptchaRequiredError {}
 
+pub fn looks_like_captcha_error_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("captcha_required")
+        || lower.contains("captcha required")
+        || lower.contains("verification wall")
+        || lower.contains("verification_wall")
+        || lower.contains("verification_required")
+        || lower.contains("cloudflare challenge")
+        || lower.contains("人机验证")
+        || lower.contains("验证码")
+}
+
+/// Normalizes any captcha/verification-wall error (including provider error strings such as
+/// `captcha_required` from TikHub/Reddit MCP/opencli:weixin) into a typed CaptchaRequiredError
+/// so CLI exits 2 and HTTP returns 422 fail-closed.
+pub fn normalize_captcha_error(err: anyhow::Error) -> anyhow::Error {
+    if err.downcast_ref::<CaptchaRequiredError>().is_some() {
+        return err;
+    }
+    let msg = err.to_string();
+    if looks_like_captcha_error_text(&msg) {
+        let wall_kind = if msg.to_ascii_lowercase().contains("weixin") || msg.to_ascii_lowercase().contains("wechat") {
+            "wechat_captcha"
+        } else {
+            "captcha_required"
+        };
+        return CaptchaRequiredError {
+            wall_kind: wall_kind.to_string(),
+            url: String::new(),
+            reason: crate::telemetry::sanitize_error_text(&msg),
+        }
+        .into();
+    }
+    err
+}
+
 impl CaptchaRequiredError {
     pub fn to_error_json(&self) -> serde_json::Value {
         serde_json::json!({

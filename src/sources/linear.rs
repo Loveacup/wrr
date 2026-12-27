@@ -530,6 +530,8 @@ impl SourceAdapter for LinearAdapter {
             published_at: item.published_at,
             updated_at: item.updated_at,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

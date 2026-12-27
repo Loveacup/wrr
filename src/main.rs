@@ -84,6 +84,9 @@ enum Commands {
         /// Per-run USD spend cap when executing Monid endpoints
         #[arg(long, default_value_t = 0.05)]
         max_monid_usd: f64,
+        /// Per-request paid cost cap in USD (default $0.05, --deep $0.25; hard maximum $1.00)
+        #[arg(long, allow_hyphen_values = true)]
+        max_cost_usd: Option<f64>,
         /// Forward query to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
@@ -127,6 +130,9 @@ enum Commands {
         /// Per-run USD spend cap when executing Monid endpoints
         #[arg(long, default_value_t = 0.05)]
         max_monid_usd: f64,
+        /// Per-request paid cost cap in USD (default $0.05, --deep $0.25; hard maximum $1.00)
+        #[arg(long, allow_hyphen_values = true)]
+        max_cost_usd: Option<f64>,
         /// Forward open request to a remote `wrr serve` hub (`--remote` uses configured `remote_serve_urls`; `--remote <URL>` targets an explicit hub)
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "URL")]
         remote: Option<String>,
@@ -406,10 +412,15 @@ async fn run(cli: Cli) -> Result<()> {
             allow_paid,
             allow_paid_monid,
             max_monid_usd,
+            max_cost_usd,
             remote,
             remote_mode,
             json,
         } => {
+            let max_cost_usd = match max_cost_usd {
+                Some(v) => Some(wrr::usage_ledger::validate_explicit_max_cost_usd(v)?),
+                None => None,
+            };
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
             let mut delivery_mode = DeliveryMode::from_str_cli(&mode)?;
             if !deep
@@ -453,6 +464,8 @@ async fn run(cli: Cli) -> Result<()> {
                 max_monid_usd,
                 groups: group,
                 allow_paid_providers,
+                max_cost_usd,
+                caller_id: Some("cli".to_string()),
                 ..Default::default()
             }
             .with_depth(deep, max_hops);
@@ -501,10 +514,15 @@ async fn run(cli: Cli) -> Result<()> {
             allow_paid_extract,
             allow_paid_monid,
             max_monid_usd,
+            max_cost_usd,
             remote,
             remote_mode,
             json,
         } => {
+            let max_cost_usd = match max_cost_usd {
+                Some(v) => Some(wrr::usage_ledger::validate_explicit_max_cost_usd(v)?),
+                None => None,
+            };
             let line_range = match lines {
                 Some(ref s) => Some(parse_line_range(s)?),
                 None => None,
@@ -543,6 +561,9 @@ async fn run(cli: Cli) -> Result<()> {
                 caller_allow_paid: Some(caller_allow_paid),
                 allowed_groups: None,
                 tenant_taint: Vec::new(),
+                max_cost_usd,
+                caller_id: Some("cli".to_string()),
+                cost_budget: None,
             };
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
             match res {

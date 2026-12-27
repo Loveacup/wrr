@@ -631,6 +631,7 @@ fn m12_sticky_taint_monotonic_across_dedup_remote_open_and_cache() {
         checkpoint: None,
         hop_trace: vec![],
         ledger_path: "".into(),
+        ..Default::default()
     };
     let mapped = map_remote_query_response_to_evidence("obsidian_qmd", qresp, 4);
     assert_eq!(mapped[0].restrictions, vec!["remote:hub1", "tenant:a"]);
@@ -654,6 +655,7 @@ fn m12_sticky_taint_monotonic_across_dedup_remote_open_and_cache() {
         published_at: None,
         updated_at: None,
         observed_at: "2026-12-25T00:00:00Z".into(),
+        ..Default::default()
     };
     apply_open_restrictions(&mut open_resp, vec!["tenant:a".into(), "existing".into()]);
     assert_eq!(
@@ -910,6 +912,7 @@ impl SourceAdapter for StubOpen {
             published_at: None,
             updated_at: None,
             observed_at: "2026-12-25T00:00:00Z".into(),
+            ..Default::default()
         })
     }
 }

@@ -155,6 +155,8 @@ impl BilibiliPublicClient {
             published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

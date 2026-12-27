@@ -2333,6 +2333,8 @@ impl XPublicClient {
                 published_at: None,
                 updated_at: None,
                 observed_at: now_rfc3339(),
+            ..Default::default()
+
             });
         }
 
@@ -2639,6 +2641,8 @@ impl XPublicClient {
             published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

@@ -415,6 +415,10 @@ pub struct QueryOptions {
     pub allowed_groups: Option<Vec<String>>,
     /// Incoming `X-WRR-Hop` count from HTTP request headers (used to block cascade loops).
     pub incoming_hop: u32,
+    /// Explicit per-request USD paid cost cap (`--max-cost-usd` / HTTP `max_cost_usd`).
+    pub max_cost_usd: Option<f64>,
+    /// Privacy-safe caller identifier for the lightweight usage ledger.
+    pub caller_id: Option<String>,
 }
 
 /// Returns true when 1..=3 distinct non-empty explicit source IDs are requested
@@ -484,6 +488,8 @@ impl Default for QueryOptions {
             allow_paid_providers: true,
             allowed_groups: None,
             incoming_hop: 0,
+            max_cost_usd: None,
+            caller_id: None,
         }
     }
 }
@@ -876,6 +882,7 @@ pub struct ResearchEngine {
     router: DecisionRouter,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    state_dir_explicit: bool,
     profile_override: Option<crate::profile::ProfileConfig>,
 }
 
@@ -919,6 +926,7 @@ impl ResearchEngine {
             router,
             cache_dir: Some(cache_dir),
             state_dir: Some(state_dir),
+            state_dir_explicit: false,
             profile_override: None,
         }
     }
@@ -948,6 +956,7 @@ impl ResearchEngine {
         let dir_buf = dir.into();
         self.sources.set_state_dir(dir_buf.clone());
         self.state_dir = Some(dir_buf);
+        self.state_dir_explicit = true;
         self
     }
 
@@ -960,8 +969,9 @@ impl ResearchEngine {
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         let dir_buf = dir.into();
         self.sources.set_cache_dir(dir_buf.clone());
-        if crate::profile::is_test_harness()
-            || std::env::var_os("WRR_STATE_DIR").filter(|v| !v.is_empty()).is_none()
+        if !self.state_dir_explicit
+            && (crate::profile::is_test_harness()
+                || std::env::var_os("WRR_STATE_DIR").filter(|v| !v.is_empty()).is_none())
         {
             self.sources.set_state_dir(dir_buf.clone());
             self.state_dir = Some(dir_buf.clone());
@@ -1172,10 +1182,24 @@ impl ResearchEngine {
                 }
             }
             let started = Instant::now();
+            let _cost_permit = if self
+                .sources
+                .channels_manager()
+                .snapshot()
+                .config
+                .provider_billing(&id)
+                == crate::channels::BillingMode::Paid
+                && !id.to_ascii_lowercase().starts_with("monid:")
+            {
+                crate::usage_ledger::reserve_current_paid_call(&id, None)?
+            } else {
+                None
+            };
             let result: anyhow::Result<Vec<EvidenceItem>> =
                 tokio::time::timeout(timeout, adapter.search_with_depth(query, 4, deep))
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
+            let result = result.map_err(crate::sources::web_extract::normalize_captcha_error);
             if matches!(id, "linkup" | "serper" | "valyu" | "bocha")
                 && result.as_ref().err().is_some_and(|e| {
                     let s = e.to_string();
@@ -1218,15 +1242,34 @@ impl ResearchEngine {
                 Ok((items, json!({"via_remote_hub": true})))
             }
             Err(e) if hub.may_fallback(&e) => {
-                let mut items = local.await.map_err(|err| anyhow::anyhow!("remote: {e}; local: {err}"))?;
+                let e = crate::sources::web_extract::normalize_captcha_error(e);
+                if e.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some() {
+                    return Err(e);
+                }
+                let local_res = local.await.map_err(|err| {
+                    crate::sources::web_extract::normalize_captcha_error(anyhow::anyhow!(
+                        "remote: {e}; local: {err}"
+                    ))
+                })?;
+                if local_res.is_empty() {
+                    // Keep existing behavior (fallback metadata attached even for empty).
+                }
                 let mut meta = json!({});
                 crate::sources::mark_fallback(&mut meta, &e);
+                let mut items = local_res;
                 for item in &mut items {
                     crate::sources::mark_fallback(&mut item.metadata, &e);
                 }
                 Ok((items, meta))
             }
-            Err(e) => Err(anyhow::anyhow!("remote: {e}")),
+            Err(e) => {
+                let e = crate::sources::web_extract::normalize_captcha_error(e);
+                if e.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>().is_some() {
+                    Err(e)
+                } else {
+                    Err(anyhow::anyhow!("remote: {e}"))
+                }
+            }
         }
     }
     pub async fn run_query(&self, opts: QueryOptions) -> Result<QueryResponse> {
@@ -1247,6 +1290,24 @@ impl ResearchEngine {
         opts.tags = crate::profile::normalize_source_ids(opts.tags);
         let channels_state = self.channels_manager().snapshot();
         let channels_cfg = &channels_state.config;
+        let budget_state_dir = self
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| self.sources.effective_state_dir());
+        let cost_budget = crate::usage_ledger::CostBudget::new(
+            crate::usage_ledger::resolve_cost_cap_usd(
+                opts.max_cost_usd,
+                opts.deep,
+                channels_cfg.cost_cap.as_ref(),
+            )?,
+            opts.deep,
+            crate::usage_ledger::UsageLedger::for_operation(
+                budget_state_dir,
+                "query",
+                opts.caller_id.as_deref(),
+                std::env::var("WRR_PROFILE_NAME").ok().as_deref(),
+            ),
+        )?;
         let active_profile = self
             .profile_override
             .clone()
@@ -1271,6 +1332,7 @@ impl ResearchEngine {
         let mut direct_explicit_ids: HashSet<String> = HashSet::new();
         let mut source_metadata = BTreeMap::new();
         let mut source_errors = BTreeMap::new();
+        let mut paid_escalation_sources_used: Vec<String> = Vec::new();
         let has_group_flags = !opts.groups.is_empty();
         for g in &opts.groups {
             let gid = crate::channels::normalize_group_id(g);
@@ -1630,8 +1692,13 @@ impl ResearchEngine {
                 .save_session_ledger(&mut ledger, &base_taint)?
                 .to_string_lossy()
                 .to_string();
-            let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
-            let resp = QueryResponse {
+            let mut sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
+        for tail_id in &paid_escalation_sources_used {
+            if !sources_used.iter().any(|id| id == tail_id) {
+                sources_used.push(tail_id.clone());
+            }
+        }
+            let mut resp = QueryResponse {
                 source_metadata,
                 source_errors,
                 session_id,
@@ -1665,7 +1732,10 @@ impl ResearchEngine {
                 checkpoint: Some(cp),
                 hop_trace: ledger.hop_trace,
                 ledger_path,
+
+                ..Default::default()
             };
+            resp.apply_cost_budget(&cost_budget);
             if let Some(ref mut emit) = emitter {
                 emit(json!({
                     "event": "final_report",
@@ -1774,8 +1844,13 @@ impl ResearchEngine {
                     .save_session_ledger(&mut ledger, &base_taint)?
                     .to_string_lossy()
                     .to_string();
-                let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
-                let resp = QueryResponse {
+                let mut sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
+        for tail_id in &paid_escalation_sources_used {
+            if !sources_used.iter().any(|id| id == tail_id) {
+                sources_used.push(tail_id.clone());
+            }
+        }
+                let mut resp = QueryResponse {
                     source_metadata,
                     source_errors,
                     session_id,
@@ -1813,7 +1888,10 @@ impl ResearchEngine {
                     checkpoint: Some(cp),
                     hop_trace: ledger.hop_trace,
                     ledger_path,
-                };
+
+                ..Default::default()
+            };
+            resp.apply_cost_budget(&cost_budget);
                 if let Some(ref mut emit) = emitter {
                     emit(json!({
                         "event": "final_report",
@@ -2500,22 +2578,29 @@ impl ResearchEngine {
                     let op_cache_dir = self.cache_dir.clone();
                     let (group_key, quota_label) = resolve_quota_key(src_id);
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
+                    let search_budget = cost_budget.clone();
                     search_futs.push(async move {
                         let id = a_clone.id();
                         let mut last_error = None;
                         for (idx, query) in queries.iter().enumerate() {
                             let st0 = Instant::now();
-                            let res = self
-                                .search_source(
-                                    &a_clone,
-                                    query,
-                                    timeout_dur,
-                                    group_key.as_deref(),
-                                    &quota_label,
-                                    is_remote_cascade,
-                                    explicit_deep,
-                                )
-                                .await;
+                            let res = crate::usage_ledger::with_request_budget(
+                                search_budget.clone(),
+                                async {
+                                    self.search_source(
+                                        &a_clone,
+                                        query,
+                                        timeout_dur,
+                                        group_key.as_deref(),
+                                        &quota_label,
+                                        is_remote_cascade,
+                                        explicit_deep,
+                                    )
+                                    .await
+                                    .map_err(crate::sources::web_extract::normalize_captcha_error)
+                                },
+                            )
+                            .await;
                             let elapsed = st0.elapsed().as_millis() as u64;
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
@@ -2538,6 +2623,13 @@ impl ResearchEngine {
                 }
             }
             let parallel_outputs = futures::future::join_all(search_futs).await;
+            for (_, res) in &parallel_outputs {
+                if let Err(err) = res {
+                    if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+                        return Err(ce.clone().into());
+                    }
+                }
+            }
             let mut parallel_ran_got_items: HashMap<String, bool> = HashMap::new();
             for (src, res) in &parallel_outputs {
                 if !hop_executed_metric_ids.iter().any(|id| id == src) {
@@ -2585,17 +2677,46 @@ impl ResearchEngine {
                         hop_executed_metric_ids.push(executed_id);
                     }
                     let st0 = Instant::now();
-                    let res = self
-                        .search_source(
-                            &adapter,
-                            query,
-                            source_timeout,
-                            group_key.as_deref(),
-                            &quota_label,
-                            is_remote_cascade,
-                            explicit_deep,
-                        )
-                        .await;
+                    let res = crate::usage_ledger::with_request_budget(
+                        cost_budget.clone(),
+                        async {
+                            self.search_source(
+                                &adapter,
+                                query,
+                                source_timeout,
+                                group_key.as_deref(),
+                                &quota_label,
+                                is_remote_cascade,
+                                explicit_deep,
+                            )
+                            .await
+                            .map_err(crate::sources::web_extract::normalize_captcha_error)
+                        },
+                    )
+                    .await;
+                    if social_escalation_tail_ids.contains(src_id)
+                        && !selected_source_ids.iter().any(|id| id == src_id)
+                    {
+                        // M2 / M1 Concern #1: an executed paid escalation lane beyond the
+                        // parallel fanout cap must be honestly reflected in sources_used
+                        // (hop trace) and runtime_metrics, not only source_errors.
+                        // Preflight quota skips / budget blocks never issued an upstream call.
+                        let not_executed = matches!(
+                            &res,
+                            Err(e) if e.downcast_ref::<BreakerSkippedError>().is_some()
+                                || e.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+                        );
+                        if !not_executed
+                            && !paid_escalation_sources_used.iter().any(|id| id == src_id)
+                        {
+                            paid_escalation_sources_used.push(src_id.clone());
+                        }
+                    }
+                    if let Err(ref err) = res {
+                        if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
+                            return Err(ce.clone().into());
+                        }
+                    }
                     let elapsed = st0.elapsed().as_millis() as u64;
                     let got_items = matches!(&res, Ok((items, _)) if !items.is_empty());
                     match &res {
@@ -2719,11 +2840,8 @@ impl ResearchEngine {
                 response_degraded = true;
             }
             if let Some(ce) = first_captcha_err {
-                if selected_source_ids.len() == 1
-                    || (hop_raw_items.is_empty() && ledger.evidence_items.is_empty())
-                {
-                    return Err(ce.into());
-                }
+                // Fail-closed on any verification wall: abort immediately, zero fallback calls.
+                return Err(ce.into());
             }
             let raw_candidates_count = hop_raw_items.len();
 
@@ -2831,6 +2949,9 @@ impl ResearchEngine {
             let open_caller_allow_paid = opts.allow_paid_providers;
             let open_allowed_groups = opts.allowed_groups.clone();
             let open_tenant_taint = base_taint.clone();
+            let open_cost_budget = cost_budget.clone();
+            let open_max_cost_usd = opts.max_cost_usd;
+            let open_caller_id = opts.caller_id.clone();
             let open_futs = permitted.map(|(origin, url)| {
                 let open_opts = crate::types::OpenOptions {
                     line_range: Some((1, 80)),
@@ -2839,6 +2960,9 @@ impl ResearchEngine {
                     caller_allow_paid: Some(open_caller_allow_paid),
                     allowed_groups: open_allowed_groups.clone(),
                     tenant_taint: open_tenant_taint.clone(),
+                    max_cost_usd: open_max_cost_usd,
+                    caller_id: open_caller_id.clone(),
+                    cost_budget: Some(open_cost_budget.clone()),
                     ..Default::default()
                 };
                 async move {
@@ -2952,7 +3076,15 @@ impl ResearchEngine {
                 early_stop_reason = Some(reason.clone());
                 last_rationale = reason.clone();
                 last_sufficient = pre_rerank_families >= 1;
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = {
+                    let mut metrics_ids = trace_metric_ids.clone();
+                    for tail_id in &paid_escalation_sources_used {
+                        if !metrics_ids.iter().any(|id| id == tail_id) {
+                            metrics_ids.push(tail_id.clone());
+                        }
+                    }
+                    self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
+                };
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -3134,7 +3266,15 @@ impl ResearchEngine {
                     last_sufficient = cur_families >= 1;
                 }
                 last_rationale = breaker_reason.clone();
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = {
+                    let mut metrics_ids = trace_metric_ids.clone();
+                    for tail_id in &paid_escalation_sources_used {
+                        if !metrics_ids.iter().any(|id| id == tail_id) {
+                            metrics_ids.push(tail_id.clone());
+                        }
+                    }
+                    self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
+                };
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -3301,8 +3441,15 @@ impl ResearchEngine {
                 "stop_insufficient"
             };
 
-            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
-            let trace = HopTrace {
+            let (runtime_attempts, runtime_cost, runtime_state) = {
+                let mut metrics_ids = trace_metric_ids.clone();
+                for tail_id in &paid_escalation_sources_used {
+                    if !metrics_ids.iter().any(|id| id == tail_id) {
+                        metrics_ids.push(tail_id.clone());
+                    }
+                }
+                self.sources.runtime_metrics_since(&runtime_baseline, &metrics_ids)
+            };            let trace = HopTrace {
                 hop,
                 judge_backend: last_judge_backend.clone(),
                 planner_backend: last_planner_backend.clone(),
@@ -3395,8 +3542,13 @@ impl ResearchEngine {
             .to_string_lossy()
             .to_string();
 
-        let sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
-        let resp = QueryResponse {
+        let mut sources_used = QueryResponse::collect_sources_used(&ledger.hop_trace);
+        for tail_id in &paid_escalation_sources_used {
+            if !sources_used.iter().any(|id| id == tail_id) {
+                sources_used.push(tail_id.clone());
+            }
+        }
+        let mut resp = QueryResponse {
             source_metadata,
             source_errors,
             session_id,
@@ -3430,7 +3582,10 @@ impl ResearchEngine {
             checkpoint: active_checkpoint,
             hop_trace: ledger.hop_trace,
             ledger_path,
-        };
+
+                ..Default::default()
+            };
+            resp.apply_cost_budget(&cost_budget);
 
         if let Some(ref mut emit) = emitter {
             emit(json!({

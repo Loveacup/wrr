@@ -434,6 +434,8 @@ impl SourceAdapter for ExaAdapter {
             published_at: None,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }
@@ -789,6 +791,8 @@ impl TikHubAdapter {
             published_at,
             updated_at,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
     /// Parses `tikhub-wechat.wechat_mp_v2_fetch_article_detail_h5` responses strictly:
@@ -967,6 +971,8 @@ impl TikHubAdapter {
             published_at,
             updated_at: None,
             observed_at: now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }

@@ -105,6 +105,15 @@ pub struct OpenOptions {
     pub allowed_groups: Option<Vec<String>>,
     #[serde(skip)]
     pub tenant_taint: Vec<String>,
+    /// Optional explicit per-request USD cap (`--max-cost-usd` / HTTP `max_cost_usd`).
+    #[serde(default, skip_serializing)]
+    pub max_cost_usd: Option<f64>,
+    /// Caller/opaque identity used only in privacy-safe usage ledger attribution.
+    #[serde(default, skip_serializing)]
+    pub caller_id: Option<String>,
+    /// Shared per-request cost budget (when invoked by `wrr query` auto-open).
+    #[serde(skip)]
+    pub cost_budget: Option<crate::usage_ledger::CostBudget>,
 }
 
 impl Default for OpenOptions {
@@ -123,6 +132,9 @@ impl Default for OpenOptions {
             caller_allow_paid: None,
             allowed_groups: None,
             tenant_taint: Vec::new(),
+            max_cost_usd: None,
+            caller_id: None,
+            cost_budget: None,
         }
     }
 }
@@ -818,6 +830,65 @@ pub struct QueryResponse {
     pub checkpoint: Option<HostCheckpoint>,
     pub hop_trace: Vec<HopTrace>,
     pub ledger_path: String,
+    /// M2 per-process cost cap signal (always safe structured JSON fields).
+    #[serde(default)]
+    pub cost_capped: bool,
+    #[serde(default)]
+    pub cost_cap_usd: f64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped_estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_hint: Option<String>,
+}
+
+impl Default for QueryResponse {
+    fn default() -> Self {
+        Self {
+            source_metadata: Default::default(),
+            source_errors: Default::default(),
+            session_id: String::new(),
+            status: "ok".to_string(),
+            question: String::new(),
+            context: None,
+            steering: None,
+            judge_mode: "auto".to_string(),
+            delivery_mode: "auto".to_string(),
+            sources_used: Vec::new(),
+            hops_executed: 0,
+            max_hops: 0,
+            summary: String::new(),
+            judgment: JudgmentSummary {
+                backend_used: String::new(),
+                planner_used: String::new(),
+                screening: String::new(),
+                answerable: None,
+                sufficient: false,
+                sufficiency: None,
+                dropped_injection_ids: Vec::new(),
+                independent_primary_families: 0,
+                scout_lead_count: 0,
+                early_stop_reason: None,
+                rationale: String::new(),
+            },
+            citations: Vec::new(),
+            evidence: Vec::new(),
+            open_gaps: Vec::new(),
+            counter_evidence_checked: false,
+            checkpoint: None,
+            hop_trace: Vec::new(),
+            ledger_path: String::new(),
+            cost_capped: false,
+            cost_cap_usd: 0.0,
+            estimated_cost_usd: 0.0,
+            capped_estimated_cost_usd: None,
+            cost_cap_reason: None,
+            cost_cap_hint: None,
+        }
+    }
 }
 
 impl QueryResponse {
@@ -883,6 +954,124 @@ pub struct OpenResponse {
     pub published_at: Option<String>,
     pub updated_at: Option<String>,
     pub observed_at: String,
+    #[serde(default)]
+    pub cost_capped: bool,
+    #[serde(default)]
+    pub cost_cap_usd: f64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped_estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_gaps: Vec<EvidenceGap>,
+}
+
+impl Default for OpenResponse {
+    fn default() -> Self {
+        Self {
+            locator: String::new(),
+            canonical_key: String::new(),
+            source: String::new(),
+            title: String::new(),
+            tier: EvidenceTier::Primary,
+            read_depth: ReadDepth::SnippetOnly,
+            line_range: None,
+            total_lines: 0,
+            content: String::new(),
+            vault_zone: None,
+            vault_status: None,
+            wikilinks: Vec::new(),
+            backlinks: Vec::new(),
+            extracted_leads: Vec::new(),
+            metadata: serde_json::Value::Null,
+            published_at: None,
+            updated_at: None,
+            observed_at: String::new(),
+            cost_capped: false,
+            cost_cap_usd: 0.0,
+            estimated_cost_usd: 0.0,
+            capped_estimated_cost_usd: None,
+            cost_cap_reason: None,
+            cost_cap_hint: None,
+            open_gaps: Vec::new(),
+        }
+    }
+}
+
+fn cost_cap_hint_text(cap_usd: f64) -> String {
+    format!(
+        "cost_capped: estimated paid cost reached the ${:.2} per-request cap; skipped further paid calls. Consider --deep or --max-cost-usd (up to $1.00) for deeper paid coverage.",
+        cap_usd
+    )
+}
+
+impl QueryResponse {
+    pub fn apply_cost_budget(&mut self, budget: &crate::usage_ledger::CostBudget) {
+        self.cost_capped = budget.is_cost_capped();
+        self.cost_cap_usd = budget.cap_usd();
+        self.estimated_cost_usd = budget.estimated_cost_usd();
+        self.capped_estimated_cost_usd = budget.blocked_estimated_cost_usd();
+        self.cost_cap_reason = budget.blocked_reason();
+        if self.cost_capped {
+            let hint = cost_cap_hint_text(self.cost_cap_usd);
+            self.cost_cap_hint = Some(hint.clone());
+            if !self.open_gaps.iter().any(|g| g.id == "cost_cap") {
+                self.open_gaps.push(EvidenceGap {
+                    id: "cost_cap".to_string(),
+                    description: hint,
+                    severity: "info".to_string(),
+                    suggested_queries: vec![
+                        "rerun with --deep or a higher --max-cost-usd (up to $1.00)".to_string(),
+                    ],
+                    resolved: false,
+                });
+            }
+            if !self.summary.contains("cost_capped") {
+                if !self.summary.trim().is_empty() {
+                    self.summary.push(' ');
+                }
+                self.summary.push_str(&format!("[cost_capped at ${:.2}]", self.cost_cap_usd));
+            }
+        }
+    }
+}
+
+impl OpenResponse {
+    pub fn apply_cost_budget(&mut self, budget: &crate::usage_ledger::CostBudget) {
+        self.cost_capped = budget.is_cost_capped();
+        self.cost_cap_usd = budget.cap_usd();
+        self.estimated_cost_usd = budget.estimated_cost_usd();
+        self.capped_estimated_cost_usd = budget.blocked_estimated_cost_usd();
+        self.cost_cap_reason = budget.blocked_reason();
+        if self.cost_capped {
+            let hint = cost_cap_hint_text(self.cost_cap_usd);
+            self.cost_cap_hint = Some(hint.clone());
+            if self.metadata.is_null() || !self.metadata.is_object() {
+                self.metadata = serde_json::json!({});
+            }
+            if let Some(obj) = self.metadata.as_object_mut() {
+                obj.insert("cost_capped".to_string(), serde_json::json!(true));
+                obj.insert("cost_cap_usd".to_string(), serde_json::json!(self.cost_cap_usd));
+                obj.insert("estimated_cost_usd".to_string(), serde_json::json!(self.estimated_cost_usd));
+                obj.insert("cost_cap_hint".to_string(), serde_json::json!(hint));
+            }
+            if !self.open_gaps.iter().any(|g| g.id == "cost_cap") {
+                self.open_gaps.push(EvidenceGap {
+                    id: "cost_cap".to_string(),
+                    description: hint,
+                    severity: "info".to_string(),
+                    suggested_queries: vec![
+                        "rerun with --deep or a higher --max-cost-usd (up to $1.00)".to_string(),
+                    ],
+                    resolved: false,
+                });
+            }
+        }
+    }
 }
 
 fn default_delivery_mode_str() -> String {

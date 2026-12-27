@@ -5906,6 +5906,7 @@ esac
                     published_at: None,
                     updated_at: None,
                     observed_at: "2026-12-25T00:00:00Z".to_string(),
+                    ..Default::default()
                 })
             }
         }

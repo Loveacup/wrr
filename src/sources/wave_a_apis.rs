@@ -28,6 +28,14 @@ pub fn official_endpoint(provider: &str) -> Option<&'static str> {
         "serper" => Some(DEFAULT_SERPER_API_BASE),
         "valyu" => Some(DEFAULT_VALYU_API_BASE),
         "openalex" => Some("https://api.openalex.org"),
+        "monid" => Some("https://api.monid.ai"),
+        "composio" => Some("https://backend.composio.dev"),
+        "exa" => Some("https://api.exa.ai"),
+        "github" => Some("https://api.github.com"),
+        "deepseek" => Some("https://api.deepseek.com"),
+        "gemini" => Some("https://generativelanguage.googleapis.com"),
+        "oaipro" => Some("https://api.oaipro.com"),
+        "xai" => Some("https://api.x.ai"),
         _ => None,
     }
 }
@@ -277,6 +285,8 @@ impl SourceAdapter for LinkupAdapter {
             published_at: None,
             updated_at: None,
             observed_at: crate::types::now_rfc3339(),
+            ..Default::default()
+
         })
     }
 }
