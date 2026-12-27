@@ -20,7 +20,7 @@ use wrr::health_ledger::{
     BridgeFreshnessRecord, BRIDGE_EMPTY_SHELL_REPROBE_SECS,
 };
 use wrr::profile::ProfileConfig;
-use wrr::provider::{load_provider_runtime_readonly, BreakerState};
+use wrr::provider::{load_provider_runtime_readonly, BreakerState, ProviderRuntime};
 use wrr::secrets::SecretStore;
 use wrr::sources::mcporter::run_mcporter_call;
 use wrr::sources::{SourceAdapter, SourceRegistry};
@@ -670,6 +670,9 @@ async fn test_bridge_freshness_is_blocking_now_and_half_open_reprobe_admission()
         blocked_resp.source_metadata["bridge:wiki_en"]["skip_reason"],
         "skipped:empty_shell"
     );
+    assert_eq!(blocked_resp.status, "degraded");
+    assert_eq!(blocked_resp.hop_trace[0].result_class, "empty_upstream_error");
+    assert_eq!(blocked_resp.hop_trace[0].attempts, 0);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // Aged empty_shell_200 (901s ago) must allow a half-open reprobe.
@@ -707,4 +710,59 @@ async fn test_bridge_freshness_is_blocking_now_and_half_open_reprobe_admission()
             .any(|e| e.source == "bridge:wiki_en"),
         "expected half-open reprobe to succeed and return bridge:wiki_en evidence"
     );
+}
+
+#[tokio::test]
+async fn test_explicit_unique_bridge_open_group_breaker_reports_open_zero_attempts() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let (port, hits) = spawn_mock_bridge("bridge:wiki_en").await;
+    let profile = load_bridge_profile(port, tmp.path(), None, false);
+    let secrets = SecretStore::from_in_memory(HashMap::new());
+    let reg = SourceRegistry::new_local_only(secrets.clone(), HashMap::new());
+    let eng = ResearchEngine::with_components(JudgeMode::Heuristic, secrets, reg)
+        .with_cache_dir(&cache_dir)
+        .with_state_dir(&state_dir)
+        .with_channels_manager(Arc::new(ChannelsManager::builtin_only()))
+        .with_profile(profile);
+
+    let now = now_epoch_ms() as u128;
+    let mut runtime = ProviderRuntime::default();
+    runtime.state = BreakerState::Open;
+    runtime.opened_at_ms = Some(now);
+    runtime.accounting.last_fault = "timeout".to_string();
+    let map = HashMap::from([("@quota:wikimedia".to_string(), runtime)]);
+    fs::write(
+        cache_dir.join("provider_runtime.json"),
+        serde_json::to_vec(&map).unwrap(),
+    )
+    .unwrap();
+
+    let resp = eng
+        .run_query(QueryOptions {
+            question: "rust".into(),
+            judge_mode: JudgeMode::Heuristic,
+            delivery_mode: DeliveryMode::Fast,
+            explicit_sources: Some(vec!["bridge:wiki_en".into()]),
+            max_hops: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(resp.status, "degraded");
+    assert_eq!(
+        resp.source_metadata["bridge:wiki_en"]["skip_reason"],
+        "skipped:breaker_open"
+    );
+    let trace = &resp.hop_trace[0];
+    assert_eq!(trace.attempts, 0);
+    assert_eq!(trace.cost_usd, 0.0);
+    assert_eq!(trace.breaker_state, "open");
+    assert_eq!(trace.result_class, "empty_upstream_error");
 }

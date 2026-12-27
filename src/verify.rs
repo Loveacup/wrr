@@ -2146,6 +2146,7 @@ impl ResearchEngine {
                     selected_source_ids.insert(0, "hithink".into());
                 }
             }
+            let mut explicit_skipped_metric_ids: Vec<String> = Vec::new();
             if opts.explicit_sources.is_some() {
                 for id in &selected_source_ids {
                     if !eligible(id) {
@@ -2161,6 +2162,18 @@ impl ResearchEngine {
                     if let Some((skip_marker, blocked_key, rt, remaining_ms)) =
                         self.sources.blocked_skip_info(id, group.as_deref(), now_ms)
                     {
+                        if !explicit_skipped_metric_ids
+                            .iter()
+                            .any(|existing| existing == id)
+                        {
+                            explicit_skipped_metric_ids.push(id.clone());
+                        }
+                        if !explicit_skipped_metric_ids
+                            .iter()
+                            .any(|existing| existing == &blocked_key)
+                        {
+                            explicit_skipped_metric_ids.push(blocked_key.clone());
+                        }
                         if skip_marker != "skipped:missing_config" {
                             hop_upstream_failure = true;
                         }
@@ -2205,6 +2218,7 @@ impl ResearchEngine {
                         continue;
                     }
                     if bridge_stale_or_empty(id) {
+                        hop_upstream_failure = true;
                         let bf = bridge_freshness.get(id);
                         source_metadata.insert(
                             id.clone(),
@@ -2439,8 +2453,13 @@ impl ResearchEngine {
                 }
             };
 
-            let hop_metric_ids = selected_source_ids.clone();
-            let runtime_baseline = self.sources.runtime_metric_baseline(&hop_metric_ids);
+            let mut hop_metric_candidate_ids = selected_source_ids.clone();
+            hop_metric_candidate_ids.extend(social_escalation_tail_ids.iter().cloned());
+            hop_metric_candidate_ids.extend(explicit_skipped_metric_ids.iter().cloned());
+            let runtime_baseline = self
+                .sources
+                .runtime_metric_baseline(&hop_metric_candidate_ids);
+            let mut hop_executed_metric_ids: Vec<String> = Vec::new();
             let mut search_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
             let mut search_futs = Vec::new();
             for (src_id, qs) in &dialect_queries {
@@ -2521,6 +2540,9 @@ impl ResearchEngine {
             let parallel_outputs = futures::future::join_all(search_futs).await;
             let mut parallel_ran_got_items: HashMap<String, bool> = HashMap::new();
             for (src, res) in &parallel_outputs {
+                if !hop_executed_metric_ids.iter().any(|id| id == src) {
+                    hop_executed_metric_ids.push(src.clone());
+                }
                 let got_items = matches!(res, Ok((items, _)) if !items.is_empty());
                 parallel_ran_got_items.insert(src.clone(), got_items);
             }
@@ -2555,6 +2577,13 @@ impl ResearchEngine {
                     ledger.record_query(query);
                     let (group_key, quota_label) = resolve_quota_key(src_id);
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
+                    let executed_id = adapter.id().to_owned();
+                    if !hop_executed_metric_ids
+                        .iter()
+                        .any(|id| id == &executed_id)
+                    {
+                        hop_executed_metric_ids.push(executed_id);
+                    }
                     let st0 = Instant::now();
                     let res = self
                         .search_source(
@@ -2583,6 +2612,12 @@ impl ResearchEngine {
                     if got_items {
                         break;
                     }
+                }
+            }
+            let mut trace_metric_ids = hop_executed_metric_ids.clone();
+            for id in &explicit_skipped_metric_ids {
+                if !trace_metric_ids.iter().any(|existing| existing == id) {
+                    trace_metric_ids.push(id.clone());
                 }
             }
             let mut hop_raw_items = Vec::new();
@@ -2917,7 +2952,7 @@ impl ResearchEngine {
                 early_stop_reason = Some(reason.clone());
                 last_rationale = reason.clone();
                 last_sufficient = pre_rerank_families >= 1;
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -3099,7 +3134,7 @@ impl ResearchEngine {
                     last_sufficient = cur_families >= 1;
                 }
                 last_rationale = breaker_reason.clone();
-                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
+                let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
                 let trace = HopTrace {
                     hop,
                     judge_backend: last_judge_backend.clone(),
@@ -3266,7 +3301,7 @@ impl ResearchEngine {
                 "stop_insufficient"
             };
 
-            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &hop_metric_ids);
+            let (runtime_attempts, runtime_cost, runtime_state) = self.sources.runtime_metrics_since(&runtime_baseline, &trace_metric_ids);
             let trace = HopTrace {
                 hop,
                 judge_backend: last_judge_backend.clone(),

@@ -41,7 +41,7 @@ use crate::types::{
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions as RuntimeOpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -809,6 +809,9 @@ impl SourceRegistry {
     pub fn runtime_metric_baseline(&self, ids: &[String]) -> HashMap<String, (u64, f64)> {
         let mut baseline = HashMap::new();
         for id in ids {
+            if baseline.contains_key(id) {
+                continue;
+            }
             let runtime = self.runtime_snapshot(id);
             baseline.insert(
                 id.clone(),
@@ -831,7 +834,11 @@ impl SourceRegistry {
         let mut attempts = 0;
         let mut cost = 0.0;
         let mut worst = 0u8;
+        let mut seen = HashSet::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let runtime = self.runtime_snapshot(id);
             let (prev_attempts, prev_cost) = before.get(id).copied().unwrap_or((0, 0.0));
             attempts += runtime.accounting.attempts.saturating_sub(prev_attempts);
@@ -854,7 +861,11 @@ impl SourceRegistry {
         let mut attempts = 0;
         let mut cost = 0.0;
         let mut worst = 0u8;
+        let mut seen = HashSet::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let runtime = self.runtime_snapshot(id);
             attempts += runtime.accounting.attempts;
             cost += runtime.accounting.total_cost_usd;
@@ -2816,6 +2827,67 @@ mod runtime_tests {
         );
         assert!(!second.admit("tavily", None));
         assert!(dir.path().join("provider_runtime.json").is_file());
+    }
+
+    #[test]
+    fn runtime_metrics_dedupes_ids_and_reports_hop_deltas_with_worst_breaker() {
+        let dir = tempdir().unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let registry = SourceRegistry::new(SecretStore::new(), HashMap::new());
+        registry.set_cache_dir(dir.path().to_path_buf());
+        let file = dir.path().join("provider_runtime.json");
+        let opened = now_ms.saturating_sub(1_000);
+        SourceRegistry::update_file(&file, None, |map| {
+            let mut a = ProviderRuntime::default();
+            a.state = crate::provider::BreakerState::Open;
+            a.opened_at_ms = Some(opened);
+            a.accounting.attempts = 4;
+            a.accounting.total_cost_usd = 2.5;
+            map.insert("a".to_string(), a.clone());
+            map.insert("future".to_string(), a);
+        })
+        .unwrap();
+        registry.refresh_runtime_readonly();
+
+        let baseline = registry.runtime_metric_baseline(&["a".to_string(), "a".to_string()]);
+        assert_eq!(baseline.len(), 1);
+        let repeated = ["a".to_string(), "a".to_string()];
+        let (attempts, cost, state) = registry.runtime_metrics(&repeated);
+        assert_eq!(attempts, 4);
+        assert_eq!(cost, 2.5);
+        assert_eq!(state, "open");
+
+        SourceRegistry::update_file(&file, None, |map| {
+            let a = map.get_mut("a").unwrap();
+            a.state = crate::provider::BreakerState::HalfOpen;
+            a.opened_at_ms = Some(opened);
+            a.accounting.attempts = 5;
+            a.accounting.total_cost_usd = 3.0;
+            let mut b = ProviderRuntime::default();
+            b.accounting.attempts = 2;
+            b.accounting.total_cost_usd = 1.0;
+            map.insert("b".to_string(), b);
+        })
+        .unwrap();
+        registry.refresh_runtime_readonly();
+        let ids = ["a".to_string(), "b".to_string(), "a".to_string()];
+        let (attempts, cost, state) = registry.runtime_metrics_since(&baseline, &ids);
+        assert_eq!(attempts, 3);
+        assert_eq!(cost, 1.5);
+        assert_eq!(state, "half_open");
+
+        SourceRegistry::update_file(&file, None, |map| {
+            let b = map.get_mut("b").unwrap();
+            b.state = crate::provider::BreakerState::Open;
+            b.opened_at_ms = Some(opened);
+        })
+        .unwrap();
+        registry.refresh_runtime_readonly();
+        let (_, _, state) = registry.runtime_metrics_since(&baseline, &ids);
+        assert_eq!(state, "open");
     }
 
     #[test]

@@ -164,6 +164,12 @@ fn has_upstream_5xx_context(low: &str) -> bool {
     has_http_status(low, |code| (500..=599).contains(&code)) || re.is_match(low)
 }
 
+fn has_quota_432_context(low: &str) -> bool {
+    static RE_432: OnceLock<Regex> = OnceLock::new();
+    let re = RE_432.get_or_init(|| Regex::new(r"(?i)\b432\b").unwrap());
+    low.contains("quota") && re.is_match(low)
+}
+
 pub fn classify_error(err_text: &str) -> (FaultClass, String) {
     let low = err_text.to_ascii_lowercase();
     if low.contains("captcha_required") || low.contains("verification wall") {
@@ -190,7 +196,7 @@ pub fn classify_error(err_text: &str) -> (FaultClass, String) {
         || low.contains("monthly quota")
         || low.contains("insufficient credits")
         || low.contains("insufficient balance")
-        || (low.contains("432") && low.contains("quota"))
+        || has_quota_432_context(&low)
         || has_http_status(&low, |code| matches!(code, 402 | 432))
     {
         return (FaultClass::UpstreamDegraded, "quota_exhausted".to_string());

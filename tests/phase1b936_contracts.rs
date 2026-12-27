@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 use wrr::channels::ChannelsManager;
 use wrr::decision::JudgeMode;
+use wrr::provider::{BreakerState, ProviderRuntime};
 use wrr::secrets::SecretStore;
 use wrr::session::{acquire_file_lock, gc_cache};
 use wrr::sources::{SourceAdapter, SourceRegistry};
@@ -117,6 +118,8 @@ fn classify_error_uses_word_boundary_and_context_and_rejects_negatives() {
         ("HTTP/1.1 429 Too Many Requests", FaultClass::UpstreamDegraded, "http_429_rate_limited"),
         ("HTTP 502 Bad Gateway", FaultClass::UpstreamDegraded, "upstream_http_5xx"),
         ("upstream status=503", FaultClass::UpstreamDegraded, "upstream_http_5xx"),
+        ("HTTP 432 quota response", FaultClass::UpstreamDegraded, "quota_exhausted"),
+        ("quota 432", FaultClass::UpstreamDegraded, "quota_exhausted"),
         ("request timed out after 30s", FaultClass::UpstreamDegraded, "timeout"),
     ];
     for (text, class, reason) in positives {
@@ -130,6 +133,8 @@ fn classify_error_uses_word_boundary_and_context_and_rejects_negatives() {
         "see https://example.invalid/status/503/code/401 for docs",
         "trace id 401 403 429 502 503 without status context",
         "research session about bridge extension browser APIs",
+        "quota sample 14321",
+        "quota trace id 14321 completed",
         "missing evidence in this dataset",
         "HTTP 200 OK with healthy upstream",
     ];
@@ -138,6 +143,51 @@ fn classify_error_uses_word_boundary_and_context_and_rejects_negatives() {
         assert_eq!(class, FaultClass::LocalFault, "text={text}");
         assert_eq!(reason, "runtime_error", "text={text}");
     }
+}
+
+#[tokio::test]
+async fn explicit_unique_open_breaker_is_filtered_but_reports_open_zero_attempts() {
+    let root = tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let state = root.path().join("state");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let now_ms = Utc::now().timestamp_millis().max(0) as u128;
+    let mut runtime = ProviderRuntime::default();
+    runtime.state = BreakerState::Open;
+    runtime.opened_at_ms = Some(now_ms);
+    runtime.accounting.last_fault = "timeout".to_string();
+    let map = HashMap::from([("exa".to_string(), runtime)]);
+    fs::write(
+        cache.join("provider_runtime.json"),
+        serde_json::to_vec(&map).unwrap(),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = make_engine(
+        &cache,
+        &state,
+        Arc::new(ErrAdapter {
+            id: "exa",
+            msg: "must not be called while breaker is open",
+            calls: calls.clone(),
+        }),
+    );
+    let resp = engine
+        .run_query(query_opts("rust ownership open breaker", "exa"))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "open breaker must make zero requests");
+    assert_eq!(resp.status, "degraded");
+    assert_eq!(
+        resp.source_metadata["exa"]["skip_reason"],
+        "skipped:breaker_open"
+    );
+    let trace = &resp.hop_trace[0];
+    assert_eq!(trace.attempts, 0);
+    assert_eq!(trace.cost_usd, 0.0);
+    assert_eq!(trace.breaker_state, "open");
+    assert_eq!(trace.result_class, "empty_upstream_error");
 }
 
 fn write_session(dir: &Path, name: &str, days_ago: i64) {

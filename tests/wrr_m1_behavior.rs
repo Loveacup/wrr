@@ -14,7 +14,7 @@ use wrr::channels::{
 };
 use wrr::health_ledger::{is_recently_degraded_24h, HealthSample, ProviderHealthRecord};
 use wrr::profile::ProfileConfig;
-use wrr::provider::ProviderRuntime;
+use wrr::provider::{BreakerState, ProviderRuntime};
 use wrr::secrets::{sanitize_child_env, sanitize_std_child_env, SecretStore};
 use wrr::sources::academic::{AcademicAdapter, OpenAlexAdapter};
 use wrr::sources::endpoint_guard::{
@@ -2582,6 +2582,20 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 true,
                 events.clone(),
             );
+            let runtime_path = dir.path().join("cache/provider_runtime.json");
+            let mut runtime_map: HashMap<String, ProviderRuntime> =
+                serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u128;
+            let mut tail_runtime = ProviderRuntime::default();
+            tail_runtime.state = BreakerState::HalfOpen;
+            tail_runtime.opened_at_ms = Some(now_ms.saturating_sub(60_000));
+            tail_runtime.accounting.attempts = 5;
+            tail_runtime.accounting.total_cost_usd = 2.5;
+            runtime_map.insert(paid_id.to_string(), tail_runtime);
+            std::fs::write(&runtime_path, serde_json::to_vec(&runtime_map).unwrap()).unwrap();
             let resp = engine
                 .run_query(QueryOptions {
                     question: question.into(),
@@ -2613,6 +2627,22 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 !resp.evidence.iter().any(|e| e.source == paid_id),
                 "{question} [free-hit]: paid evidence must be absent"
             );
+            let after_map: HashMap<String, ProviderRuntime> =
+                serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+            check!(
+                after_map.get(paid_id).map(|r| r.accounting.attempts) == Some(5),
+                "{question} [free-hit]: unexecuted paid tail attempts must stay unchanged"
+            );
+            check!(
+                resp.hop_trace[0].breaker_state == "closed",
+                "{question} [free-hit]: unexecuted half-open tail must not affect trace state: {}",
+                resp.hop_trace[0].breaker_state
+            );
+            check!(
+                resp.hop_trace[0].cost_usd < 1.0,
+                "{question} [free-hit]: unexecuted paid tail baseline cost leaked into trace: {}",
+                resp.hop_trace[0].cost_usd
+            );
         }
 
         // 2) Free exhausted: --allow-paid escalates to paid TikHub only after free completes.
@@ -2629,6 +2659,22 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 true,
                 events.clone(),
             );
+            let runtime_path = dir.path().join("cache/provider_runtime.json");
+            let mut runtime_map: HashMap<String, ProviderRuntime> =
+                serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+            let mut paid_runtime = ProviderRuntime::default();
+            paid_runtime.accounting.attempts = 7;
+            paid_runtime.accounting.total_cost_usd = 9.25;
+            runtime_map.insert(paid_id.to_string(), paid_runtime);
+            std::fs::write(&runtime_path, serde_json::to_vec(&runtime_map).unwrap()).unwrap();
+            let baseline_attempts: u64 = runtime_map
+                .values()
+                .map(|r| r.accounting.attempts)
+                .sum();
+            let baseline_cost: f64 = runtime_map
+                .values()
+                .map(|r| r.accounting.total_cost_usd)
+                .sum();
             let resp = engine
                 .run_query(QueryOptions {
                     question: question.into(),
@@ -2668,6 +2714,32 @@ async fn m1_r3_red_over8_cap_free_first_social_escalation() {
                 resp.evidence.iter().any(|e| e.source == paid_id),
                 "{question} [escalate]: paid evidence missing, evidence={:?}",
                 resp.evidence
+            );
+            let after_map: HashMap<String, ProviderRuntime> =
+                serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+            let after_attempts: u64 = after_map
+                .values()
+                .map(|r| r.accounting.attempts)
+                .sum();
+            let after_cost: f64 = after_map
+                .values()
+                .map(|r| r.accounting.total_cost_usd)
+                .sum();
+            check!(
+                after_map.get(paid_id).map(|r| r.accounting.attempts) == Some(8),
+                "{question} [escalate]: seeded paid baseline attempts must be preserved"
+            );
+            check!(
+                resp.hop_trace[0].attempts == after_attempts.saturating_sub(baseline_attempts),
+                "{question} [escalate]: trace attempts {} must equal actual per-hop delta {}",
+                resp.hop_trace[0].attempts,
+                after_attempts.saturating_sub(baseline_attempts)
+            );
+            check!(
+                (resp.hop_trace[0].cost_usd - (after_cost - baseline_cost)).abs() < 1e-6,
+                "{question} [escalate]: trace cost {} must equal per-hop delta {}",
+                resp.hop_trace[0].cost_usd,
+                after_cost - baseline_cost
             );
         }
 
