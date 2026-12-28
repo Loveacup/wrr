@@ -127,33 +127,36 @@ fn rewrite_catalog_for_relay(
     server_id: &str,
     relay_url: &str,
 ) -> Result<Value> {
-    let mut cloned = raw_val.clone();
-    let root = cloned
-        .as_object_mut()
+    let root = raw_val
+        .as_object()
         .ok_or_else(|| anyhow!("mcporter catalog root is not an object"))?;
-    let server_key = if root.get("mcpServers").and_then(|v| v.as_object()).is_some() {
-        "mcpServers"
-    } else if root.get("servers").and_then(|v| v.as_object()).is_some() {
-        "servers"
+    let (server_key, servers) = if let Some(map) = root.get("mcpServers").and_then(|v| v.as_object()) {
+        ("mcpServers", map)
+    } else if let Some(map) = root.get("servers").and_then(|v| v.as_object()) {
+        ("servers", map)
     } else {
         return Err(anyhow!("mcporter catalog missing mcpServers object"));
     };
-    let servers = root
-        .get_mut(server_key)
-        .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| anyhow!("mcporter catalog missing mcpServers object"))?;
     let entry = servers
-        .get_mut(server_id)
-        .and_then(|v| v.as_object_mut())
+        .get(server_id)
+        .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow!("mcporter catalog missing {}", server_id))?;
+    let mut rewritten_entry = entry.clone();
     for key in MCPORTER_URL_KEYS {
-        entry.remove(*key);
+        rewritten_entry.remove(*key);
     }
-    entry.remove("command");
-    entry.remove("executable");
-    entry.remove("args");
-    entry.insert("url".to_string(), Value::String(relay_url.to_string()));
-    Ok(cloned)
+    rewritten_entry.remove("command");
+    rewritten_entry.remove("executable");
+    rewritten_entry.remove("args");
+    rewritten_entry.insert("url".to_string(), Value::String(relay_url.to_string()));
+
+    // Never copy unrelated catalog entries or root secrets into the temp file: keep only the
+    // target server entry (with its unexpanded references/headers intact).
+    let mut servers_out = serde_json::Map::new();
+    servers_out.insert(server_id.to_string(), Value::Object(rewritten_entry));
+    let mut root_out = serde_json::Map::new();
+    root_out.insert(server_key.to_string(), Value::Object(servers_out));
+    Ok(Value::Object(root_out))
 }
 
 struct TempCatalogFile {
@@ -2980,6 +2983,53 @@ mod tests {
             assert!(err.to_string().contains("not pinned to official"), "err={err}");
             assert!(!marker.exists(), "mock mcporter must not spawn for missing/unofficial catalog");
         }
+    }
+
+    #[test]
+    fn temp_relay_catalog_contains_only_target_server_and_unexpanded_references() {
+        let raw = json!({
+            "mcpServers": {
+                "tikhub-douyin": {
+                    "url": TIKHUB_DOUYIN_MCP_ENDPOINT,
+                    "headers": {"Authorization": "Bearer ${TIKHUB_API_KEY_REF}"},
+                    "note": "$TIKHUB_API_KEY_REF"
+                },
+                "tikhub-wechat": {
+                    "url": "https://mcp.tikhub.io/wechat/mcp",
+                    "headers": {"Authorization": "Bearer UNRELATED_WECHAT_SECRET"}
+                },
+                "composio": {"url": "https://other.example/mcp", "apiKey": "UNRELATED_COMPOSIO_SECRET"}
+            },
+            "unrelatedRoot": "UNRELATED_ROOT_SECRET"
+        });
+        let rewritten = rewrite_catalog_for_relay(
+            &raw,
+            "tikhub-douyin",
+            "http://127.0.0.1:1/relay-token/douyin/mcp",
+        )
+        .unwrap();
+        let temp = write_private_temp_catalog(
+            serde_json::to_string(&rewritten).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&temp.path).unwrap();
+        assert!(on_disk.contains("tikhub-douyin"));
+        assert!(on_disk.contains("${TIKHUB_API_KEY_REF}"));
+        assert!(!on_disk.contains("tikhub-wechat"));
+        assert!(!on_disk.contains("composio"));
+        assert!(!on_disk.contains("UNRELATED_WECHAT_SECRET"));
+        assert!(!on_disk.contains("UNRELATED_COMPOSIO_SECRET"));
+        assert!(!on_disk.contains("UNRELATED_ROOT_SECRET"));
+        assert!(!on_disk.contains("unrelatedRoot"));
+        let parsed: Value = serde_json::from_str(&on_disk).unwrap();
+        let root = parsed.as_object().unwrap();
+        assert_eq!(root.len(), 1, "root must only keep the server map: {root:?}");
+        let servers = root.get("mcpServers").unwrap().as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert!(servers.contains_key("tikhub-douyin"));
+        let entry = servers.get("tikhub-douyin").unwrap();
+        assert_eq!(entry["headers"]["Authorization"], "Bearer ${TIKHUB_API_KEY_REF}");
+        assert_eq!(entry["note"], "$TIKHUB_API_KEY_REF");
     }
 
     #[tokio::test]

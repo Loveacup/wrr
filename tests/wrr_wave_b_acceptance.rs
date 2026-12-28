@@ -103,6 +103,25 @@ fn waveb_identifier_parsers_are_strict() {
     let p = parse_package_spec("pypi:requests").unwrap();
     assert_eq!((p.system.as_str(), p.ecosystem.as_str(), p.package.as_str()), ("pypi", "PyPI", "requests"));
     assert!(parse_package_spec("just some words").is_none());
+
+    // P3a: invalid npm names must be rejected locally (zero upstream requests).
+    for invalid in [
+        "npm:.",
+        "npm:..",
+        "npm:@",
+        "npm:@scope/",
+        "npm:@/pkg",
+        "npm:@./pkg",
+        "npm:@../pkg",
+        "npm:@scope/.",
+        "npm:@scope/..",
+    ] {
+        assert!(parse_package_spec(invalid).is_none(), "{invalid} must be rejected locally");
+    }
+    let p = parse_package_spec("npm:lodash").unwrap();
+    assert_eq!((p.system.as_str(), p.package.as_str()), ("npm", "lodash"));
+    let p = parse_package_spec("npm:@types/node").unwrap();
+    assert_eq!((p.system.as_str(), p.package.as_str()), ("npm", "@types/node"));
 }
 
 #[test]

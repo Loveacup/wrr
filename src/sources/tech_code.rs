@@ -533,24 +533,24 @@ fn valid_package_for_system(system: &str, pkg: &str) -> bool {
     }
     match system {
         "npm" => {
+            let token_ok = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s != "."
+                    && s != ".."
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            };
             if let Some(rest) = pkg.strip_prefix('@') {
                 let Some((scope, name)) = rest.split_once('/') else {
                     return false;
-                };
-                let token_ok = |s: &str| {
-                    !s.is_empty()
-                        && s.len() <= 128
-                        && s.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
                 };
                 token_ok(scope) && token_ok(name)
             } else {
                 !pkg.contains('/')
                     && !pkg.contains('@')
                     && pkg.len() <= 214
-                    && pkg
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    && token_ok(pkg)
             }
         }
         "pypi" | "nuget" | "cargo" => pkg
@@ -1370,22 +1370,20 @@ impl DepsDevAdapter {
         Ok(val)
     }
 
-    async fn fetch_version_details(&self, spec: &PackageSpec, version: &str) -> Option<Value> {
-        let client = self.client.as_ref().ok()?;
+    async fn fetch_version_details(&self, spec: &PackageSpec, version: &str) -> Result<Value> {
+        let client = self.client.as_ref().map_err(|e| anyhow!("no_redirect_client_build_failed: {e}"))?;
         let url = self.version_url(spec, version);
-        let val = http_get_bounded(client, &url, "deps_dev", MAX_API_RESPONSE_BYTES)
-            .await
-            .ok()?;
-        validate_version_response(spec, version, &val).ok().map(|_| val)
+        let val = http_get_bounded(client, &url, "deps_dev", MAX_API_RESPONSE_BYTES).await?;
+        validate_version_response(spec, version, &val)?;
+        Ok(val)
     }
 
-    async fn fetch_dependencies(&self, spec: &PackageSpec, version: &str) -> Option<Value> {
-        let client = self.client.as_ref().ok()?;
+    async fn fetch_dependencies(&self, spec: &PackageSpec, version: &str) -> Result<Value> {
+        let client = self.client.as_ref().map_err(|e| anyhow!("no_redirect_client_build_failed: {e}"))?;
         let url = self.dependencies_url(spec, version);
-        let val = http_get_bounded(client, &url, "deps_dev", MAX_API_RESPONSE_BYTES)
-            .await
-            .ok()?;
-        validate_dependencies_response(&val).ok().map(|_| val)
+        let val = http_get_bounded(client, &url, "deps_dev", MAX_API_RESPONSE_BYTES).await?;
+        validate_dependencies_response(&val)?;
+        Ok(val)
     }
 
     async fn fetch_project_value(&self, owner: &str, repo: &str) -> Result<Value> {
@@ -1401,7 +1399,12 @@ impl DepsDevAdapter {
         let version = select_package_version(spec, &package_val)?;
         let details = self.fetch_version_details(spec, &version).await;
         let deps = self.fetch_dependencies(spec, &version).await;
-        Ok((version, package_val, details, deps))
+        match (details, deps) {
+            (Err(details_err), Err(deps_err)) => Err(anyhow!(
+                "deps_dev package enrichment unavailable: version details failed ({details_err}); dependency graph failed ({deps_err})"
+            )),
+            (details, deps) => Ok((version, package_val, details.ok(), deps.ok())),
+        }
     }
 
     fn package_item(
@@ -1422,9 +1425,11 @@ impl DepsDevAdapter {
             })
             .unwrap_or_default();
         let mut advisories = Vec::new();
+        let mut advisories_known = false;
         if let Some(details) = details {
             for field in ["advisories", "advisoryKeys"] {
                 if let Some(arr) = details.get(field).and_then(|v| v.as_array()) {
+                    advisories_known = true;
                     for a in arr {
                         if let Some(id) = a
                             .get("id")
@@ -1440,9 +1445,22 @@ impl DepsDevAdapter {
                 }
             }
         }
+        let dependencies_known = deps.is_some();
         let dependencies = deps
             .map(summarize_dependencies)
             .unwrap_or_default();
+        let advisories_label = if !advisories_known {
+            "unknown".to_string()
+        } else if advisories.is_empty() {
+            "none".to_string()
+        } else {
+            advisories.join(", ")
+        };
+        let dependencies_label = if dependencies_known {
+            dependencies.len().to_string()
+        } else {
+            "unknown".to_string()
+        };
         let locator = format!("deps_dev:{}/{}", spec.system, spec.package);
         let mut content = format!(
             "# deps.dev {}:{} @ {}\nLicenses: {}\nAdvisories: {}\nDirect dependencies: {}\n",
@@ -1450,8 +1468,8 @@ impl DepsDevAdapter {
             spec.package,
             version,
             if licenses.is_empty() { "unknown".to_string() } else { licenses.join(", ") },
-            if advisories.is_empty() { "none".to_string() } else { advisories.join(", ") },
-            dependencies.len()
+            advisories_label,
+            dependencies_label
         );
         if !dependencies.is_empty() {
             content.push_str("Dependencies:\n");
@@ -1488,8 +1506,10 @@ impl DepsDevAdapter {
             "package": spec.package,
             "version": version,
             "licenses": licenses,
-            "advisory_ids": advisories,
-            "dependencies": dependencies,
+            "advisory_ids": if advisories_known { json!(advisories) } else { Value::Null },
+            "dependencies": if dependencies_known { json!(dependencies) } else { Value::Null },
+            "advisories_status": if !advisories_known { "unknown" } else if advisories.is_empty() { "none" } else { "reported" },
+            "dependencies_status": if dependencies_known { "reported" } else { "unknown" },
             "version_details": details.is_some(),
             "dependency_graph": deps.is_some(),
             "endpoint": self.base,
@@ -2260,8 +2280,23 @@ mod tests {
         let osv = OsvAdapter::with_test_base(base.clone());
         assert!(dw.search("rust ownership and lifetimes explained", 5).await.unwrap().is_empty());
         assert!(deps.search("rust ownership and lifetimes explained", 5).await.unwrap().is_empty());
-        assert!(deps.search("npm:@", 5).await.unwrap().is_empty());
-        assert!(deps.search("npm:@/missing", 5).await.unwrap().is_empty());
+        for invalid in [
+            "npm:@",
+            "npm:@/missing",
+            "npm:.",
+            "npm:..",
+            "npm:@scope/",
+            "npm:@/pkg",
+            "npm:@./pkg",
+            "npm:@../pkg",
+            "npm:@scope/.",
+            "npm:@scope/..",
+        ] {
+            assert!(
+                deps.search(invalid, 5).await.unwrap().is_empty(),
+                "invalid npm spec {invalid} must be rejected locally"
+            );
+        }
         assert!(osv.search("rust ownership and lifetimes explained", 5).await.unwrap().is_empty());
         assert_eq!(caps.lock().unwrap().len(), 0, "invalid identifiers must trigger zero requests");
     }
@@ -2344,9 +2379,9 @@ mod tests {
         let caps3 = Arc::new(Mutex::new(Vec::new()));
         let (base3, _h3) = spawn_stub(reply, caps3.clone()).await;
         let deps3 = DepsDevAdapter::with_test_base(base3);
-        let items3 = deps3.search("npm:left-pad", 1).await.unwrap();
-        assert_eq!(items3[0].metadata["version"], "1.3.0");
-        assert_eq!(items3[0].metadata["version_details"], false);
+        // Every enrichment endpoint returning a wrong-shaped package body must fail closed,
+        // never fabricating a Primary item with "no advisories"/"0 direct dependencies".
+        assert!(deps3.search("npm:left-pad", 1).await.is_err());
 
         // Malformed package/project responses never produce Primary.
         let bad_reply = Arc::new(Mutex::new(Reply::json(json!({
@@ -2379,6 +2414,130 @@ mod tests {
         assert_eq!(proj[0].metadata["scorecard"], 7.5);
         assert_eq!(caps4.lock().unwrap().last().unwrap().path, "/v3/projects/github.com%2Facme%2Fwidget");
         assert_no_auth_headers(&caps4.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tech_code_deps_dev_enrichment_failures_never_fabricate_empty() {
+        let package_ok = json!({
+            "packageKey": {"system":"NPM","name":"left-pad"},
+            "versions": [{"versionKey":{"system":"NPM","name":"left-pad","version":"1.3.0"},"isDefault":true}]
+        }).to_string();
+        let details_empty = json!({
+            "versionKey": {"system":"NPM","name":"left-pad","version":"1.3.0"},
+            "licenses": ["MIT"],
+            "advisoryKeys": []
+        }).to_string();
+        let deps_empty = json!({"nodes":[],"edges":[]}).to_string();
+        let unavailable = || Reply {
+            status: 503,
+            content_type: "application/json".into(),
+            body: "{\"error\":\"unavailable\"}".into(),
+            extra_headers: vec![],
+        };
+
+        // Single-side failure: version details 503, dependency graph confirms empty.
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), unavailable(), Reply::json(deps_empty.clone())],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let items = deps.search("npm:left-pad", 1).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let excerpt = items[0].excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("Advisories: unknown"), "excerpt={excerpt}");
+        assert!(!excerpt.contains("Advisories: none"));
+        assert!(excerpt.contains("Direct dependencies: 0"), "excerpt={excerpt}");
+        assert!(items[0].metadata["advisory_ids"].is_null());
+        assert_eq!(items[0].metadata["version_details"], false);
+        assert_eq!(items[0].metadata["dependency_graph"], true);
+        assert_eq!(items[0].metadata["dependencies"], json!([]));
+
+        // Single-side failure: dependency graph 503, version details confirm empty advisories.
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), Reply::json(details_empty.clone()), unavailable()],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let items = deps.search("npm:left-pad", 1).await.unwrap();
+        let excerpt = items[0].excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("Advisories: none"), "excerpt={excerpt}");
+        assert!(excerpt.contains("Direct dependencies: unknown"), "excerpt={excerpt}");
+        assert!(!excerpt.contains("Direct dependencies: 0"));
+        assert_eq!(items[0].metadata["advisory_ids"], json!([]));
+        assert!(items[0].metadata["dependencies"].is_null());
+        assert_eq!(items[0].metadata["version_details"], true);
+        assert_eq!(items[0].metadata["dependency_graph"], false);
+
+        // JSON wrong type on one side must be treated as unknown, never as an empty set.
+        let details_wrong_type = json!({
+            "versionKey": {"system":"NPM","name":"left-pad","version":"1.3.0"},
+            "licenses": ["MIT"],
+            "advisoryKeys": "not-an-array"
+        }).to_string();
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), Reply::json(details_wrong_type), Reply::json(deps_empty.clone())],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let items = deps.search("npm:left-pad", 1).await.unwrap();
+        let excerpt = items[0].excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("Advisories: unknown"), "excerpt={excerpt}");
+        assert!(excerpt.contains("Direct dependencies: 0"), "excerpt={excerpt}");
+
+        let deps_wrong_type = json!({"nodes":"not-an-array","edges":[]}).to_string();
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), Reply::json(details_empty.clone()), Reply::json(deps_wrong_type)],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let items = deps.search("npm:left-pad", 1).await.unwrap();
+        let excerpt = items[0].excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("Advisories: none"), "excerpt={excerpt}");
+        assert!(excerpt.contains("Direct dependencies: unknown"), "excerpt={excerpt}");
+
+        // Both sides 503 => clean error, no Primary evidence.
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), unavailable(), unavailable()],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let err = deps.search("npm:left-pad", 1).await.unwrap_err().to_string();
+        assert!(err.contains("deps_dev"), "err={err}");
+        assert!(!err.contains("Package response"), "clean error must not dump response bodies: {err}");
+
+        // Both sides wrong type => clean error, no Primary evidence.
+        let details_bad = json!({
+            "versionKey": {"system":"NPM","name":"left-pad","version":"1.3.0"},
+            "licenses": "not-an-array"
+        }).to_string();
+        let deps_bad = json!({"nodes":[],"edges":"not-an-array"}).to_string();
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok.clone()), Reply::json(details_bad), Reply::json(deps_bad)],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        assert!(deps.search("npm:left-pad", 1).await.is_err());
+
+        // Explicit 200 OK empty arrays are the ONLY case allowed to report none / 0.
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        let (base, _h) = spawn_sequence_stub(
+            vec![Reply::json(package_ok), Reply::json(details_empty), Reply::json(deps_empty)],
+            caps.clone(),
+        ).await;
+        let deps = DepsDevAdapter::with_test_base(base);
+        let items = deps.search("npm:left-pad", 1).await.unwrap();
+        let excerpt = items[0].excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("Advisories: none"), "excerpt={excerpt}");
+        assert!(excerpt.contains("Direct dependencies: 0"), "excerpt={excerpt}");
+        assert_eq!(items[0].metadata["advisory_ids"], json!([]));
+        assert_eq!(items[0].metadata["dependencies"], json!([]));
+        assert_eq!(items[0].tier, EvidenceTier::Primary);
     }
 
     #[tokio::test]
