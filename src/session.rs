@@ -156,16 +156,80 @@ mod platform_lock {
 
 #[cfg(not(unix))]
 mod platform_lock {
+    use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
-    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
 
     const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-    const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    // Keep the mandatory lock outside the empty lock file's readable range.
+    const LOCK_OFFSET: u32 = 0x7FFF_FFFF;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    fn lock_byte(file: &File) -> std::io::Result<bool> {
+        let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+        overlapped.offset = LOCK_OFFSET;
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle().cast(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    fn unlock_byte(file: &File) {
+        let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+        overlapped.offset = LOCK_OFFSET;
+        unsafe {
+            let _ = UnlockFileEx(file.as_raw_handle().cast(), 0, 1, 0, &mut overlapped);
+        }
+    }
 
     pub struct FileLockGuard {
-        file: Option<File>,
+        file: File,
         path: PathBuf,
     }
 
@@ -174,68 +238,43 @@ mod platform_lock {
             let start = Instant::now();
             let mut backoff_ms = 5u64;
             loop {
-                match OpenOptions::new()
+                let file = OpenOptions::new()
+                    .read(true)
                     .write(true)
-                    .create_new(true)
-                    .open(lock_path)
-                {
-                    Ok(mut file) => {
-                        let _ = writeln!(file, "pid={}", std::process::id());
-                        let _ = file.flush();
-                        return Ok(Self {
-                            file: Some(file),
-                            path: lock_path.to_path_buf(),
-                        });
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if let Ok(meta) = std::fs::metadata(lock_path) {
-                            if let Ok(modified) = meta.modified() {
-                                if let Ok(age) = SystemTime::now().duration_since(modified) {
-                                    if age >= STALE_LOCK_AGE {
-                                        let _ = std::fs::remove_file(lock_path);
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        if start.elapsed() >= LOCK_TIMEOUT {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                format!("timed out waiting for lock file {}", lock_path.display()),
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
-                        backoff_ms = (backoff_ms * 2).min(50);
-                    }
-                    Err(err) => return Err(err),
+                    .create(true)
+                    .open(lock_path)?;
+                if lock_byte(&file)? {
+                    return Ok(Self {
+                        file,
+                        path: lock_path.to_path_buf(),
+                    });
                 }
+                if start.elapsed() >= LOCK_TIMEOUT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out waiting for lock file {}", lock_path.display()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
             }
         }
     }
 
     impl FileLockGuard {
         pub fn try_acquire(lock_path: &Path) -> std::io::Result<Option<Self>> {
-            if let Ok(meta) = std::fs::metadata(lock_path) {
-                if let Ok(modified) = meta.modified() {
-                    if let Ok(age) = SystemTime::now().duration_since(modified) {
-                        if age >= STALE_LOCK_AGE {
-                            let _ = std::fs::remove_file(lock_path);
-                        }
-                    }
-                }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(lock_path)?;
+            if lock_byte(&file)? {
+                return Ok(Some(Self {
+                    file,
+                    path: lock_path.to_path_buf(),
+                }));
             }
-            match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "pid={}", std::process::id());
-                    let _ = file.flush();
-                    Ok(Some(Self {
-                        file: Some(file),
-                        path: lock_path.to_path_buf(),
-                    }))
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-                Err(err) => Err(err),
-            }
+            Ok(None)
         }
     }
 
@@ -247,9 +286,21 @@ mod platform_lock {
 
     impl Drop for FileLockGuard {
         fn drop(&mut self) {
-            // Release OS file handle before unlinking (required on Windows).
-            self.file.take();
-            let _ = std::fs::remove_file(&self.path);
+            unlock_byte(&self.file);
+        }
+    }
+
+    pub(super) fn is_lock_active(lock_path: &Path) -> bool {
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+            return false;
+        };
+        match lock_byte(&file) {
+            Ok(true) => {
+                unlock_byte(&file);
+                false
+            }
+            Ok(false) => true,
+            Err(_) => false,
         }
     }
 }
@@ -331,13 +382,7 @@ pub fn is_lock_active(lock_path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let Ok(meta) = std::fs::metadata(lock_path) else {
-            return false;
-        };
-        meta.modified()
-            .ok()
-            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
-            .is_none_or(|age| age < std::time::Duration::from_secs(60))
+        platform_lock::is_lock_active(lock_path)
     }
 }
 

@@ -821,6 +821,23 @@ impl SourceRegistry {
         res.unwrap_or(false)
     }
 
+    /// Adds actual paid-attempt cost (from the request ledger) to the persisted runtime
+    /// accounting totals so hop-delta metrics and ledger cost stay consistent.
+    pub(crate) fn runtime_add_cost(&self, id: &str, cost_usd: f64) {
+        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+            return;
+        }
+        let Some(path) = self.runtime_file() else { return };
+        if Self::update_file(&path, Some(&self.runtime), |map| {
+            let runtime = map.entry(id.to_owned()).or_default();
+            runtime.accounting.total_cost_usd += cost_usd;
+        })
+        .is_err()
+        {
+            eprintln!("wrr: provider runtime persistence warning");
+        }
+    }
+
     pub(crate) fn runtime_record(
         &self, id: &str, group: Option<&str>, elapsed: std::time::Duration,
         result: &anyhow::Result<Vec<crate::types::EvidenceItem>>,

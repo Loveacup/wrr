@@ -1184,6 +1184,9 @@ impl ResearchEngine {
                 }
             }
             let started = Instant::now();
+            let request_cost_before = crate::usage_ledger::current_request_source_metrics(&[id.to_string()])
+                .map(|(_, cost)| cost)
+                .unwrap_or(0.0);
             // Adapters with internal per-attempt reservation/commit (including retries and
             // multi-tool calls) own their budget; opaque adapters (e.g. test stubs) are
             // reserved and committed here at the actual invocation boundary.
@@ -1210,6 +1213,13 @@ impl ResearchEngine {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
             let result = result.map_err(crate::sources::web_extract::normalize_captcha_error);
+            let request_cost_after = crate::usage_ledger::current_request_source_metrics(&[id.to_string()])
+                .map(|(_, cost)| cost)
+                .unwrap_or(0.0);
+            let request_cost_delta = (request_cost_after - request_cost_before).max(0.0);
+            if request_cost_delta > 0.0 {
+                self.sources.runtime_add_cost(id, request_cost_delta);
+            }
             if matches!(id, "linkup" | "serper" | "valyu" | "bocha")
                 && result.as_ref().err().is_some_and(|e| {
                     let s = e.to_string();
