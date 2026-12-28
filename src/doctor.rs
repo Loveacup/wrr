@@ -112,6 +112,10 @@ fn untrusted_probe_health(id: &str, category: &str) -> ChannelHealth {
     }
 }
 
+fn monid_doctor_probe_live(live: bool, effective_isolation: bool, disabled: &[String]) -> bool {
+    live && !effective_isolation && !is_source_family_disabled_in(disabled, "monid")
+}
+
 fn disabled_channel(id: &str, category: &str) -> ChannelHealth {
     ChannelHealth {
         id: id.to_string(),
@@ -194,8 +198,14 @@ async fn doctor_with_hub_and_profile(
     hub: RemoteHubClient,
     active_profile: crate::profile::ProfileConfig,
 ) -> Result<DoctorReport> {
+    let disabled = crate::profile::normalize_source_ids(active_profile.disabled_sources.clone());
+    let effective_isolation = active_profile.is_isolated() || resolved_obsidian_isolation_enabled();
+    let mut effective_profile = active_profile.clone();
+    if effective_isolation && !effective_profile.is_isolated() {
+        effective_profile.disable_remote_fallback = true;
+    }
     if live {
-        let _ = crate::quota_ledger::refresh_quotas_for_profile(&active_profile, &secrets).await;
+        let _ = crate::quota_ledger::refresh_quotas_for_profile(&effective_profile, &secrets).await;
     }
     // Collect local capabilities independently, even when the primary route is remote.
     let remote_hub = RemoteHubClient::disabled(secrets.clone());
@@ -211,13 +221,7 @@ async fn doctor_with_hub_and_profile(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_default();
-    let disabled = crate::profile::normalize_source_ids(active_profile.disabled_sources.clone());
     let d = disabled.as_slice();
-    let effective_isolation = active_profile.is_isolated() || resolved_obsidian_isolation_enabled();
-    let mut effective_profile = active_profile.clone();
-    if effective_isolation && !effective_profile.is_isolated() {
-        effective_profile.disable_remote_fallback = true;
-    }
 
     let (
         jev_h,
@@ -277,9 +281,9 @@ async fn doctor_with_hub_and_profile(
         gated(d, "webxtract", "open_extractor", probe_webxtract()),
         gated(d, "tikhub-wechat", "open_extractor", probe_tikhub_wechat()),
         // A family with any disabled member is probed offline only (no network); disabled IDs are
-        // then reported as disabled below.
+        // then reported as disabled below. Isolated profiles never probe personal Monid wallets.
         probe_composio(live && !is_source_family_disabled_in(d, "composio"), &secrets),
-        probe_monid(live && !is_source_family_disabled_in(d, "monid"), &secrets),
+        probe_monid(monid_doctor_probe_live(live, effective_isolation, d), &secrets),
         probe_mcporter(live, d),
     );
 
@@ -2031,6 +2035,16 @@ pub async fn probe_obsidian_qmd(live: bool, remote_hub: &RemoteHubClient) -> Cha
     probe_obsidian_qmd_with_local(live, vault_root, resolve_binary("qmd"), hub).await
 }
 
+fn format_quota_number(v: Option<f64>) -> Option<String> {
+    v.map(|x| {
+        if x.fract() == 0.0 {
+            format!("{:.0}", x)
+        } else {
+            format!("{}", x)
+        }
+    })
+}
+
 pub async fn probe_github_with_profile(
     live: bool,
     secrets: &SecretStore,
@@ -2056,6 +2070,46 @@ pub async fn probe_github_with_profile(
                 models: vec!["rest-public-only".to_string()],
                 detail: "unauthenticated public-only REST (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible; pass --live to probe)".to_string(),
             };
+        }
+        let quota_cache_dir = crate::profile::resolved_quota_cache_dir_for_profile(profile);
+        match crate::quota_ledger::cached_probe_reuse(
+            &quota_cache_dir,
+            "github",
+            crate::quota_ledger::quota_now_unix_secs(),
+        ) {
+            Some(Ok(entry)) => {
+                let rem =
+                    format_quota_number(entry.remaining).unwrap_or_else(|| "unknown".to_string());
+                let lim =
+                    format_quota_number(entry.limit).unwrap_or_else(|| "60".to_string());
+                return ChannelHealth {
+                    id: "github".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Ok,
+                    latency_ms: Some(0),
+                    endpoint: Some(base.to_string()),
+                    models: vec!["rest-public-only".to_string()],
+                    detail: format!(
+                        "unauthenticated public-only REST ok (zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible; core_remaining={}/{})",
+                        rem, lim
+                    ),
+                };
+            }
+            Some(Err(code)) => {
+                return ChannelHealth {
+                    id: "github".to_string(),
+                    category: "primary_source".to_string(),
+                    status: HealthStatus::Degraded,
+                    latency_ms: Some(0),
+                    endpoint: Some(base.to_string()),
+                    models: vec!["rest-public-only".to_string()],
+                    detail: format!(
+                        "unauthenticated public-only REST cached probe failure ({}; zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible)",
+                        code
+                    ),
+                };
+            }
+            None => {}
         }
         let t0 = Instant::now();
         let url = format!("{}/rate_limit", base);
@@ -2137,7 +2191,27 @@ pub async fn probe_github_with_profile(
         let mut rest_ok = false;
         let mut rest_auth_fault = false;
         let mut last_status: Option<u16> = None;
+        let quota_cache_dir = crate::profile::resolved_quota_cache_dir_for_profile(profile);
         for path in ["user", "rate_limit"] {
+            if path == "rate_limit" {
+                match crate::quota_ledger::cached_probe_reuse(
+                    &quota_cache_dir,
+                    "github",
+                    crate::quota_ledger::quota_now_unix_secs(),
+                ) {
+                    Some(Ok(_)) => {
+                        rest_ok = true;
+                        break;
+                    }
+                    Some(Err(_)) => {
+                        // The active refresh already probed /rate_limit; reuse its failure
+                        // instead of issuing a duplicate request in the same doctor run.
+                        last_status = Some(429);
+                        break;
+                    }
+                    None => {}
+                }
+            }
             let url = format!("{}/{}", base, path);
             match client
                 .get(&url)
@@ -2968,6 +3042,16 @@ mod tests {
         );
         assert!(MCPORTER_LIVE_HANDSHAKE_OK_DETAIL.contains("offline injection"));
         assert!(!MCPORTER_LIVE_HANDSHAKE_OK_DETAIL.contains("SOPS+age"));
+    }
+
+    #[test]
+    fn r2_doctor_monid_gate_blocks_isolated_and_disabled() {
+        let none: &[String] = &[];
+        assert!(monid_doctor_probe_live(true, false, none));
+        assert!(!monid_doctor_probe_live(false, false, none));
+        assert!(!monid_doctor_probe_live(true, true, none));
+        let disabled = vec!["monid".to_string()];
+        assert!(!monid_doctor_probe_live(true, false, &disabled));
     }
 
     #[tokio::test]

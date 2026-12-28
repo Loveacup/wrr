@@ -1010,3 +1010,484 @@ async fn m3_usage_ledger_evidence_without_attempts_keeps_one_execution_and_empty
     assert_eq!(cost, 0.0);
     assert!(events.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// R2 first-review blocker regressions (cross-platform, real entry points)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r2_isolated_monid_probe_zero_wallet_and_personal_reuses_cooldown() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _monid = EnvGuard::set("MONID_API_KEY", "fixture-monid");
+    let dir = tempfile::tempdir().unwrap();
+    let (base, reqs, handle) = spawn_stub(|cap| {
+        if cap.path == "/v1/wallet/balance" {
+            (
+                200,
+                vec![],
+                serde_json::json!({
+                    "balance": {"value": 4.25, "currency": "USD"},
+                    "held": {"value": 0.10, "currency": "USD"}
+                })
+                .to_string(),
+            )
+        } else {
+            (200, vec![], serde_json::json!({"results": []}).to_string())
+        }
+    })
+    .await;
+
+    // Isolated profile: direct Monid doctor probe entry must issue zero wallet requests and
+    // must not print the personal wallet balance in any channel detail.
+    let iso_cache = dir.path().join("iso-cache");
+    let p_iso = ProfileConfig {
+        disable_remote_fallback: true,
+        disabled_sources: vec!["github".into(), "tikhub".into(), "tavily".into()],
+        cache_dir: Some(iso_cache.display().to_string()),
+        ..Default::default()
+    };
+    assert!(p_iso.is_isolated());
+    let s_iso = SecretStore::with_profile(p_iso.clone());
+    let c_iso = wrr::sources::monid::MonidClient::with_config(
+        s_iso,
+        base.clone(),
+        iso_cache.clone(),
+    );
+    let rows = c_iso.probe_doctor_channels(true).await;
+    let wallet = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(wallet, 0, "isolated Monid probe must make zero wallet requests");
+    assert!(
+        rows.iter().all(|r| !r.detail.contains("4.2500") && !r.detail.contains("balance=$")),
+        "isolated Monid probe leaked balance details: {rows:?}"
+    );
+
+    // Personal profile: a fresh quota-ledger result (just refreshed) is reused by the live
+    // doctor probe; no duplicate wallet balance request is made.
+    let personal_cache = dir.path().join("personal-cache");
+    std::fs::create_dir_all(&personal_cache).unwrap();
+    let now = now_unix();
+    let mut cache = QuotaCache::default();
+    let mut entry = sample_entry("monid", "official_api");
+    entry.balance_usd = Some(4.25);
+    entry.held_usd = Some(0.10);
+    entry.remaining = Some(38.0);
+    entry.limit = Some(40.0);
+    entry.fetched_at = chrono::DateTime::<chrono::Utc>::from_timestamp(now as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    entry.fetched_at_unix = now;
+    entry.ttl_seconds = 300;
+    entry.cooldown_seconds = 60;
+    entry.last_attempt_at_unix = Some(now);
+    entry.error_code = None;
+    cache.entries.insert("monid".to_string(), entry);
+    save_quota_cache(&personal_cache, &cache).unwrap();
+    let p_personal = ProfileConfig {
+        disabled_sources: vec!["github".into(), "tikhub".into(), "tavily".into()],
+        cache_dir: Some(personal_cache.display().to_string()),
+        ..Default::default()
+    };
+    assert!(!p_personal.is_isolated());
+    let s_personal = SecretStore::with_profile(p_personal.clone());
+    let c_personal = wrr::sources::monid::MonidClient::with_config(
+        s_personal,
+        base.clone(),
+        personal_cache.clone(),
+    );
+    reqs.lock().unwrap().clear();
+    let rows_personal = c_personal.probe_doctor_channels(true).await;
+    let wallet_personal = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(
+        wallet_personal, 0,
+        "personal live doctor must reuse fresh/cooldown ledger result instead of re-probing"
+    );
+    assert!(
+        rows_personal.iter().any(|r| r.detail.contains("4.2500")),
+        "cached balance should be surfaced from the ledger: {rows_personal:?}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn r2_github_doctor_reuses_refresh_cache_and_stays_anonymous() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _gh = EnvGuard::set("GITHUB_TOKEN", "fixture-github-token");
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let mut cache = QuotaCache::default();
+    let mut entry = sample_entry("github", "official_api_anonymous");
+    entry.remaining = Some(57.0);
+    entry.limit = Some(60.0);
+    entry.fetched_at = chrono::DateTime::<chrono::Utc>::from_timestamp(now as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    entry.fetched_at_unix = now;
+    entry.ttl_seconds = 300;
+    entry.cooldown_seconds = 60;
+    entry.last_attempt_at_unix = Some(now);
+    cache.entries.insert("github".to_string(), entry);
+    save_quota_cache(dir.path(), &cache).unwrap();
+
+    let (base, reqs, handle) = spawn_stub(|cap| {
+        if cap.path == "/rate_limit" {
+            (
+                200,
+                vec![],
+                serde_json::json!({"resources": {"core": {"remaining": 55, "limit": 60, "reset": 1_900_000_000}}})
+                    .to_string(),
+            )
+        } else {
+            (404, vec![], "{}".to_string())
+        }
+    })
+    .await;
+    let profile = ProfileConfig {
+        disable_remote_fallback: true,
+        cache_dir: Some(dir.path().display().to_string()),
+        ..Default::default()
+    };
+    assert!(profile.is_isolated());
+    let secrets = SecretStore::with_profile(profile.clone());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let health = wrr::doctor::probe_github_with_profile(
+        true,
+        &secrets,
+        &client,
+        &base,
+        None,
+        &profile,
+    )
+    .await;
+    assert_eq!(health.status, wrr::types::HealthStatus::Ok);
+    assert_eq!(
+        reqs.lock().unwrap().len(),
+        0,
+        "doctor must reuse fresh quota probe instead of issuing a second /rate_limit request"
+    );
+    assert!(health.detail.contains("core_remaining=57/60"), "detail={}", health.detail);
+
+    // Without cache, isolated live doctor probe is anonymous and carries no Authorization.
+    let dir2 = tempfile::tempdir().unwrap();
+    let profile2 = ProfileConfig {
+        disable_remote_fallback: true,
+        cache_dir: Some(dir2.path().display().to_string()),
+        ..Default::default()
+    };
+    let secrets2 = SecretStore::with_profile(profile2.clone());
+    reqs.lock().unwrap().clear();
+    let health2 = wrr::doctor::probe_github_with_profile(
+        true,
+        &secrets2,
+        &client,
+        &base,
+        None,
+        &profile2,
+    )
+    .await;
+    assert_eq!(health2.status, wrr::types::HealthStatus::Ok);
+    let captured = reqs.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].path, "/rate_limit");
+    assert!(!captured[0].headers.contains_key("authorization"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn r2_concurrent_refresh_single_probe_keeps_failure_cooldown_and_closes_on_write_error() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _tav = EnvGuard::set("TAVILY_API_KEY", "fixture-tavily");
+    let dir = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig {
+        disabled_sources: vec!["github".into(), "monid".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    let secrets = SecretStore::with_profile(profile.clone());
+    let (url, requests, _server) = spawn_stub(|_| (429, vec![], "{}".into())).await;
+    let bases = QuotaProbeBases::loopback_test_hooks(&url, &url, &url, &url);
+    let now = now_unix();
+    let mut tasks = vec![];
+    for _ in 0..11 {
+        let (p, s, b, path) = (profile.clone(), secrets.clone(), bases.clone(), dir.path().to_owned());
+        tasks.push(tokio::spawn(async move {
+            refresh_quotas_with_bases(&p, &s, &path, &b, now).await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let usage_count = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/usage")
+            .count()
+    };
+    assert_eq!(
+        usage_count(),
+        1,
+        "11 concurrent refreshes sharing an empty dir must make exactly one /usage probe"
+    );
+    let cache = load_quota_cache(dir.path());
+    let tavily = &cache.entries["tavily"];
+    assert_eq!(tavily.error_code.as_deref(), Some("rate_limited"));
+    assert!(wrr::quota_ledger::entry_is_stale(tavily, now));
+    // Failure also consumes the cooldown window.
+    let _ = refresh_quotas_with_bases(&profile, &secrets, dir.path(), &bases, now + 1).await;
+    assert_eq!(usage_count(), 1, "429 cooldown must persist across processes");
+
+    // Persistence failure closes the probe: an un-writable cache location must send zero requests.
+    let bad_cache = dir.path().join("bad-cache-is-a-file");
+    std::fs::write(&bad_cache, b"not a directory").unwrap();
+    requests.lock().unwrap().clear();
+    let outcome = refresh_quotas_with_bases(&profile, &secrets, &bad_cache, &bases, now).await;
+    assert_eq!(
+        usage_count(),
+        0,
+        "failed cache persistence must block the upstream request"
+    );
+    assert_eq!(
+        outcome.errors.get("tavily").map(String::as_str),
+        Some("cache_persistence_failed")
+    );
+}
+
+#[tokio::test]
+async fn r2_probe_error_preserves_success_time_and_passive_rules() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _tav = EnvGuard::set("TAVILY_API_KEY", "fixture-tavily");
+    let dir = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig {
+        disabled_sources: vec!["github".into(), "monid".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    let secrets = SecretStore::with_profile(profile.clone());
+    let now = now_unix();
+    let first_success = now.saturating_sub(1000);
+    for (t, status) in [(first_success, 200), (now, 429), (now + 1, 429)] {
+        let (u, req, _server) =
+            spawn_stub(move |_| (status, vec![], "{\"remaining\":97}".into())).await;
+        let bases = QuotaProbeBases::loopback_test_hooks(&u, &u, &u, &u);
+        refresh_quotas_with_bases(&profile, &secrets, dir.path(), &bases, t).await;
+        let count = req.lock().unwrap().len();
+        if t == now + 1 {
+            assert_eq!(count, 0, "retry at next second must stay inside failure cooldown");
+        }
+    }
+    let cache = load_quota_cache(dir.path());
+    let entry = &cache.entries["tavily"];
+    assert_eq!(entry.remaining, Some(97.0));
+    assert_eq!(
+        entry.fetched_at_unix, first_success,
+        "error attempts must not rewrite the last success timestamp"
+    );
+    assert_eq!(entry.error_code.as_deref(), Some("rate_limited"));
+    assert!(wrr::quota_ledger::entry_is_stale(entry, now));
+    let channels = ChannelsManager::builtin_only().snapshot();
+    let report = build_status_report(
+        &channels,
+        dir.path(),
+        dir.path(),
+        &profile,
+        &secrets,
+        None,
+        StatusView::Full,
+    );
+    let qb = &report.quotas.as_ref().unwrap()["tavily"];
+    assert!(qb.stale, "status must flag stale after a failed re-probe");
+    let fetched = qb.fetched_at.as_deref().unwrap();
+    let ts = chrono::DateTime::parse_from_rfc3339(fetched)
+        .unwrap()
+        .timestamp() as u64;
+    assert_eq!(ts, first_success, "status fetched_at must keep last success time");
+
+    // Passive capture with no valid rate-limit headers must not touch timestamps.
+    let passive_dir = tempfile::tempdir().unwrap();
+    let mut old = QuotaCache::default();
+    let mut brave = sample_entry("brave", "passive_headers");
+    brave.fetched_at = chrono::DateTime::<chrono::Utc>::from_timestamp((now - 500) as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    brave.fetched_at_unix = now - 500;
+    old.entries.insert("brave".to_string(), brave.clone());
+    save_quota_cache(passive_dir.path(), &old).unwrap();
+    let mut empty_headers = reqwest::header::HeaderMap::new();
+    empty_headers.insert("content-type", "application/json".parse().unwrap());
+    capture_brave_headers_in(passive_dir.path(), &empty_headers);
+    assert_eq!(load_quota_cache(passive_dir.path()).entries["brave"], brave);
+
+    // Brave comma-separated multi-window headers are parsed conservatively (first window)
+    // rather than dropped.
+    let window_dir = tempfile::tempdir().unwrap();
+    let mut multi = reqwest::header::HeaderMap::new();
+    multi.insert("x-ratelimit-remaining", "1, 998".parse().unwrap());
+    multi.insert("x-ratelimit-limit", "2, 1000".parse().unwrap());
+    multi.insert("x-ratelimit-reset", "1, 300".parse().unwrap());
+    capture_brave_headers_in(window_dir.path(), &multi);
+    let b = &load_quota_cache(window_dir.path()).entries["brave"];
+    assert_eq!(b.remaining, Some(1.0));
+    assert_eq!(b.limit, Some(2.0));
+    assert!(b.reset_at.is_some());
+
+    // Passive Tavily credits update credits_used only and must not refresh an active balance
+    // entry's success timestamp.
+    let tav_dir = tempfile::tempdir().unwrap();
+    let mut tx = QuotaCache::default();
+    let mut active = sample_entry("tavily", "official_api");
+    let old_ts = now - 5000;
+    active.fetched_at = chrono::DateTime::<chrono::Utc>::from_timestamp(old_ts as i64, 0)
+        .unwrap()
+        .to_rfc3339();
+    active.fetched_at_unix = old_ts;
+    active.balance_usd = Some(4.5);
+    active.remaining = Some(97.0);
+    active.credits_used = None;
+    tx.entries.insert("tavily".to_string(), active.clone());
+    save_quota_cache(tav_dir.path(), &tx).unwrap();
+    capture_tavily_usage_credits_in(tav_dir.path(), 7.0);
+    let after = &load_quota_cache(tav_dir.path()).entries["tavily"];
+    assert_eq!(after.fetched_at_unix, old_ts);
+    assert_eq!(after.fetched_at, active.fetched_at);
+    assert_eq!(after.balance_usd, Some(4.5));
+    assert_eq!(after.remaining, Some(97.0));
+    assert_eq!(after.credits_used, Some(7.0));
+    assert_eq!(after.source_kind, "official_api");
+}
+
+#[tokio::test]
+async fn r2_isolated_profiles_without_dirs_do_not_share_quota_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bin = env!("CARGO_BIN_EXE_wrr");
+    let run = |name: &str, refresh: bool| -> Value {
+        let profile = dir.path().join(format!("{name}.json"));
+        if !profile.exists() {
+            std::fs::write(
+                &profile,
+                serde_json::json!({
+                    "disable_remote_fallback": true,
+                    "disabled_sources": ["github", "monid", "tikhub", "tavily", "exa"],
+                    "tenant_taint": [name]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--profile",
+            profile.to_str().unwrap(),
+            "status",
+            "--json",
+            "--view",
+            "full",
+        ]);
+        if refresh {
+            cmd.arg("--refresh-quotas");
+        }
+        cmd.current_dir(&home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", home.join("localappdata"))
+            .env("TMPDIR", dir.path())
+            .env("TEMP", dir.path())
+            .env("TMP", dir.path())
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            );
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", sysroot);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let kind = |v: &Value| -> Option<String> {
+        v["quotas"]
+            .get("monid")
+            .and_then(|m| m.get("source_kind"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    let b_first = kind(&run("b", false));
+    let a_refreshed = kind(&run("a", true));
+    let b_last = kind(&run("b", false));
+    assert_eq!(
+        a_refreshed.as_deref(),
+        Some("isolated_suppressed"),
+        "isolated refresh should record suppression only in its own cache"
+    );
+    assert_eq!(
+        b_first, b_last,
+        "profile A refresh must not change profile B's default status (first={b_first:?}, last={b_last:?})"
+    );
+}
+
+#[tokio::test]
+async fn r2_remote_cost_explicit_details_floor_includes_free_source() {
+    let mut sums = vec![];
+    for (a, b) in [("composio:reddit", "exa"), ("exa", "composio:reddit")] {
+        let (_used, attempts, cost, per, events) = run_remote_case(
+            vec![a, b],
+            vec![
+                (
+                    "composio:reddit",
+                    serde_json::json!({"attempts":1,"estimated_cost_usd":0.005}),
+                ),
+                (
+                    "exa",
+                    serde_json::json!({"attempts":1,"estimated_cost_usd":0.01}),
+                ),
+            ],
+            2,
+            0.0,
+        )
+        .await;
+        assert_eq!(attempts, 2);
+        assert_eq!(per["composio:reddit"].0, 1);
+        assert_eq!(per["composio:reddit"].1, 0.0);
+        assert!((per["exa"].1 - 0.010).abs() < 1e-12, "per={per:?}");
+        let sum: f64 = events
+            .iter()
+            .map(|r| r["estimated_cost_usd"].as_f64().unwrap_or_default())
+            .sum();
+        assert!((cost - 0.015).abs() < 1e-12, "cost={cost} events={events:?}");
+        assert!((sum - 0.015).abs() < 1e-12, "sum={sum} events={events:?}");
+        let executed_free = events
+            .iter()
+            .filter(|e| e["provider_id"] == "composio:reddit" && e["executed"].as_bool() == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(executed_free.len(), 1);
+        assert_eq!(executed_free[0]["estimated_cost_usd"].as_f64(), Some(0.0));
+        let unattr = events
+            .iter()
+            .filter(|e| e["executed"].as_bool() == Some(false))
+            .collect::<Vec<_>>();
+        assert_eq!(unattr.len(), 1);
+        assert_eq!(unattr[0]["status"], "unattributed_remote_cost");
+        assert!((unattr[0]["estimated_cost_usd"].as_f64().unwrap() - 0.005).abs() < 1e-12);
+        sums.push(sum);
+    }
+    assert!(sums.iter().all(|x| (x - 0.015).abs() < 1e-12));
+}

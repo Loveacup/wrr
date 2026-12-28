@@ -829,22 +829,54 @@ pub fn resolved_cache_dir() -> PathBuf {
     default_platform_cache_dir()
 }
 
+fn isolated_profile_quota_cache_key(profile: &ProfileConfig) -> String {
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in bytes {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+    let mut taint = normalize_source_ids(profile.tenant_taint.clone());
+    taint.sort();
+    let mut disabled = normalize_source_ids(profile.disabled_sources.clone());
+    disabled.sort();
+    let mut roots = profile.obsidian_vault_roots.clone();
+    roots.sort();
+    let explicit_path = explicit_profile_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let parts = [
+        "isolated-quota-cache-v1".to_string(),
+        taint.join("\u{1f}"),
+        disabled.join("\u{1f}"),
+        roots.join("\u{1f}"),
+        profile.obsidian_vault_path.clone().unwrap_or_default(),
+        explicit_path,
+    ];
+    format!("profile-{:016x}", fnv1a64(parts.join("\u{1e}").as_bytes()))
+}
+
 /// Quota cache directory resolution. Isolated profiles must never fall back to the personal
 /// platform cache (`~/.cache/wrr`); they use their own configured cache_dir / WRR_CACHE_DIR,
-/// or an isolated state-dir subfolder when neither is configured.
+/// or a per-profile hashed state-dir subfolder when neither is configured so two isolated
+/// profiles sharing a HOME never share balance cache state.
 pub fn resolved_quota_cache_dir_for_profile(profile: &ProfileConfig) -> PathBuf {
     let profile_cache = clean_opt(profile.cache_dir.clone());
     if let Some(p) = profile_cache.as_deref() {
         return expand_tilde(p);
     }
-    if is_test_harness() {
-        return resolved_cache_dir();
-    }
     if profile.is_isolated() {
         if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
             return expand_tilde(&v);
         }
-        return resolved_state_dir().join("quota-cache");
+        return resolved_state_dir()
+            .join("quota-cache")
+            .join(isolated_profile_quota_cache_key(profile));
+    }
+    if is_test_harness() {
+        return resolved_cache_dir();
     }
     resolved_cache_dir()
 }

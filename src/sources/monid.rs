@@ -1520,6 +1520,15 @@ impl MonidClient {
     }
 
     pub async fn probe_doctor_channels(&self, live: bool) -> Vec<ChannelHealth> {
+        let effective_profile = self
+            .secrets
+            .profile_override()
+            .unwrap_or_else(crate::profile::load_profile);
+        let isolated = effective_profile.is_isolated()
+            || crate::profile::resolved_obsidian_isolation_enabled();
+        // Isolated profiles must never probe personal wallet balances, even when a live flag is
+        // supplied by a caller that bypassed the doctor layer gate.
+        let live = live && !isolated;
         let search_channels: [(&str, &str, &str); 7] = [
             ("monid:x", "sft", "/free/x/search"),
             ("monid:reddit", "sft", "/free/reddit/search"),
@@ -1622,11 +1631,41 @@ impl MonidClient {
                 .collect();
         }
 
-        let t0 = Instant::now();
-        let (bal_res, disc_res) = tokio::join!(
-            self.get_balance(),
-            self.discover("search", Some(50), None, true)
+        let quota_cache_dir = self
+            .cache_dir
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| {
+                crate::profile::resolved_quota_cache_dir_for_profile(&effective_profile)
+            });
+        let cached_balance = crate::quota_ledger::cached_probe_reuse(
+            &quota_cache_dir,
+            "monid",
+            crate::quota_ledger::quota_now_unix_secs(),
         );
+        let t0 = Instant::now();
+        let (bal_res, disc_res) = match cached_balance {
+            Some(Ok(entry)) if entry.balance_usd.is_some() => {
+                let bal_res = Ok(MonidWalletBalance {
+                    balance_usd: entry.balance_usd.unwrap_or(0.0),
+                    held_usd: entry.held_usd.unwrap_or(0.0),
+                    currency: "USD".to_string(),
+                });
+                let disc_res = self.discover("search", Some(50), None, true).await;
+                (bal_res, disc_res)
+            }
+            Some(Err(code)) => {
+                let bal_res: std::result::Result<MonidWalletBalance, anyhow::Error> =
+                    Err(anyhow!("cached_probe_error={}", code));
+                let disc_res = self.discover("search", Some(50), None, true).await;
+                (bal_res, disc_res)
+            }
+            _ => tokio::join!(
+                self.get_balance(),
+                self.discover("search", Some(50), None, true)
+            ),
+        };
         let elapsed = Some(t0.elapsed().as_millis() as u64);
         let quota = self.sft_quota_status();
         let quota_str = format_sft_quota_summary(&quota);

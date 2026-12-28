@@ -1576,7 +1576,10 @@ pub fn record_remote_attempts_with_metadata(
     // positive amount attributed to a source treated as free locally is never swallowed nor
     // attributed to that free source (or inflated onto another paid source): it becomes its own
     // non-executed unattributed remote cost, conserving the reported total.
-    let total_micros = reported_micros.max(explicit_sum);
+    // Per-source detail (paid explicit + free explicit) is a lower bound for the aggregate so
+    // explicit free-source cost is never undercounted when the remote total omits or truncates it.
+    let explicit_total = explicit_sum.saturating_add(free_explicit_sum);
+    let total_micros = reported_micros.max(explicit_total);
     let unattributed_micros = if paid.iter().any(|p| *p) {
         let free_capacity = total_micros.saturating_sub(explicit_sum);
         let free_unattributed = free_explicit_sum.min(free_capacity);
@@ -1595,7 +1598,7 @@ pub fn record_remote_attempts_with_metadata(
         free_unattributed.saturating_add(remainder)
     } else {
         micros.fill(0);
-        reported_micros.max(free_explicit_sum)
+        total_micros
     };
 
     if let Some(tracker) = current_attempt_tracker() {
@@ -1872,18 +1875,22 @@ mod tests {
         assert_eq!(exa_attempts, 2);
         assert_eq!(reddit_cost, 0.0, "free Reddit must never carry a cost");
         assert!((exa_cost - 0.010).abs() < 1e-9);
-        assert!((total_cost - 0.010).abs() < 1e-9);
+        // R2: explicit per-source detail is a floor for the aggregate, so the reported total
+        // 0.010 must not drop the explicit free-source detail 0.005.
+        assert!((total_cost - 0.015).abs() < 1e-9);
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(dir.join(USAGE_LEDGER_FILENAME))
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         for row in rows.iter().filter(|r| r["provider_id"] == "composio:reddit") {
             assert_eq!(row["estimated_cost_usd"].as_f64(), Some(0.0));
         }
+        assert!(rows.iter().any(|r| r["status"] == "unattributed_remote_cost"
+            && (r["estimated_cost_usd"].as_f64().unwrap() - 0.005).abs() < 1e-9));
         let sum_usd: f64 = rows.iter().map(|r| r["estimated_cost_usd"].as_f64().unwrap()).sum();
-        assert!((sum_usd - 0.010).abs() < 1e-9, "rows must conserve cost: {rows:?}");
+        assert!((sum_usd - 0.015).abs() < 1e-9, "rows must conserve cost: {rows:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

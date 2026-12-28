@@ -956,7 +956,9 @@ fn merge_quota_cache_into_status(
             if crate::quota_ledger::ALLOWED_SOURCE_KINDS.contains(&entry.source_kind.as_str()) {
                 qb.source_kind = Some(entry.source_kind.clone());
             }
-            if chrono::DateTime::parse_from_rfc3339(&entry.fetched_at).is_ok() {
+            if entry.fetched_at_unix > 0
+                && chrono::DateTime::parse_from_rfc3339(&entry.fetched_at).is_ok()
+            {
                 qb.fetched_at = Some(entry.fetched_at.clone());
             }
             qb.free_pool = entry.free_pool.clone();
