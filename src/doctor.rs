@@ -204,9 +204,15 @@ async fn doctor_with_hub_and_profile(
     if effective_isolation && !effective_profile.is_isolated() {
         effective_profile.disable_remote_fallback = true;
     }
-    if live {
-        let _ = crate::quota_ledger::refresh_quotas_for_profile(&effective_profile, &secrets).await;
-    }
+    let refresh_outcome = if live {
+        Some(crate::quota_ledger::refresh_quotas_for_profile(&effective_profile, &secrets).await)
+    } else {
+        None
+    };
+    let github_refresh_persist_failed = refresh_outcome
+        .as_ref()
+        .and_then(|outcome| outcome.errors.get("github"))
+        .is_some_and(|code| code == "cache_persistence_failed");
     // Collect local capabilities independently, even when the primary route is remote.
     let remote_hub = RemoteHubClient::disabled(secrets.clone());
     let client = reqwest::Client::builder()
@@ -268,7 +274,12 @@ async fn doctor_with_hub_and_profile(
         gated(d, "bocha", "primary_source", probe_bocha(live, &secrets, &client)),
         gated(d, "obsidian_qmd", "primary_source", probe_obsidian_qmd(live, &remote_hub)),
         gated(d, "linear", "primary_source", probe_linear(live, &secrets, &client, &remote_hub)),
-        gated(d, "github", "primary_source", probe_github(live, &secrets, &client, &effective_profile)),
+        gated(
+            d,
+            "github",
+            "primary_source",
+            probe_github(live, &secrets, &client, &effective_profile, github_refresh_persist_failed),
+        ),
         gated(d, "academic", "primary_source", probe_academic(live, &client)),
         gated(d, "packages", "primary_source", probe_packages(live, &client)),
         gated(d, "opencli", "primary_source", probe_opencli(live)),
@@ -2045,6 +2056,29 @@ fn format_quota_number(v: Option<f64>) -> Option<String> {
     })
 }
 
+fn github_cache_persistence_failed(base: &str, public_only: bool) -> ChannelHealth {
+    let (models, detail) = if public_only {
+        (
+            vec!["rest-public-only".to_string()],
+            "unauthenticated public-only REST cached probe failure (cache_persistence_failed; zero GITHUB_TOKEN; zero gh CLI; private repos inaccessible; no /rate_limit request issued)".to_string(),
+        )
+    } else {
+        (
+            vec!["rest-api".to_string()],
+            "GitHub REST live probe skipped (cache_persistence_failed; no cooldown slot acquired; no /rate_limit request issued)".to_string(),
+        )
+    };
+    ChannelHealth {
+        id: "github".to_string(),
+        category: "primary_source".to_string(),
+        status: HealthStatus::Degraded,
+        latency_ms: Some(0),
+        endpoint: Some(base.to_string()),
+        models,
+        detail,
+    }
+}
+
 pub async fn probe_github_with_profile(
     live: bool,
     secrets: &SecretStore,
@@ -2109,7 +2143,11 @@ pub async fn probe_github_with_profile(
                     ),
                 };
             }
-            None => {}
+            None => {
+                if !crate::quota_ledger::quota_cache_writable(&quota_cache_dir) {
+                    return github_cache_persistence_failed(base, true);
+                }
+            }
         }
         let t0 = Instant::now();
         let url = format!("{}/rate_limit", base);
@@ -2192,6 +2230,16 @@ pub async fn probe_github_with_profile(
         let mut rest_auth_fault = false;
         let mut last_status: Option<u16> = None;
         let quota_cache_dir = crate::profile::resolved_quota_cache_dir_for_profile(profile);
+        if crate::quota_ledger::cached_probe_reuse(
+            &quota_cache_dir,
+            "github",
+            crate::quota_ledger::quota_now_unix_secs(),
+        )
+        .is_none()
+            && !crate::quota_ledger::quota_cache_writable(&quota_cache_dir)
+        {
+            return github_cache_persistence_failed(base, false);
+        }
         for path in ["user", "rate_limit"] {
             if path == "rate_limit" {
                 match crate::quota_ledger::cached_probe_reuse(
@@ -2346,7 +2394,14 @@ async fn probe_github(
     secrets: &SecretStore,
     client: &reqwest::Client,
     profile: &crate::profile::ProfileConfig,
+    refresh_persist_failed: bool,
 ) -> ChannelHealth {
+    if live && refresh_persist_failed {
+        return github_cache_persistence_failed(
+            DEFAULT_GITHUB_API_BASE,
+            profile.effective_github_public_only(),
+        );
+    }
     let gh_bin = if profile.effective_github_public_only() {
         None
     } else {

@@ -108,7 +108,7 @@ pub struct QuotaEntry {
 }
 
 impl QuotaEntry {
-    fn empty(provider: &str, source_kind: &str, now_unix: u64) -> Self {
+    pub(crate) fn empty(provider: &str, source_kind: &str, now_unix: u64) -> Self {
         Self {
             provider: provider.to_string(),
             source_kind: source_kind.to_string(),
@@ -369,7 +369,7 @@ fn entry_is_fresh_or_cooling(entry: &QuotaEntry, now_unix: u64) -> bool {
     let cooldown = effective_cooldown(&entry.provider, entry.cooldown_seconds);
     if cooldown > 0 {
         let last = entry.last_attempt_at_unix.unwrap_or(entry.fetched_at_unix);
-        if now_unix >= last && now_unix.saturating_sub(last) < cooldown {
+        if now_unix < last || now_unix.saturating_sub(last) < cooldown {
             return true;
         }
     }
@@ -409,13 +409,14 @@ fn cached_probe_skip_reason(cache_dir: &Path, provider: &str, now_unix: u64) -> 
     Some(if fresh { "fresh" } else { "cooldown" })
 }
 
-enum ProbeClaim {
-    Claimed,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeClaim {
+    Claimed(u64),
     Fresh,
     Cooling,
 }
 
-fn claim_probe_slot(
+pub(crate) fn claim_probe_slot(
     cache_dir: &Path,
     provider: &str,
     now_unix: u64,
@@ -426,17 +427,20 @@ fn claim_probe_slot(
             if entry.source_kind == SOURCE_ISOLATED_SUPPRESSED {
                 return Ok(ProbeClaim::Cooling);
             }
-            if entry_is_fresh_or_cooling(entry, now_unix) {
-                let ttl = effective_ttl(provider, entry.ttl_seconds);
-                let fresh = entry.fetched_at_unix > 0
-                    && entry.error_code.is_none()
-                    && now_unix >= entry.fetched_at_unix
-                    && now_unix.saturating_sub(entry.fetched_at_unix) < ttl;
-                return Ok(if fresh {
-                    ProbeClaim::Fresh
-                } else {
-                    ProbeClaim::Cooling
-                });
+            if entry.fetched_at_unix > 0
+                && entry.error_code.is_none()
+                && now_unix >= entry.fetched_at_unix
+                && now_unix.saturating_sub(entry.fetched_at_unix)
+                    < effective_ttl(provider, entry.ttl_seconds)
+            {
+                return Ok(ProbeClaim::Fresh);
+            }
+            let entry_cooldown = effective_cooldown(provider, entry.cooldown_seconds);
+            if entry_cooldown > 0 {
+                let last = entry.last_attempt_at_unix.unwrap_or(entry.fetched_at_unix);
+                if now_unix < last || now_unix.saturating_sub(last) < entry_cooldown {
+                    return Ok(ProbeClaim::Cooling);
+                }
             }
         }
         let entry = cache.entries.entry(provider.to_string()).or_insert_with(|| {
@@ -449,10 +453,46 @@ fn claim_probe_slot(
         if !ALLOWED_SOURCE_KINDS.contains(&entry.source_kind.as_str()) {
             entry.source_kind = SOURCE_OFFICIAL_API.to_string();
         }
-        entry.last_attempt_at_unix = Some(now_unix);
+        let attempt_ts = now_unix.max(entry.last_attempt_at_unix.unwrap_or(0));
+        entry.last_attempt_at_unix = Some(attempt_ts);
         entry.cooldown_seconds = effective_cooldown(provider, cooldown);
-        Ok(ProbeClaim::Claimed)
+        Ok(ProbeClaim::Claimed(attempt_ts))
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_probe_success(
+    cache_dir: &Path,
+    provider: &str,
+    attempt_ts: u64,
+    fetched_at_unix: u64,
+    ttl: u64,
+    cooldown: u64,
+    mut entry: QuotaEntry,
+) -> Result<()> {
+    update_cache_locked(cache_dir, |cache| {
+        entry.provider = provider.to_string();
+        if !ALLOWED_SOURCE_KINDS.contains(&entry.source_kind.as_str()) {
+            entry.source_kind = SOURCE_OFFICIAL_API.to_string();
+        }
+        entry.fetched_at = rfc3339_from_unix(fetched_at_unix);
+        entry.fetched_at_unix = fetched_at_unix;
+        entry.ttl_seconds = effective_ttl(provider, ttl);
+        entry.cooldown_seconds = effective_cooldown(provider, cooldown);
+        entry.error_code = None;
+        let prior_attempt = cache
+            .entries
+            .get(provider)
+            .and_then(|e| e.last_attempt_at_unix)
+            .unwrap_or(0);
+        entry.last_attempt_at_unix = Some(attempt_ts.max(fetched_at_unix).max(prior_attempt));
+        cache.entries.insert(provider.to_string(), entry);
+        Ok(())
+    })
+}
+
+pub(crate) fn quota_cache_writable(cache_dir: &Path) -> bool {
+    update_cache_locked(cache_dir, |_| Ok(())).is_ok()
 }
 
 /// Returns the public cache dir for a profile (isolated profiles never fall back to the personal
@@ -688,18 +728,24 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("monid:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "monid", now_unix, 60) {
-            Ok(ProbeClaim::Claimed) => match probe_monid(bases, secrets, cache_dir).await {
-                Ok(mut entry) => {
-                    entry.fetched_at = rfc3339_from_unix(now_unix);
-                    entry.fetched_at_unix = now_unix;
-                    entry.ttl_seconds = DEFAULT_TTL_SECS;
-                    entry.cooldown_seconds = 60;
-                    entry.last_attempt_at_unix = Some(now_unix);
-                    entry.error_code = None;
-                    update_quota_cache(cache_dir, |cache| {
-                        cache.entries.insert("monid".to_string(), entry);
-                    });
-                    outcome.probed.push("monid".into());
+            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_monid(bases, secrets, cache_dir).await {
+                Ok(entry) => {
+                    if record_probe_success(
+                        cache_dir,
+                        "monid",
+                        attempt_ts,
+                        now_unix,
+                        DEFAULT_TTL_SECS,
+                        60,
+                        entry,
+                    )
+                    .is_ok()
+                    {
+                        outcome.probed.push("monid".into());
+                    } else {
+                        outcome.errors.insert("monid".into(), "cache_persistence_failed".into());
+                        outcome.skipped.push("monid:cache_unavailable".to_string());
+                    }
                 }
                 Err(code) => {
                     record_probe_error(cache_dir, "monid", now_unix, DEFAULT_TTL_SECS, 60, &code);
@@ -730,18 +776,24 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("tikhub:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "tikhub", now_unix, 60) {
-            Ok(ProbeClaim::Claimed) => match probe_tikhub(bases, secrets, cache_dir).await {
-                Ok(mut entry) => {
-                    entry.fetched_at = rfc3339_from_unix(now_unix);
-                    entry.fetched_at_unix = now_unix;
-                    entry.ttl_seconds = DEFAULT_TTL_SECS;
-                    entry.cooldown_seconds = 60;
-                    entry.last_attempt_at_unix = Some(now_unix);
-                    entry.error_code = None;
-                    update_quota_cache(cache_dir, |cache| {
-                        cache.entries.insert("tikhub".to_string(), entry);
-                    });
-                    outcome.probed.push("tikhub".into());
+            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_tikhub(bases, secrets, cache_dir).await {
+                Ok(entry) => {
+                    if record_probe_success(
+                        cache_dir,
+                        "tikhub",
+                        attempt_ts,
+                        now_unix,
+                        DEFAULT_TTL_SECS,
+                        60,
+                        entry,
+                    )
+                    .is_ok()
+                    {
+                        outcome.probed.push("tikhub".into());
+                    } else {
+                        outcome.errors.insert("tikhub".into(), "cache_persistence_failed".into());
+                        outcome.skipped.push("tikhub:cache_unavailable".to_string());
+                    }
                 }
                 Err(code) => {
                     record_probe_error(cache_dir, "tikhub", now_unix, DEFAULT_TTL_SECS, 60, &code);
@@ -779,18 +831,24 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("tavily:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "tavily", now_unix, TAVILY_COOLDOWN_SECS) {
-            Ok(ProbeClaim::Claimed) => match probe_tavily_usage(bases, secrets, cache_dir).await {
-                Ok(mut entry) => {
-                    entry.fetched_at = rfc3339_from_unix(now_unix);
-                    entry.fetched_at_unix = now_unix;
-                    entry.ttl_seconds = TAVILY_MIN_TTL_SECS;
-                    entry.cooldown_seconds = TAVILY_COOLDOWN_SECS;
-                    entry.last_attempt_at_unix = Some(now_unix);
-                    entry.error_code = None;
-                    update_quota_cache(cache_dir, |cache| {
-                        cache.entries.insert("tavily".to_string(), entry);
-                    });
-                    outcome.probed.push("tavily".into());
+            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_tavily_usage(bases, secrets, cache_dir).await {
+                Ok(entry) => {
+                    if record_probe_success(
+                        cache_dir,
+                        "tavily",
+                        attempt_ts,
+                        now_unix,
+                        TAVILY_MIN_TTL_SECS,
+                        TAVILY_COOLDOWN_SECS,
+                        entry,
+                    )
+                    .is_ok()
+                    {
+                        outcome.probed.push("tavily".into());
+                    } else {
+                        outcome.errors.insert("tavily".into(), "cache_persistence_failed".into());
+                        outcome.skipped.push("tavily:cache_unavailable".to_string());
+                    }
                 }
                 Err(code) => {
                     record_probe_error(
@@ -823,18 +881,24 @@ pub async fn refresh_quotas_with_bases(
         outcome.errors.insert("github".into(), "untrusted_endpoint_blocked".into());
     } else {
         match claim_probe_slot(cache_dir, "github", now_unix, 60) {
-            Ok(ProbeClaim::Claimed) => match probe_github_rate_limit(profile, secrets, bases, cache_dir).await {
-                Ok(mut entry) => {
-                    entry.fetched_at = rfc3339_from_unix(now_unix);
-                    entry.fetched_at_unix = now_unix;
-                    entry.ttl_seconds = DEFAULT_TTL_SECS;
-                    entry.cooldown_seconds = 60;
-                    entry.last_attempt_at_unix = Some(now_unix);
-                    entry.error_code = None;
-                    update_quota_cache(cache_dir, |cache| {
-                        cache.entries.insert("github".to_string(), entry);
-                    });
-                    outcome.probed.push("github".into());
+            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_github_rate_limit(profile, secrets, bases, cache_dir).await {
+                Ok(entry) => {
+                    if record_probe_success(
+                        cache_dir,
+                        "github",
+                        attempt_ts,
+                        now_unix,
+                        DEFAULT_TTL_SECS,
+                        60,
+                        entry,
+                    )
+                    .is_ok()
+                    {
+                        outcome.probed.push("github".into());
+                    } else {
+                        outcome.errors.insert("github".into(), "cache_persistence_failed".into());
+                        outcome.skipped.push("github:cache_unavailable".to_string());
+                    }
                 }
                 Err(code) => {
                     record_probe_error(cache_dir, "github", now_unix, DEFAULT_TTL_SECS, 60, &code);
@@ -874,11 +938,11 @@ fn record_unconfigured(cache_dir: &Path, provider: &str, now_unix: u64) {
         entry.fetched_at_unix = 0;
         entry.ttl_seconds = DEFAULT_TTL_SECS;
         entry.cooldown_seconds = 0;
-        entry.last_attempt_at_unix = Some(now_unix);
+        entry.last_attempt_at_unix = Some(now_unix.max(entry.last_attempt_at_unix.unwrap_or(0)));
     });
 }
 
-fn record_probe_error(
+pub(crate) fn record_probe_error(
     cache_dir: &Path,
     provider: &str,
     now_unix: u64,
@@ -905,7 +969,7 @@ fn record_probe_error(
         // last_attempt_at_unix, and stale remains true while an error is recorded.
         entry.ttl_seconds = effective_ttl(provider, ttl);
         entry.cooldown_seconds = effective_cooldown(provider, cooldown);
-        entry.last_attempt_at_unix = Some(now_unix);
+        entry.last_attempt_at_unix = Some(now_unix.max(entry.last_attempt_at_unix.unwrap_or(0)));
     });
 }
 

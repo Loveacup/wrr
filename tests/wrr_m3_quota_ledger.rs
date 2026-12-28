@@ -1491,3 +1491,291 @@ async fn r2_remote_cost_explicit_details_floor_includes_free_source() {
     }
     assert!(sums.iter().all(|x| (x - 0.015).abs() < 1e-12));
 }
+
+#[tokio::test]
+async fn r2_tavily_attempt_time_monotonic_same_second_and_reverse_arrivals() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _tav = EnvGuard::set("TAVILY_API_KEY", "fixture-tavily");
+    let profile = ProfileConfig {
+        disabled_sources: vec!["github".into(), "monid".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    let secrets = SecretStore::with_profile(profile.clone());
+    let now = now_unix();
+
+    // Same-second concurrent 429 refreshes: exactly one /usage probe and one attempt timestamp.
+    let dir_same = tempfile::tempdir().unwrap();
+    let (url_same, reqs_same, _server_same) = spawn_stub(|_| (429, vec![], "{}".into())).await;
+    let bases_same = QuotaProbeBases::loopback_test_hooks(&url_same, &url_same, &url_same, &url_same);
+    let mut tasks = vec![];
+    for _ in 0..11 {
+        let (p, s, b, path) = (
+            profile.clone(),
+            secrets.clone(),
+            bases_same.clone(),
+            dir_same.path().to_owned(),
+        );
+        tasks.push(tokio::spawn(async move {
+            refresh_quotas_with_bases(&p, &s, &path, &b, now).await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let same_usage = reqs_same
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/usage")
+        .count();
+    assert_eq!(
+        same_usage, 1,
+        "11 same-second concurrent refreshes must issue exactly one /usage probe"
+    );
+    let same_cache = load_quota_cache(dir_same.path());
+    assert_eq!(
+        same_cache.entries["tavily"].last_attempt_at_unix,
+        Some(now),
+        "same-second attempts must persist one stable attempt timestamp"
+    );
+
+    // Out-of-order arrivals: later-initiated tasks arrive first with newer timestamps; older
+    // timestamps arriving later must stay conservatively cooling and never regress last_attempt.
+    let dir_rev = tempfile::tempdir().unwrap();
+    let (url_rev, reqs_rev, _server_rev) = spawn_stub(|_| (429, vec![], "{}".into())).await;
+    let bases_rev = QuotaProbeBases::loopback_test_hooks(&url_rev, &url_rev, &url_rev, &url_rev);
+    let newest = now + 20;
+    for delay in 0..11 {
+        let ts = newest - delay;
+        let out = refresh_quotas_with_bases(&profile, &secrets, dir_rev.path(), &bases_rev, ts).await;
+        if delay == 0 {
+            assert_eq!(out.errors.get("tavily").map(String::as_str), Some("rate_limited"));
+        } else {
+            assert!(
+                !out.errors.contains_key("tavily"),
+                "older timestamps must be cooled/skipped, not recorded as fresh errors: {out:?}"
+            );
+        }
+    }
+    let rev_usage = reqs_rev
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/usage")
+        .count();
+    assert_eq!(
+        rev_usage, 1,
+        "11 reverse-order timestamps (429) must issue exactly one /usage probe"
+    );
+    let rev_cache = load_quota_cache(dir_rev.path());
+    let tavily = &rev_cache.entries["tavily"];
+    assert_eq!(
+        tavily.last_attempt_at_unix,
+        Some(newest),
+        "late older arrivals must never write last_attempt backwards"
+    );
+    assert_eq!(tavily.error_code.as_deref(), Some("rate_limited"));
+    assert!(wrr::quota_ledger::entry_is_stale(tavily, newest + 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_interleaved_older_refresh_cools_without_regressing_attempt_time() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _tav = EnvGuard::set("TAVILY_API_KEY", "fixture-tavily");
+    let dir = tempfile::tempdir().unwrap();
+    let profile = ProfileConfig {
+        disabled_sources: vec!["github".into(), "monid".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    let secrets = SecretStore::with_profile(profile.clone());
+    let (url, requests, _server) = spawn_stub(|_| (429, vec![], "{}".into())).await;
+    let bases = QuotaProbeBases::loopback_test_hooks(&url, &url, &url, &url);
+    let now = now_unix();
+    let older = now.saturating_sub(5);
+    let newer = now;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let older_gate = gate.clone();
+    let (p1, s1, b1, path1) = (
+        profile.clone(),
+        secrets.clone(),
+        bases.clone(),
+        dir.path().to_owned(),
+    );
+    let older_task = tokio::spawn(async move {
+        older_gate.notified().await;
+        refresh_quotas_with_bases(&p1, &s1, &path1, &b1, older).await
+    });
+    // Let the earlier-initiated task reach the wait gate before the later task claims the slot.
+    tokio::task::yield_now().await;
+    refresh_quotas_with_bases(&profile, &secrets, dir.path(), &bases, newer).await;
+    gate.notify_one();
+    older_task.await.unwrap();
+
+    let usage = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/usage")
+        .count();
+    assert_eq!(
+        usage, 1,
+        "an older task arriving after a newer 429 must not issue a second /usage probe"
+    );
+    let cache = load_quota_cache(dir.path());
+    let tavily = &cache.entries["tavily"];
+    assert_eq!(tavily.last_attempt_at_unix, Some(newer));
+    assert_eq!(tavily.error_code.as_deref(), Some("rate_limited"));
+}
+
+#[tokio::test]
+async fn r2_doctor_cache_persistence_failure_blocks_monid_probe_and_normal_cache_reuses() {
+    let _guard = env_mutex().lock().await;
+    let _secrets = clear_secret_env();
+    let _monid = EnvGuard::set("MONID_API_KEY", "fixture-monid");
+    let (base, reqs, handle) = spawn_stub(|cap| {
+        if cap.path == "/v1/wallet/balance" {
+            (
+                200,
+                vec![],
+                serde_json::json!({
+                    "balance": {"value": 4.25, "currency": "USD"},
+                    "held": {"value": 0.10, "currency": "USD"}
+                })
+                .to_string(),
+            )
+        } else {
+            (200, vec![], serde_json::json!({"results": []}).to_string())
+        }
+    })
+    .await;
+    let bases = QuotaProbeBases::loopback_test_hooks(&base, &base, &base, &base);
+
+    // Case 1: personal cache directory is occupied by a regular file. The refresh reports
+    // cache_persistence_failed without issuing any request, and the doctor Monid live branch
+    // must not discard that failure to fall back to a direct wallet balance call.
+    let bad_parent = tempfile::tempdir().unwrap();
+    let bad_cache = bad_parent.path().join("plain-file-cache");
+    std::fs::write(&bad_cache, b"not a directory").unwrap();
+    let p_bad = ProfileConfig {
+        cache_dir: Some(bad_cache.display().to_string()),
+        disabled_sources: vec!["github".into(), "tavily".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    assert!(!p_bad.is_isolated());
+    let s_bad = SecretStore::with_profile(p_bad.clone());
+    let out_bad = refresh_quotas_with_bases(&p_bad, &s_bad, &bad_cache, &bases, now_unix()).await;
+    assert_eq!(
+        out_bad.errors.get("monid").map(String::as_str),
+        Some("cache_persistence_failed")
+    );
+    assert!(
+        reqs.lock().unwrap().is_empty(),
+        "failed cache persistence must close the probe before any request"
+    );
+    let c_bad = wrr::sources::monid::MonidClient::with_config(
+        s_bad,
+        base.clone(),
+        bad_cache.clone(),
+    );
+    let rows_bad = c_bad.probe_doctor_channels(true).await;
+    let wallet_bad = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(
+        wallet_bad, 0,
+        "doctor live probe must not fall back to Monid wallet without a cooldown slot"
+    );
+    assert!(
+        rows_bad.iter().all(|r| !r.detail.contains("4.2500")),
+        "failed probe must not fabricate or leak a balance: {rows_bad:?}"
+    );
+    assert!(
+        rows_bad.iter().any(|r| r.detail.contains("cache_persistence_failed")),
+        "refresh failure must be carried through doctor rows: {rows_bad:?}"
+    );
+
+    // Case 2: normal writable personal cache directory. The refresh probes once and the doctor
+    // branch reuses the persisted result without a second wallet request.
+    let good_cache = tempfile::tempdir().unwrap();
+    let p_good = ProfileConfig {
+        cache_dir: Some(good_cache.path().display().to_string()),
+        disabled_sources: vec!["github".into(), "tavily".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    assert!(!p_good.is_isolated());
+    let s_good = SecretStore::with_profile(p_good.clone());
+    reqs.lock().unwrap().clear();
+    let out_good =
+        refresh_quotas_with_bases(&p_good, &s_good, good_cache.path(), &bases, now_unix()).await;
+    assert!(
+        out_good.errors.is_empty(),
+        "normal writable cache must refresh cleanly: {:?}",
+        out_good.errors
+    );
+    let wallet_after_refresh = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(wallet_after_refresh, 1);
+    let c_good = wrr::sources::monid::MonidClient::with_config(
+        s_good,
+        base.clone(),
+        good_cache.path().to_owned(),
+    );
+    let rows_good = c_good.probe_doctor_channels(true).await;
+    let wallet_total = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(
+        wallet_total, 1,
+        "doctor must reuse the fresh ledger result for a normal cache directory"
+    );
+    assert!(
+        rows_good.iter().any(|r| r.detail.contains("4.2500")),
+        "cached balance should surface for a normal cache directory: {rows_good:?}"
+    );
+
+    // Case 3: normal writable cache directory with a direct live doctor probe (no refresh first)
+    // still acquires its cooldown slot and performs exactly one wallet request.
+    let direct_cache = tempfile::tempdir().unwrap();
+    let p_direct = ProfileConfig {
+        cache_dir: Some(direct_cache.path().display().to_string()),
+        disabled_sources: vec!["github".into(), "tavily".into(), "tikhub".into()],
+        ..Default::default()
+    };
+    assert!(!p_direct.is_isolated());
+    let s_direct = SecretStore::with_profile(p_direct);
+    reqs.lock().unwrap().clear();
+    let c_direct = wrr::sources::monid::MonidClient::with_config(
+        s_direct,
+        base.clone(),
+        direct_cache.path().to_owned(),
+    );
+    let rows_direct = c_direct.probe_doctor_channels(true).await;
+    let wallet_direct = reqs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/wallet/balance")
+        .count();
+    assert_eq!(
+        wallet_direct, 1,
+        "a normal writable cache directory should permit one live wallet probe"
+    );
+    assert!(
+        rows_direct.iter().any(|r| r.detail.contains("4.2500")),
+        "live balance should surface for a normal cache directory: {rows_direct:?}"
+    );
+    handle.abort();
+}

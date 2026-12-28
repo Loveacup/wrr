@@ -1639,12 +1639,14 @@ impl MonidClient {
             .unwrap_or_else(|| {
                 crate::profile::resolved_quota_cache_dir_for_profile(&effective_profile)
             });
+        let probe_now = crate::quota_ledger::quota_now_unix_secs();
         let cached_balance = crate::quota_ledger::cached_probe_reuse(
             &quota_cache_dir,
             "monid",
-            crate::quota_ledger::quota_now_unix_secs(),
+            probe_now,
         );
         let t0 = Instant::now();
+        let mut claimed_attempt: Option<u64> = None;
         let (bal_res, disc_res) = match cached_balance {
             Some(Ok(entry)) if entry.balance_usd.is_some() => {
                 let bal_res = Ok(MonidWalletBalance {
@@ -1661,11 +1663,89 @@ impl MonidClient {
                 let disc_res = self.discover("search", Some(50), None, true).await;
                 (bal_res, disc_res)
             }
-            _ => tokio::join!(
-                self.get_balance(),
-                self.discover("search", Some(50), None, true)
-            ),
+            Some(Ok(_)) => {
+                // An incomplete placeholder slot is already claimed by another refresh/probe.
+                // Do not issue a duplicate wallet or discovery request.
+                let bal_res: std::result::Result<MonidWalletBalance, anyhow::Error> =
+                    Err(anyhow!("cached_probe_pending"));
+                let disc_res: std::result::Result<Vec<MonidEndpointMeta>, anyhow::Error> =
+                    Err(anyhow!("cached_probe_pending"));
+                (bal_res, disc_res)
+            }
+            None => match crate::quota_ledger::claim_probe_slot(
+                &quota_cache_dir,
+                "monid",
+                probe_now,
+                60,
+            ) {
+                Ok(crate::quota_ledger::ProbeClaim::Claimed(attempt_ts)) => {
+                    claimed_attempt = Some(attempt_ts);
+                    tokio::join!(
+                        self.get_balance(),
+                        self.discover("search", Some(50), None, true)
+                    )
+                }
+                Ok(crate::quota_ledger::ProbeClaim::Fresh) => {
+                    let bal_res: std::result::Result<MonidWalletBalance, anyhow::Error> =
+                        Err(anyhow!("cached_probe_fresh_without_balance"));
+                    let disc_res: std::result::Result<Vec<MonidEndpointMeta>, anyhow::Error> =
+                        Err(anyhow!("cached_probe_fresh_without_balance"));
+                    (bal_res, disc_res)
+                }
+                Ok(crate::quota_ledger::ProbeClaim::Cooling) => {
+                    let bal_res: std::result::Result<MonidWalletBalance, anyhow::Error> =
+                        Err(anyhow!("cached_probe_cooldown"));
+                    let disc_res: std::result::Result<Vec<MonidEndpointMeta>, anyhow::Error> =
+                        Err(anyhow!("cached_probe_cooldown"));
+                    (bal_res, disc_res)
+                }
+                Err(_) => {
+                    // No cooldown slot was acquired: preserve and propagate the cache failure
+                    // instead of falling back to a direct Monid wallet probe.
+                    return search_channels
+                        .iter()
+                        .map(|(id, _, _)| ChannelHealth {
+                            id: (*id).to_string(),
+                            category: "primary_source".to_string(),
+                            status: HealthStatus::UpstreamError,
+                            latency_ms: Some(0),
+                            endpoint: Some(ep_base.clone()),
+                            models: vec![],
+                            detail: "cache_persistence_failed: quota cache/cooldown slot unavailable; no Monid wallet request issued".to_string(),
+                        })
+                        .chain(std::iter::once(ChannelHealth {
+                            id: "monid:tinyfish_fetch".to_string(),
+                            category: "open_fallback".to_string(),
+                            status: HealthStatus::UpstreamError,
+                            latency_ms: Some(0),
+                            endpoint: Some(ep_base.clone()),
+                            models: vec![],
+                            detail: "cache_persistence_failed: quota cache/cooldown slot unavailable; no Monid wallet request issued".to_string(),
+                        }))
+                        .collect();
+                }
+            },
         };
+        if let Some(attempt_ts) = claimed_attempt {
+            if let Ok(bal) = &bal_res {
+                let mut entry = crate::quota_ledger::QuotaEntry::empty(
+                    "monid",
+                    crate::quota_ledger::SOURCE_OFFICIAL_API,
+                    probe_now,
+                );
+                entry.balance_usd = Some(bal.balance_usd);
+                entry.held_usd = Some(bal.held_usd);
+                let _ = crate::quota_ledger::record_probe_success(
+                    &quota_cache_dir,
+                    "monid",
+                    attempt_ts,
+                    probe_now,
+                    300,
+                    60,
+                    entry,
+                );
+            }
+        }
         let elapsed = Some(t0.elapsed().as_millis() as u64);
         let quota = self.sft_quota_status();
         let quota_str = format_sft_quota_summary(&quota);
