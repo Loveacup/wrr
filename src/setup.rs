@@ -241,6 +241,29 @@ fn guidance_for_channel(id: &str) -> (Vec<String>, Vec<String>) {
             ],
             vec![],
         ),
+        "tikhub-douyin" => (
+            vec![
+                "Register `tikhub-douyin` (`douyin_web_fetch_one_video`) in your mcporter catalog with Dimpane offline secret injection.".into(),
+                "Paid extractor locked by default: pass `--allow-paid-extract` on `wrr open` (or `allow_paid_extract: true` on `POST /v1/open`) when authorized.".into(),
+            ],
+            vec!["SOPS_AGE_KEY_FILE".into()],
+        ),
+        "deepwiki" => (
+            vec!["Free $0 builtin DeepWiki MCP adapter (official mcp.deepwiki.com only, no credentials); supply a valid owner/repo query or deepwiki:locator.".into()],
+            vec![],
+        ),
+        "grep_app" => (
+            vec!["Free $0 builtin grep.app MCP adapter (official mcp.grep.app only, no credentials).".into()],
+            vec![],
+        ),
+        "deps_dev" => (
+            vec!["Free $0 builtin deps.dev adapter (official api.deps.dev only, no credentials); query with an explicit ecosystem:package or owner/repo.".into()],
+            vec![],
+        ),
+        "osv" => (
+            vec!["Free $0 builtin OSV adapter (official api.osv.dev only, no credentials); query with a CVE/GHSA/RUSTSEC/PYSEC ID or ecosystem:package.".into()],
+            vec![],
+        ),
         "tikhub-wechat" => (
             vec![
                 "Register `tikhub-wechat` (`wechat_mp_v2_fetch_article_detail_h5`) in your mcporter catalog with SOPS+age offline secret injection.".into(),

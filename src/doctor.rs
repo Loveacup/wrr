@@ -256,6 +256,7 @@ async fn doctor_with_hub_and_profile(
         bilibili_public_h,
         webxtract_h,
         tikhub_wechat_h,
+        tikhub_douyin_h,
         composio_h,
         monid_h,
         mcporter_h,
@@ -291,6 +292,7 @@ async fn doctor_with_hub_and_profile(
         gated(d, "bilibili_public", "open_extractor", probe_bilibili_public(live, &client)),
         gated(d, "webxtract", "open_extractor", probe_webxtract()),
         gated(d, "tikhub-wechat", "open_extractor", probe_tikhub_wechat()),
+        gated(d, "tikhub-douyin", "open_extractor", probe_tikhub_douyin()),
         // A family with any disabled member is probed offline only (no network); disabled IDs are
         // then reported as disabled below. Isolated profiles never probe personal Monid wallets.
         probe_composio(live && !is_source_family_disabled_in(d, "composio"), &secrets),
@@ -334,6 +336,11 @@ async fn doctor_with_hub_and_profile(
         bilibili_public_h,
         webxtract_h,
         tikhub_wechat_h,
+        tikhub_douyin_h,
+        probe_free_https_ready("deepwiki", "https://mcp.deepwiki.com/mcp", "official DeepWiki MCP endpoint ready (free $0, offline check; zero network probes)"),
+        probe_free_https_ready("grep_app", "https://mcp.grep.app", "official grep.app MCP endpoint ready (free $0, offline check; zero network probes)"),
+        probe_free_https_ready("deps_dev", "https://api.deps.dev", "official deps.dev v3 API ready (free $0, offline check; zero network probes)"),
+        probe_free_https_ready("osv", "https://api.osv.dev", "official OSV API ready (free $0, offline check; zero network probes)"),
     ];
     channels.extend(composio_h);
     channels.extend(monid_h);
@@ -2853,6 +2860,70 @@ pub fn probe_opencli_weixin_with_profile(
 
 async fn probe_opencli_weixin(profile: &crate::profile::ProfileConfig) -> ChannelHealth {
     probe_opencli_weixin_with_profile(profile, resolve_binary("opencli"))
+}
+
+fn probe_free_https_ready(id: &str, endpoint: &str, detail: &str) -> ChannelHealth {
+    ChannelHealth {
+        id: id.to_string(),
+        category: "primary_source".to_string(),
+        status: HealthStatus::Ok,
+        latency_ms: Some(0),
+        endpoint: Some(endpoint.to_string()),
+        models: vec![],
+        detail: detail.to_string(),
+    }
+}
+
+async fn probe_tikhub_douyin() -> ChannelHealth {
+    let catalog_path = resolved_mcporter_catalog_path();
+    let catalog_str = catalog_path.to_string_lossy().to_string();
+    if resolve_binary("mcporter").is_none() {
+        return ChannelHealth {
+            id: "tikhub-douyin".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "mcporter binary not found on PATH (offline check; zero paid probes)".to_string(),
+        };
+    }
+    if !catalog_path.is_file() {
+        return ChannelHealth {
+            id: "tikhub-douyin".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::MissingConfig,
+            latency_ms: None,
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "mcporter catalog.json missing (offline check; zero paid probes)".to_string(),
+        };
+    }
+    if crate::sources::mcporter::mcporter_catalog_has_official_server(
+        &catalog_path,
+        "tikhub-douyin",
+        crate::sources::mcporter::TIKHUB_DOUYIN_MCP_ENDPOINT,
+    ) {
+        ChannelHealth {
+            id: "tikhub-douyin".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::Ok,
+            latency_ms: Some(0),
+            endpoint: Some(crate::sources::mcporter::TIKHUB_DOUYIN_MCP_ENDPOINT.to_string()),
+            models: vec!["douyin_web_fetch_one_video".into()],
+            detail: "mcporter catalog entry pinned to official HTTPS endpoint (offline check; paid, requires --allow-paid-extract; zero paid probes)".to_string(),
+        }
+    } else {
+        ChannelHealth {
+            id: "tikhub-douyin".to_string(),
+            category: "open_extractor".to_string(),
+            status: HealthStatus::OptionalUnconfigured,
+            latency_ms: Some(0),
+            endpoint: Some(catalog_str),
+            models: vec![],
+            detail: "tikhub-douyin entry absent or not pinned to official HTTPS endpoint (offline check; zero paid probes)".to_string(),
+        }
+    }
 }
 
 /// Offline readiness check for paid `tikhub-wechat` extractor (zero paid probes even under `--live`).

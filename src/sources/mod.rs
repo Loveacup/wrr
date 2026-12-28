@@ -19,6 +19,7 @@ pub mod wave_a_apis;
 pub mod web_apis;
 pub mod web_extract;
 pub mod x_public;
+pub mod tech_code;
 
 pub use web_extract::{
     extract_html_title, extract_markdown_heading_title, html_to_clean_text,
@@ -436,6 +437,10 @@ impl SourceRegistry {
             Arc::new(wave_a_apis::SerperAdapter::new(secrets.clone())),
             Arc::new(wave_a_apis::ValyuAdapter::new(secrets.clone())),
             Arc::new(packages::PackagesAdapter::new()),
+            Arc::new(tech_code::DeepWikiAdapter::new()),
+            Arc::new(tech_code::GrepAppAdapter::new()),
+            Arc::new(tech_code::DepsDevAdapter::new()),
+            Arc::new(tech_code::OsvAdapter::new()),
             Arc::new(web_apis::BochaAdapter::new(secrets.clone())),
             Arc::new(composio::ComposioRedditAdapter::new(composio.clone())),
             Arc::new(composio::ComposioYouTubeAdapter::new(composio.clone())),
@@ -486,6 +491,8 @@ impl SourceRegistry {
         // Open-only vertical extractor: registered in `by_id` for `open_local()`, excluded from search descriptors.
         let wechat_extractor: Arc<dyn SourceAdapter> = Arc::new(mcporter::TikHubAdapter::wechat());
         by_id.insert(wechat_extractor.id().to_string(), wechat_extractor);
+        let douyin_extractor: Arc<dyn SourceAdapter> = Arc::new(mcporter::TikHubAdapter::douyin());
+        by_id.insert(douyin_extractor.id().to_string(), douyin_extractor);
         let initial_dynamic = composio
             .load_cached_snapshot_sync()
             .map(|snap| composio.build_dynamic_adapters_from_snapshot(&snap))
@@ -1157,6 +1164,7 @@ impl SourceRegistry {
             .filter(|a| {
                 !self.is_disabled(a.id())
                     && a.id() != "tikhub-wechat"
+                    && a.id() != "tikhub-douyin"
                     && !(a.id() == "opencli:weixin" && !self.is_opencli_weixin_allowed())
             })
             .map(|a| {
@@ -1199,6 +1207,7 @@ impl SourceRegistry {
                             HealthStatus::OptionalUnconfigured
                         }
                     }
+                    "deepwiki" | "grep_app" | "deps_dev" | "osv" => HealthStatus::Ok,
                     "linkup" => {
                         if self.secrets.has_fast(&["LINKUP_API_KEY"]) {
                             HealthStatus::Ok
@@ -1668,6 +1677,46 @@ impl SourceRegistry {
                 return res;
             }
         }
+        if tech_code::OsvAdapter::is_osv_locator(loc) {
+            if self.channels_manager().snapshot().config.is_provider_disabled("osv") {
+                return Err(disabled_source_error("osv"));
+            }
+            if let Some(adapter) = self.routed_adapter("osv")? {
+                let res = adapter.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("osv"); }
+                return res;
+            }
+        }
+        if tech_code::DepsDevAdapter::is_deps_dev_locator(loc) {
+            if self.channels_manager().snapshot().config.is_provider_disabled("deps_dev") {
+                return Err(disabled_source_error("deps_dev"));
+            }
+            if let Some(adapter) = self.routed_adapter("deps_dev")? {
+                let res = adapter.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("deps_dev"); }
+                return res;
+            }
+        }
+        if tech_code::DeepWikiAdapter::is_deepwiki_locator(loc) {
+            if self.channels_manager().snapshot().config.is_provider_disabled("deepwiki") {
+                return Err(disabled_source_error("deepwiki"));
+            }
+            if let Some(adapter) = self.routed_adapter("deepwiki")? {
+                let res = adapter.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("deepwiki"); }
+                return res;
+            }
+        }
+        if tech_code::GrepAppAdapter::is_grep_app_locator(loc) {
+            if self.channels_manager().snapshot().config.is_provider_disabled("grep_app") {
+                return Err(disabled_source_error("grep_app"));
+            }
+            if let Some(adapter) = self.routed_adapter("grep_app")? {
+                let res = adapter.open(loc, line_range).await;
+                if res.is_ok() { crate::usage_ledger::record_free_attempt("grep_app"); }
+                return res;
+            }
+        }
         if !is_http_url {
             if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
                 self.reject_disabled([&format!("monid:{}:{}", provider, endpoint)])?;
@@ -1940,6 +1989,128 @@ impl SourceRegistry {
                                         "tikhub-wechat: {}",
                                         crate::telemetry::sanitize_error_text(&e.to_string())
                                     ));
+                                }
+                            }
+                        }
+                    }
+                }
+                "douyin" => {
+                    let tikhub_group_allowed = opts.allowed_groups.as_ref().is_none_or(|ag| {
+                        ag.iter().any(|g| g == "*")
+                            || ag.iter().any(|gid| {
+                                ch_cfg.group_allows_open_route(gid, "tikhub-douyin", &public_locator)
+                            })
+                    });
+                    if opts.allow_paid_extract
+                        && caller_allow_paid
+                        && tikhub_group_allowed
+                        && !self.is_disabled("tikhub-douyin")
+                        && !ch_cfg.is_provider_disabled("tikhub-douyin")
+                        && !ch_cfg.is_group_member_disabled(&extract_group, "tikhub-douyin")
+                    {
+                        if let Some(td) = self.get("tikhub-douyin") {
+                            if let Some(aweme_id) = mcporter::parse_douyin_aweme_id(&effective_url) {
+                                let permit = reserve_open_adapter(td.as_ref(), "tikhub-douyin", None)?;
+                                if let Some(permit) = permit {
+                                    permit.commit();
+                                }
+                                let t0 = std::time::Instant::now();
+                                match td.open(&effective_url, line_range).await {
+                                    Ok(res) => {
+                                        let ms = t0.elapsed().as_millis() as u64;
+                                        let qg = ch_cfg.provider_quota_group("tikhub-douyin");
+                                        if res.metadata.get("has_captcha").and_then(|v| v.as_bool())
+                                            == Some(true)
+                                        {
+                                            crate::health_ledger::record_outcome(
+                                                &self.effective_state_dir(),
+                                                "tikhub-douyin",
+                                                &qg,
+                                                ms,
+                                                false,
+                                                Some("captcha_required"),
+                                            );
+                                            return Err(web_extract::CaptchaRequiredError {
+                                                wall_kind: "douyin_captcha".to_string(),
+                                                url: strip_sensitive_query(&public_locator),
+                                                reason: "tikhub-douyin reported has_captcha=true; aborting without bypass"
+                                                    .to_string(),
+                                            }
+                                            .into());
+                                        }
+                                        if let Some(mut ce) = web_extract::detect_verification_wall(
+                                            &res.content,
+                                            &public_locator,
+                                            200,
+                                        ) {
+                                            ce.url = strip_sensitive_query(&ce.url);
+                                            crate::health_ledger::record_outcome(
+                                                &self.effective_state_dir(),
+                                                "tikhub-douyin",
+                                                &qg,
+                                                ms,
+                                                false,
+                                                Some("captcha_required"),
+                                            );
+                                            return Err(ce.into());
+                                        }
+                                        if res.metadata.get("aweme_id").and_then(|v| v.as_str())
+                                            != Some(aweme_id.as_str())
+                                        {
+                                            let e = anyhow!(
+                                                "tikhub-douyin aweme_id mismatch (lossless string check failed)"
+                                            );
+                                            crate::health_ledger::record_outcome(
+                                                &self.effective_state_dir(),
+                                                "tikhub-douyin",
+                                                &qg,
+                                                ms,
+                                                false,
+                                                Some("invalid_response"),
+                                            );
+                                            upstream_errors.push(format!(
+                                                "tikhub-douyin: {}",
+                                                crate::telemetry::sanitize_error_text(&e.to_string())
+                                            ));
+                                        } else {
+                                            crate::health_ledger::record_outcome(
+                                                &self.effective_state_dir(),
+                                                "tikhub-douyin",
+                                                &qg,
+                                                ms,
+                                                true,
+                                                None,
+                                            );
+                                            return Ok(finalize_http_open_response(
+                                                res,
+                                                &public_locator,
+                                                &sanitized_l0,
+                                            ));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let e = web_extract::normalize_captcha_error(e);
+                                        let ms = t0.elapsed().as_millis() as u64;
+                                        let qg = ch_cfg.provider_quota_group("tikhub-douyin");
+                                        let (_, rc) = crate::telemetry::classify_error(&e.to_string());
+                                        crate::health_ledger::record_outcome(
+                                            &self.effective_state_dir(),
+                                            "tikhub-douyin",
+                                            &qg,
+                                            ms,
+                                            false,
+                                            Some(&rc),
+                                        );
+                                        if e.downcast_ref::<web_extract::CaptchaRequiredError>()
+                                            .is_some()
+                                        {
+                                            return Err(e);
+                                        }
+                                        upstream_errors.push(format!(
+                                            "tikhub-douyin: {}",
+                                            crate::telemetry::sanitize_error_text(&e.to_string())
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2672,6 +2843,18 @@ pub fn classify_open_route_id(locator: &str, l0_only: bool) -> Result<String> {
     }
     if packages::PackagesAdapter::is_package_locator(loc) {
         return Ok("packages".to_owned());
+    }
+    if tech_code::OsvAdapter::is_osv_locator(loc) {
+        return Ok("osv".to_owned());
+    }
+    if tech_code::DepsDevAdapter::is_deps_dev_locator(loc) {
+        return Ok("deps_dev".to_owned());
+    }
+    if tech_code::DeepWikiAdapter::is_deepwiki_locator(loc) {
+        return Ok("deepwiki".to_owned());
+    }
+    if tech_code::GrepAppAdapter::is_grep_app_locator(loc) {
+        return Ok("grep_app".to_owned());
     }
     if let Some((provider, endpoint)) = monid::parse_explicit_monid_endpoint(loc) {
         return Ok(format!("monid:{provider}:{endpoint}"));

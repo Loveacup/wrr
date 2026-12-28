@@ -321,7 +321,8 @@ fn is_provider_configured(
             "VALYU_API_KEY",
         ]),
         "github" | "packages" | "openalex" | "arxiv" | "academic" | "x_public"
-        | "bilibili_public" | "raw_md" | "html_parser" => true,
+        | "bilibili_public" | "raw_md" | "html_parser" | "deepwiki" | "grep_app"
+        | "deps_dev" | "osv" => true,
         "webxtract" => wx_ready,
         "defuddle" => {
             std::env::var("WRR_DISABLE_DEFUDDLE")
@@ -338,7 +339,15 @@ fn is_provider_configured(
             resolve_binary("mcporter").is_some()
                 && crate::sources::mcporter::mcporter_catalog_has_server(
                     &crate::profile::resolved_mcporter_catalog_path(),
-                    "tikhub-wechat",
+                    id,
+                )
+        }
+        "tikhub-douyin" => {
+            resolve_binary("mcporter").is_some()
+                && crate::sources::mcporter::mcporter_catalog_has_official_server(
+                    &crate::profile::resolved_mcporter_catalog_path(),
+                    id,
+                    crate::sources::mcporter::TIKHUB_DOUYIN_MCP_ENDPOINT,
                 )
         }
         "obsidian_qmd" => {

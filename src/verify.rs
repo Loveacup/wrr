@@ -1566,7 +1566,7 @@ impl ResearchEngine {
                         continue;
                     }
                     // Skip extraction-only synthetic entries in query routing.
-                    if matches!(pid, "raw_md" | "webxtract" | "defuddle" | "html_parser" | "tikhub-wechat") {
+                    if matches!(pid, "raw_md" | "webxtract" | "defuddle" | "html_parser" | "tikhub-wechat" | "tikhub-douyin") {
                         continue;
                     }
                     group_member_to_group.insert(pid.to_string(), gid.clone());
@@ -1699,7 +1699,7 @@ impl ResearchEngine {
             {
                 return false;
             }
-            if id.eq_ignore_ascii_case("tikhub-wechat") {
+            if id.eq_ignore_ascii_case("tikhub-wechat") || id.eq_ignore_ascii_case("tikhub-douyin") {
                 return false;
             }
             if id.eq_ignore_ascii_case("opencli:weixin") && opencli_weixin_blocked_by_isolation {

@@ -857,6 +857,10 @@ fn m1_free_first_groups_builtin_and_candidate_and_paid_locks() {
         tech,
         vec![
             "github",
+            "deepwiki",
+            "grep_app",
+            "deps_dev",
+            "osv",
             "opencli:osv",
             "opencli:nvd",
             "opencli:mdn",

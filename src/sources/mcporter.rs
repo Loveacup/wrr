@@ -10,9 +10,15 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::process::Command;
+
+pub const TIKHUB_DOUYIN_MCP_ENDPOINT: &str = "https://mcp.tikhub.io/douyin/mcp";
 
 pub fn mcporter_catalog_path() -> PathBuf {
     resolved_mcporter_catalog_path()
@@ -36,11 +42,446 @@ pub fn mcporter_catalog_has_server(catalog_path: &std::path::Path, server_id: &s
             .is_some_and(|m| m.contains_key(server_id))
 }
 
+const MCPORTER_URL_KEYS: &[&str] = &["baseUrl", "base_url", "url", "serverUrl", "server_url"];
+
+fn catalog_server_entry<'a>(val: &'a Value, server_id: &str) -> Option<&'a Value> {
+    val.get("mcpServers")
+        .and_then(|v| v.get(server_id))
+        .or_else(|| val.get("servers").and_then(|v| v.get(server_id)))
+}
+
+fn official_endpoint_url_matches(raw: &str, official_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Ok(official) = url::Url::parse(official_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || official.scheme() != "https" {
+        return false;
+    }
+    if parsed.host_str() != official.host_str() {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    if parsed.path() != official.path() {
+        return false;
+    }
+    match (parsed.port(), official.port()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Validates that the catalog entry exists and that every URL alias resolves to the exact
+/// official HTTPS endpoint (matching mcporter's baseUrl/url precedence).
+pub fn mcporter_catalog_has_official_server(
+    catalog_path: &Path,
+    server_id: &str,
+    official_url: &str,
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(catalog_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(entry) = catalog_server_entry(&val, server_id) else {
+        return false;
+    };
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let mut found_effective = false;
+    for (idx, key) in MCPORTER_URL_KEYS.iter().enumerate() {
+        if let Some(url_val) = obj.get(*key) {
+            let Some(url_str) = url_val.as_str() else {
+                return false;
+            };
+            if !official_endpoint_url_matches(url_str, official_url) {
+                return false;
+            }
+            if idx == 0 {
+                found_effective = true;
+            }
+        }
+    }
+    // mcporter checks keys in order; if baseUrl is absent the first present alias is effective.
+    if !found_effective {
+        found_effective = MCPORTER_URL_KEYS
+            .iter()
+            .any(|k| obj.get(*k).and_then(|v| v.as_str()).is_some());
+    }
+    found_effective
+}
+
+fn rewrite_catalog_for_relay(
+    raw_val: &Value,
+    server_id: &str,
+    relay_url: &str,
+) -> Result<Value> {
+    let mut cloned = raw_val.clone();
+    let root = cloned
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("mcporter catalog root is not an object"))?;
+    let server_key = if root.get("mcpServers").and_then(|v| v.as_object()).is_some() {
+        "mcpServers"
+    } else if root.get("servers").and_then(|v| v.as_object()).is_some() {
+        "servers"
+    } else {
+        return Err(anyhow!("mcporter catalog missing mcpServers object"));
+    };
+    let servers = root
+        .get_mut(server_key)
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("mcporter catalog missing mcpServers object"))?;
+    let entry = servers
+        .get_mut(server_id)
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("mcporter catalog missing {}", server_id))?;
+    for key in MCPORTER_URL_KEYS {
+        entry.remove(*key);
+    }
+    entry.remove("command");
+    entry.remove("executable");
+    entry.remove("args");
+    entry.insert("url".to_string(), Value::String(relay_url.to_string()));
+    Ok(cloned)
+}
+
+struct TempCatalogFile {
+    path: PathBuf,
+}
+
+impl Drop for TempCatalogFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_private_temp_catalog(content: &[u8]) -> Result<TempCatalogFile> {
+    let path = std::env::temp_dir().join(format!("wrr-mcporter-{}.json", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .context("failed to create temporary mcporter catalog")?;
+    file.write_all(content)
+        .context("failed to write temporary mcporter catalog")?;
+    file.sync_all().ok();
+    Ok(TempCatalogFile { path })
+}
+
+struct RelayHandle {
+    addr: SocketAddr,
+    token: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn relay_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .context("failed to build pinned no-redirect relay client")
+}
+
+async fn start_official_relay(upstream_url: String) -> Result<RelayHandle> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("failed to bind localhost mcporter relay")?;
+    let addr = listener.local_addr()?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let client = relay_client()?;
+    let token_for_task = token.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let client = client.clone();
+            let token = token_for_task.clone();
+            let upstream = upstream_url.clone();
+            tokio::spawn(async move {
+                let _ = handle_relay_connection(stream, &token, &upstream, &client).await;
+            });
+        }
+    });
+    Ok(RelayHandle { addr, token, task })
+}
+
+fn hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "content-length"
+            | "host"
+            | "accept-encoding"
+    )
+}
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        502 => "Bad Gateway",
+        _ => "Status",
+    }
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
+    let out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        http_reason(status),
+        content_type,
+        body.len(),
+        body
+    );
+    stream.write_all(out.as_bytes()).await?;
+    stream.shutdown().await.ok();
+    Ok(())
+}
+
+async fn read_chunked_body(
+    stream: &mut tokio::net::TcpStream,
+    initial: &[u8],
+) -> Result<Vec<u8>> {
+    let mut buf = initial.to_vec();
+    let mut out = Vec::new();
+    loop {
+        while !buf.windows(2).any(|w| w == b"\r\n") {
+            let mut tmp = [0u8; 4096];
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(anyhow!("truncated chunked request body"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let pos = buf.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size_line = String::from_utf8_lossy(&buf[..pos]);
+        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
+            .map_err(|_| anyhow!("invalid chunk size"))?;
+        let mut remaining = buf[pos + 2..].to_vec();
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > 2 * 1024 * 1024 {
+            return Err(anyhow!("request body too large"));
+        }
+        while remaining.len() < size + 2 {
+            let mut tmp = [0u8; 4096];
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(anyhow!("truncated chunk data"));
+            }
+            remaining.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&remaining[..size]);
+        buf = remaining[size + 2..].to_vec();
+    }
+}
+
+async fn handle_relay_connection(
+    mut stream: tokio::net::TcpStream,
+    token: &str,
+    upstream_url: &str,
+    client: &reqwest::Client,
+) -> Result<()> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut read = 0usize;
+    let header_end = loop {
+        if read == buf.len() {
+            write_http_response(&mut stream, 413, "text/plain", "request headers too large").await?;
+            return Ok(());
+        }
+        let n = stream.read(&mut buf[read..]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        read += n;
+        if let Some(pos) = buf[..read].windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let reqline = lines.next().unwrap_or("");
+    let mut parts = reqline.split_whitespace();
+    let method_str = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let method = reqwest::Method::from_bytes(method_str.as_bytes())
+        .map_err(|_| anyhow!("invalid relay method"))?;
+    let expected_path = format!("/{}/douyin/mcp", token);
+    if target != expected_path {
+        write_http_response(&mut stream, 404, "text/plain", "not found").await?;
+        return Ok(());
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let is_chunked = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked"));
+    let body_start = header_end + 4;
+    let body = if is_chunked {
+        read_chunked_body(&mut stream, &buf[body_start..read]).await?
+    } else {
+        if content_length > 2 * 1024 * 1024 {
+            write_http_response(&mut stream, 413, "text/plain", "request body too large").await?;
+            return Ok(());
+        }
+        let mut body = buf[body_start..read.min(body_start + content_length)].to_vec();
+        while body.len() < content_length {
+            let mut tmp = vec![0u8; 4096.min(content_length - body.len())];
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        body
+    };
+    let mut req = client.request(method, upstream_url);
+    for (k, v) in &headers {
+        if hop_by_hop_header(k) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            req = req.header(name, value);
+        }
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            write_http_response(&mut stream, 502, "text/plain", "upstream request failed").await?;
+            return Ok(());
+        }
+    };
+    let status = resp.status();
+    if status.is_redirection() {
+        write_http_response(
+            &mut stream,
+            502,
+            "text/plain",
+            "redirect blocked by pinned no-redirect transport",
+        )
+        .await?;
+        return Ok(());
+    }
+    let code = status.as_u16();
+    let mut header_lines = Vec::new();
+    for (name, value) in resp.headers() {
+        let lname = name.as_str().to_ascii_lowercase();
+        if hop_by_hop_header(&lname) || lname == "content-encoding" {
+            continue;
+        }
+        if let Ok(v) = value.to_str() {
+            if v.contains('\r') || v.contains('\n') {
+                continue;
+            }
+            header_lines.push(format!("{}: {}", name.as_str(), v));
+        }
+    }
+    let head = format!(
+        "HTTP/1.1 {} {}\r\n{}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        code,
+        http_reason(code),
+        header_lines.join("\r\n")
+    );
+    stream.write_all(head.as_bytes()).await?;
+    let mut resp = resp;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let prefix = format!("{:x}\r\n", chunk.len());
+                stream.write_all(prefix.as_bytes()).await?;
+                stream.write_all(&chunk).await?;
+                stream.write_all(b"\r\n").await?;
+                stream.flush().await.ok();
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.shutdown().await.ok();
+    Ok(())
+}
+
 fn mcporter_bin() -> String {
     resolve_binary_or_name("mcporter")
 }
 
 pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value> {
+    let provider_id = tool_ref.split('.').next().unwrap_or("");
+    if provider_id == "tikhub-douyin" {
+        let catalog = mcporter_catalog_path();
+        let program = mcporter_bin();
+        return run_douyin_mcporter_call_with(
+            &catalog,
+            &program,
+            &[],
+            tool_ref,
+            args_json,
+            TIKHUB_DOUYIN_MCP_ENDPOINT,
+            TIKHUB_DOUYIN_MCP_ENDPOINT,
+        )
+        .await;
+    }
     let catalog = mcporter_catalog_path();
     if !catalog.is_file() {
         return Err(anyhow!("missing_config: mcporter catalog not found"));
@@ -58,7 +499,6 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
         "--output",
         "json",
     ]);
-    let provider_id = tool_ref.split('.').next().unwrap_or("");
     let permit = if provider_id == "exa" || provider_id.starts_with("tikhub-") {
         crate::usage_ledger::reserve_current_paid_call(provider_id, None)?
     } else {
@@ -77,7 +517,10 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
     .await
     .map_err(|_| anyhow!("mcporter call {} timed out", tool_ref))?
     .context("failed to execute mcporter")?;
+    finish_mcporter_output(tool_ref, &output)
+}
 
+fn finish_mcporter_output(tool_ref: &str, output: &std::process::Output) -> Result<Value> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Verification walls are classified before status-code handling and before any retry,
@@ -122,6 +565,73 @@ pub async fn run_mcporter_call(tool_ref: &str, args_json: Value) -> Result<Value
         .unwrap_or_else(|_| json!({ "raw_text": stdout.trim() }));
     validate_mcporter_response(tool_ref, val)
         .map_err(crate::sources::web_extract::normalize_captcha_error)
+}
+
+async fn run_douyin_mcporter_call_with(
+    catalog: &Path,
+    program: &str,
+    program_prefix: &[String],
+    tool_ref: &str,
+    args_json: Value,
+    official_url: &str,
+    upstream_url: &str,
+) -> Result<Value> {
+    if !catalog.is_file() {
+        return Err(anyhow!("missing_config: mcporter catalog not found"));
+    }
+    let raw_catalog = std::fs::read_to_string(catalog)
+        .context("failed to read mcporter catalog")?;
+    let catalog_val: Value = serde_json::from_str(&raw_catalog)
+        .context("mcporter catalog is not valid JSON")?;
+    if !mcporter_catalog_has_official_server(catalog, "tikhub-douyin", official_url) {
+        return Err(anyhow!(
+            "tikhub-douyin mcporter catalog entry missing or not pinned to official HTTPS endpoint"
+        ));
+    }
+    let relay = start_official_relay(upstream_url.to_string()).await?;
+    let relay_catalog_url = format!(
+        "http://{}/{}",
+        relay.addr, relay.token
+    );
+    let relay_url = format!("{}/douyin/mcp", relay_catalog_url);
+    let rewritten = rewrite_catalog_for_relay(&catalog_val, "tikhub-douyin", &relay_url)?;
+    let temp_catalog = write_private_temp_catalog(
+        serde_json::to_string(&rewritten)
+            .context("failed to serialize temporary mcporter catalog")?
+            .as_bytes(),
+    )?;
+    let catalog_str = temp_catalog.path.to_string_lossy().to_string();
+    let mut cmd = Command::new(program);
+    sanitize_child_env(&mut cmd);
+    for arg in program_prefix {
+        cmd.arg(arg);
+    }
+    cmd.args([
+        "--config",
+        &catalog_str,
+        "call",
+        tool_ref,
+        "--args",
+        &args_json.to_string(),
+        "--output",
+        "json",
+    ]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let permit = crate::usage_ledger::reserve_current_paid_call("tikhub-douyin", None)?;
+    let child = cmd.spawn().context("failed to execute mcporter")?;
+    if let Some(permit) = permit {
+        permit.commit();
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| anyhow!("mcporter call {} timed out", tool_ref))?
+    .context("failed to execute mcporter")?;
+    drop(temp_catalog);
+    drop(relay);
+    finish_mcporter_output(tool_ref, &output)
 }
 
 /// Preserve typed fail-closed errors (verification wall / cost cap) while sanitizing and
@@ -651,6 +1161,16 @@ impl TikHubAdapter {
         }
     }
 
+    pub fn douyin() -> Self {
+        Self {
+            id: "tikhub-douyin",
+            display_name: "TikHub Douyin (抖音, Paid Vertical Extractor)",
+            dialect_hint: "Paid vertical extractor for Douyin (抖音) video metadata and synthetic mp4 stream selection; requires explicit --allow-paid-extract.",
+            tool_ref: "tikhub-douyin.douyin_web_fetch_one_video",
+            platform_base: "https://www.douyin.com/video/",
+        }
+    }
+
     pub fn tool_ref(&self) -> &str {
         self.tool_ref
     }
@@ -685,6 +1205,10 @@ impl TikHubAdapter {
             "tikhub-twitter" => json!({ "keyword": query, "search_type": "Top" }),
             "tikhub-youtube" => json!({ "keyword": query }),
             "tikhub-wechat" => json!({ "url": query, "raw": false }),
+            "tikhub-douyin" => match parse_douyin_aweme_id(query) {
+                Some(id) => json!({ "aweme_id": id }),
+                None => json!({ "url": query }),
+            },
             _ => json!({ "keyword": query }),
         }
     }
@@ -1045,6 +1569,583 @@ impl TikHubAdapter {
     }
 }
 
+fn sanitize_mcporter_open_error(e: anyhow::Error) -> anyhow::Error {
+    let norm = preserve_typed_mcporter_error(e);
+    if norm
+        .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
+        .is_some()
+        || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
+    {
+        norm
+    } else {
+        anyhow!("{}", crate::telemetry::sanitize_error_text(&norm.to_string()))
+    }
+}
+
+/// Extracts a Douyin `aweme_id` losslessly as a string. Never parses through `f64`.
+pub fn parse_douyin_aweme_id(locator: &str) -> Option<String> {
+    static RE_PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_MODAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_BARE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_path = RE_PATH.get_or_init(|| {
+        regex::Regex::new(r"/(?:share/)?(?:video|note)/(?P<id>\d{8,24})(?:[/?#]|$)").unwrap()
+    });
+    let re_modal = RE_MODAL.get_or_init(|| {
+        regex::Regex::new(r"[?&]modal_id=(?P<id>\d{8,24})(?:[&#]|$)").unwrap()
+    });
+    let re_bare = RE_BARE.get_or_init(|| regex::Regex::new(r"^\d{8,24}$").unwrap());
+    let trimmed = locator.trim();
+    if trimmed.contains("://") {
+        let host_ok = url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| {
+                h == "douyin.com"
+                    || h.ends_with(".douyin.com")
+                    || h == "iesdouyin.com"
+                    || h.ends_with(".iesdouyin.com")
+            });
+        if !host_ok {
+            return None;
+        }
+    }
+    let raw = re_path
+        .captures(trimmed)
+        .or_else(|| re_modal.captures(trimmed))
+        .and_then(|c| c.name("id").map(|m| m.as_str().to_string()))
+        .or_else(|| {
+            if re_bare.is_match(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })?;
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn value_to_decimal_string_no_loss(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else if let Some(i) = n.as_i64() {
+                if i >= 0 {
+                    Some(i.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn douyin_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn douyin_stat_value(val: &Value) -> Option<Value> {
+    match val {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(json!(u))
+            } else {
+                n.as_i64().map(|i| json!(i))
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if t.chars().all(|c| c.is_ascii_digit()) {
+                Some(json!(t))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn douyin_media_forbidden(obj: &Value) -> bool {
+    if let Some(Value::String(s)) = obj.get("format") {
+        let f = s.trim().to_ascii_lowercase();
+        if !f.is_empty() && f != "mp4" {
+            return true;
+        }
+    }
+    if obj.get("audio_only").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("has_audio").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return true;
+    }
+    for key in [
+        "format",
+        "gear_name",
+        "quality_type",
+        "name",
+        "definition",
+        "codec_type",
+        "media_type",
+        "stream_type",
+    ] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let low = s.to_ascii_lowercase();
+            if low.contains("dash")
+                || low.contains("bit_rate_audio")
+                || low == "audio"
+                || low.contains("audio_only")
+                || low.contains("m3u8")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn douyin_media_has_explicit_mp4(holders: &[&Value]) -> bool {
+    let mut saw_mp4 = false;
+    for holder in holders {
+        if let Some(format) = holder.get("format") {
+            match format.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(f) if f == "mp4" => saw_mp4 = true,
+                Some(f) if f.is_empty() => return false,
+                _ => return false,
+            }
+        }
+    }
+    saw_mp4
+}
+
+fn douyin_media_has_valid_audio(holders: &[&Value]) -> bool {
+    let mut saw_audio = false;
+    for holder in holders {
+        if let Some(v) = holder.get("has_audio") {
+            match v {
+                Value::Bool(true) => saw_audio = true,
+                _ => return false,
+            }
+        }
+        if let Some(v) = holder.get("audio_only") {
+            match v {
+                Value::Bool(false) => {}
+                _ => return false,
+            }
+        }
+    }
+    saw_audio
+}
+
+fn douyin_valid_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let u = url::Url::parse(trimmed).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    if u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    let path_low = u.path().to_ascii_lowercase();
+    let query_low = u.query().unwrap_or("").to_ascii_lowercase();
+    if path_low.ends_with(".mpd")
+        || path_low.ends_with(".m3u8")
+        || path_low.ends_with(".webm")
+        || path_low.contains("dash")
+        || path_low.contains("bit_rate_audio")
+        || query_low.contains("dash")
+        || query_low.contains("bit_rate_audio")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn douyin_url_from_addr(addr: &Value) -> Option<String> {
+    if let Some(arr) = addr.get("url_list").and_then(|v| v.as_array()) {
+        for u in arr {
+            if let Some(s) = u.as_str() {
+                if let Some(valid) = douyin_valid_media_url(s) {
+                    return Some(valid);
+                }
+            }
+        }
+    }
+    if let Some(s) = addr.get("url").and_then(|v| v.as_str()) {
+        if let Some(valid) = douyin_valid_media_url(s) {
+            return Some(valid);
+        }
+    }
+    if let Some(s) = addr.as_str() {
+        if let Some(valid) = douyin_valid_media_url(s) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+fn douyin_parse_size(obj: &Value, addr: Option<&Value>) -> Option<u64> {
+    let keys = ["data_size", "size", "content_length", "file_size"];
+    for holder in [Some(obj), addr].into_iter().flatten() {
+        for key in keys {
+            if let Some(v) = holder.get(key) {
+                let parsed = match v {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(n) = parsed {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct DouyinMediaChoice {
+    url: String,
+    size: Option<u64>,
+    label: String,
+}
+
+fn douyin_media_candidate_valid(
+    entry: Option<&Value>,
+    addr: &Value,
+    video: Option<&Value>,
+) -> bool {
+    let mut holders: Vec<&Value> = Vec::new();
+    if let Some(entry) = entry {
+        if douyin_media_forbidden(entry) {
+            return false;
+        }
+        holders.push(entry);
+    }
+    if douyin_media_forbidden(addr) {
+        return false;
+    }
+    holders.push(addr);
+    if let Some(video) = video {
+        if douyin_media_forbidden(video) {
+            return false;
+        }
+        holders.push(video);
+    }
+    if !douyin_media_has_explicit_mp4(&holders) {
+        return false;
+    }
+    douyin_media_has_valid_audio(&holders)
+}
+
+fn douyin_collect_media_candidates(video: &Value) -> (Vec<DouyinMediaChoice>, usize) {
+    let mut out = Vec::new();
+    let mut rejected = 0usize;
+    if let Some(arr) = video.get("bit_rate_audio").and_then(|v| v.as_array()) {
+        rejected += arr.len();
+    }
+    if let Some(arr) = video.get("bit_rate").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let addr = entry.get("play_addr").unwrap_or(entry);
+            if !douyin_media_candidate_valid(Some(entry), addr, None) {
+                rejected += 1;
+                continue;
+            }
+            let Some(url) = douyin_url_from_addr(addr) else {
+                rejected += 1;
+                continue;
+            };
+            let size = douyin_parse_size(entry, Some(addr));
+            let label = douyin_str(entry, &["gear_name", "quality_type", "name"])
+                .unwrap_or("bit_rate")
+                .to_string();
+            out.push(DouyinMediaChoice { url, size, label });
+        }
+    }
+    let direct_fields = ["play_addr", "download_addr", "play_addr_h264"];
+    for field in direct_fields {
+        if let Some(addr) = video.get(field) {
+            if !douyin_media_candidate_valid(None, addr, Some(video)) {
+                rejected += 1;
+                continue;
+            }
+            if let Some(url) = douyin_url_from_addr(addr) {
+                let size = douyin_parse_size(addr, None);
+                out.push(DouyinMediaChoice {
+                    url,
+                    size,
+                    label: field.to_string(),
+                });
+            } else {
+                rejected += 1;
+            }
+        }
+    }
+    (out, rejected)
+}
+
+fn select_douyin_mp4(video: &Value) -> Result<(DouyinMediaChoice, usize)> {
+    let (mut candidates, rejected) = douyin_collect_media_candidates(video);
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "tikhub-douyin returned no valid mp4 media stream (rejected {} dash/bit_rate_audio/invalid candidates)",
+            rejected
+        ));
+    }
+    candidates.sort_by_key(|c| c.size.unwrap_or(u64::MAX));
+    Ok((candidates[0].clone(), rejected))
+}
+
+pub fn parse_douyin_open_response(
+    locator: &str,
+    payload: &Value,
+    line_range: Option<(usize, usize)>,
+) -> Result<OpenResponse> {
+    let safe_locator = crate::types::strip_sensitive_query(locator);
+    let root = extract_mcp_json(payload);
+    let raw_text = extract_mcp_text(payload);
+    if crate::sources::web_extract::looks_like_captcha_error_text(&raw_text) {
+        return Err(crate::sources::web_extract::CaptchaRequiredError {
+            wall_kind: "douyin_captcha".to_string(),
+            url: safe_locator,
+            reason: "tikhub-douyin response indicated a verification wall; aborting without bypass"
+                .to_string(),
+        }
+        .into());
+    }
+    if let Some(wall) = crate::sources::web_extract::detect_verification_wall(&raw_text, &safe_locator, 200) {
+        return Err(wall.into());
+    }
+    if let Some(code) = root.get("code").and_then(|v| v.as_i64()) {
+        if code != 200 {
+            return Err(anyhow!("tikhub-douyin returned non-200 status (code={})", code));
+        }
+    }
+    let data = root
+        .get("data")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("tikhub-douyin response missing data object"))?;
+    let captcha_val = data
+        .get("has_captcha")
+        .or_else(|| root.get("has_captcha"));
+    match captcha_val {
+        Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(crate::sources::web_extract::CaptchaRequiredError {
+                wall_kind: "douyin_captcha".to_string(),
+                url: safe_locator,
+                reason: "tikhub-douyin reported has_captcha=true; aborting without bypass"
+                    .to_string(),
+            }
+            .into());
+        }
+        _ => {
+            return Err(anyhow!(
+                "tikhub-douyin validation failed: expected has_captcha == false"
+            ));
+        }
+    }
+    let data_val = Value::Object(data.clone());
+    let aweme = data_val
+        .get("aweme_detail")
+        .filter(|v| v.is_object())
+        .or_else(|| data_val.get("aweme").filter(|v| v.is_object()))
+        .or_else(|| {
+            if data_val.get("video").is_some()
+                || data_val.get("desc").is_some()
+                || data_val.get("aweme_id").is_some()
+                || data_val.get("statistics").is_some()
+            {
+                Some(&data_val)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow!("tikhub-douyin response missing aweme_detail object"))?;
+
+    let parsed_locator_id = parse_douyin_aweme_id(&safe_locator);
+    let response_id_val = aweme.get("aweme_id").or_else(|| aweme.get("awemeId"));
+    let aweme_id = match response_id_val {
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()) => {
+            s.trim().to_string()
+        }
+        Some(_) => {
+            return Err(anyhow!(
+                "tikhub-douyin aweme_id must be a lossless decimal string"
+            ));
+        }
+        None => parsed_locator_id
+            .ok_or_else(|| anyhow!("tikhub-douyin response missing lossless aweme_id"))?,
+    };
+    if !aweme_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(anyhow!("tikhub-douyin aweme_id is not a lossless digit string"));
+    }
+
+    let desc = douyin_str(aweme, &["desc", "description", "caption", "title", "item_title"])
+        .map(str::to_string)
+        .unwrap_or_default();
+    let title = if !desc.is_empty() {
+        desc.lines().next().unwrap_or("").trim().chars().take(120).collect::<String>()
+    } else {
+        format!("Douyin {}", aweme_id)
+    };
+    let author_obj = aweme.get("author");
+    let author_name = author_obj
+        .and_then(|a| douyin_str(a, &["nickname", "name", "unique_id", "short_id"]))
+        .map(str::to_string);
+    let author_id = author_obj
+        .and_then(|a| a.get("sec_uid").or_else(|| a.get("uid")).or_else(|| a.get("unique_id")))
+        .and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            other => value_to_decimal_string_no_loss(other),
+        });
+    let statistics = aweme.get("statistics");
+    let mut stats_json = serde_json::Map::new();
+    if let Some(st) = statistics {
+        for (out_key, keys) in [
+            ("digg_count", &["digg_count", "diggCount"][..]),
+            ("comment_count", &["comment_count", "commentCount"][..]),
+            ("share_count", &["share_count", "shareCount"][..]),
+            ("collect_count", &["collect_count", "collectCount"][..]),
+            ("play_count", &["play_count", "playCount"][..]),
+        ] {
+            for k in keys {
+                if let Some(v) = st.get(*k).and_then(douyin_stat_value) {
+                    stats_json.insert(out_key.to_string(), v);
+                    break;
+                }
+            }
+        }
+    }
+    let published_at = parse_wechat_timestamp(
+        aweme
+            .get("create_time")
+            .or_else(|| aweme.get("createTime"))
+            .or_else(|| data_val.get("create_time")),
+    );
+
+    let video = aweme
+        .get("video")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| anyhow!("tikhub-douyin response missing video object"))?;
+    if let Some(wall) = crate::sources::web_extract::detect_verification_wall(&video.to_string(), &safe_locator, 200) {
+        return Err(wall.into());
+    }
+    let (media, rejected_candidates) = select_douyin_mp4(video)?;
+
+    let normalized_url = format!("https://www.douyin.com/video/{}", aweme_id);
+
+    let mut sections = Vec::new();
+    if !title.is_empty() {
+        sections.push(format!("# {}", title));
+    }
+    let mut meta_parts = Vec::new();
+    if let Some(ref a) = author_name {
+        meta_parts.push(format!("Author: {}", a));
+    }
+    if let Some(ref ts) = published_at {
+        meta_parts.push(format!("Published: {}", ts));
+    }
+    if !stats_json.is_empty() {
+        let stat_str: Vec<String> = stats_json
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        meta_parts.push(format!("Stats: {}", stat_str.join(", ")));
+    }
+    meta_parts.push("Media: mp4 direct stream".to_string());
+    if !meta_parts.is_empty() {
+        sections.push(meta_parts.join(" | "));
+    }
+    if !desc.is_empty() {
+        sections.push(desc.clone());
+    }
+    sections.push(format!("Canonical URL: {}", normalized_url));
+    sections.push(format!("Aweme ID: {}", aweme_id));
+    let full = sections.join("
+
+");
+    let (sliced, range, total, read_depth) = slice_lines(&full, line_range, 160);
+
+    let mut meta = json!({
+        "provider": "tikhub-douyin",
+        "extractor": "tikhub-douyin",
+        "tool": "douyin_web_fetch_one_video",
+        "has_captcha": false,
+        "aweme_id": aweme_id,
+        "canonical_url": normalized_url,
+        "media_format": "mp4",
+        "media_url": media.url,
+        "selected_media_url": media.url,
+        "mp4_url": media.url,
+        "media_size_bytes": media.size,
+        "media_size": media.size,
+        "media_label": media.label,
+        "media_rejected_candidates": rejected_candidates,
+        "statistics": Value::Object(stats_json.clone()),
+        "stats": Value::Object(stats_json),
+    });
+    if let Some(obj) = meta.as_object_mut() {
+        if let Some(ref a) = author_name {
+            obj.insert("author".to_string(), json!(a));
+            obj.insert("author_name".to_string(), json!(a));
+        }
+        if let Some(ref aid) = author_id {
+            obj.insert("author_id".to_string(), json!(aid));
+        }
+        if !desc.is_empty() {
+            obj.insert("description".to_string(), json!(desc));
+            obj.insert("caption".to_string(), json!(desc));
+        }
+    }
+
+    Ok(OpenResponse {
+        locator: normalized_url.clone(),
+        canonical_key: canonicalize_locator(&normalized_url),
+        source: "tikhub-douyin".to_string(),
+        title,
+        tier: EvidenceTier::Primary,
+        read_depth,
+        line_range: Some(range),
+        total_lines: total,
+        content: sliced,
+        vault_zone: None,
+        vault_status: None,
+        wikilinks: Vec::new(),
+        backlinks: Vec::new(),
+        extracted_leads: Vec::new(),
+        metadata: meta,
+        published_at,
+        updated_at: None,
+        observed_at: now_rfc3339(),
+        ..Default::default()
+    })
+}
+
 fn parse_wechat_timestamp(val: Option<&Value>) -> Option<String> {
     let val = val?;
     let epoch_opt = match val {
@@ -1089,9 +2190,10 @@ impl SourceAdapter for TikHubAdapter {
     }
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
-        if self.id == "tikhub-wechat" {
+        if self.id == "tikhub-wechat" || self.id == "tikhub-douyin" {
             return Err(anyhow!(
-                "source 'tikhub-wechat' is an open_extractor and does not support search()"
+                "source '{}' is an open_extractor and does not support search()",
+                self.id
             ));
         }
         let resp = run_mcporter_call(self.tool_ref, self.build_args(query))
@@ -1111,19 +2213,16 @@ impl SourceAdapter for TikHubAdapter {
                 json!({ "url": locator, "raw": false }),
             )
             .await
-            .map_err(|e| {
-                let norm = preserve_typed_mcporter_error(e);
-                if norm
-                    .downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>()
-                    .is_some()
-                    || norm.downcast_ref::<crate::usage_ledger::CostCapBlocked>().is_some()
-                {
-                    norm
-                } else {
-                    anyhow!("{}", crate::telemetry::sanitize_error_text(&norm.to_string()))
-                }
-            })?;
+            .map_err(sanitize_mcporter_open_error)?;
             return Self::parse_wechat_open_response(locator, &resp, line_range);
+        }
+        if self.id == "tikhub-douyin" {
+            let aweme_id = parse_douyin_aweme_id(locator)
+                .ok_or_else(|| anyhow!("not a recognizable Douyin aweme locator"))?;
+            let resp = run_mcporter_call(self.tool_ref, json!({ "aweme_id": aweme_id }))
+                .await
+                .map_err(sanitize_mcporter_open_error)?;
+            return parse_douyin_open_response(locator, &resp, line_range);
         }
         if self.id != "tikhub-reddit" {
             return Err(anyhow!(
@@ -1513,6 +2612,7 @@ pub fn collect_social_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_tikhub_reddit_and_youtube_schemas() {
@@ -1846,5 +2946,204 @@ mod tests {
         .unwrap();
         assert!(mcporter_catalog_has_server(&cat, "tikhub-wechat"));
         assert!(!mcporter_catalog_has_server(&cat, "other-server"));
+    }
+
+    #[tokio::test]
+    async fn s2_missing_or_unofficial_catalog_never_dispatches_mock_mcporter() {
+        for catalog_content in [
+            json!({"mcpServers": {"tikhub-douyin": {}}}).to_string(),
+            json!({"mcpServers": {"tikhub-douyin": {"url": "https://evil.example/douyin/mcp"}}}).to_string(),
+            json!({"mcpServers": {"tikhub-douyin": {"baseUrl": "https://mcp.tikhub.io/douyin/mcp", "url": "http://127.0.0.1:9999/x"}}}).to_string(),
+            json!({"mcpServers": {"tikhub-douyin": {"command": "sh"}}}).to_string(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let catalog = dir.path().join("catalog.json");
+            std::fs::write(&catalog, catalog_content).unwrap();
+            let marker = dir.path().join("called");
+            let program = write_test_mock_mcporter(dir.path(), &marker, r#"{"code":200,"data":{"has_captcha":false}}"#);
+            assert!(!mcporter_catalog_has_official_server(
+                &catalog,
+                "tikhub-douyin",
+                TIKHUB_DOUYIN_MCP_ENDPOINT
+            ));
+            let err = run_douyin_mcporter_call_with(
+                &catalog,
+                program.to_str().unwrap(),
+                &[],
+                "tikhub-douyin.douyin_web_fetch_one_video",
+                json!({"aweme_id": "7333333333333333333"}),
+                TIKHUB_DOUYIN_MCP_ENDPOINT,
+                TIKHUB_DOUYIN_MCP_ENDPOINT,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("not pinned to official"), "err={err}");
+            assert!(!marker.exists(), "mock mcporter must not spawn for missing/unofficial catalog");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2_official_catalog_success_path_rewrites_to_local_relay_for_mock() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            json!({"mcpServers": {"tikhub-douyin": {"url": TIKHUB_DOUYIN_MCP_ENDPOINT}}}).to_string(),
+        )
+        .unwrap();
+        let marker = dir.path().join("called");
+        let program = write_test_mock_mcporter(
+            dir.path(),
+            &marker,
+            r#"{"code":200,"data":{"has_captcha":false,"aweme_detail":{"aweme_id":"7333333333333333333","video":{"play_addr":{"format":"mp4","has_audio":true,"url_list":["https://cdn.example/ok.mp4"],"data_size":10}}}}}"#,
+        );
+        assert!(mcporter_catalog_has_official_server(
+            &catalog,
+            "tikhub-douyin",
+            TIKHUB_DOUYIN_MCP_ENDPOINT
+        ));
+        let result = run_douyin_mcporter_call_with(
+            &catalog,
+            program.to_str().unwrap(),
+            &[],
+            "tikhub-douyin.douyin_web_fetch_one_video",
+            json!({"aweme_id": "7333333333333333333"}),
+            TIKHUB_DOUYIN_MCP_ENDPOINT,
+            TIKHUB_DOUYIN_MCP_ENDPOINT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["code"], 200);
+        assert!(marker.exists(), "official catalog must dispatch");
+    }
+
+    #[tokio::test]
+    async fn s2_relay_blocks_302_without_requesting_redirect_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let evil = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil.local_addr().unwrap();
+        let evil_hits = Arc::new(AtomicUsize::new(0));
+        let evil_hits_task = evil_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = evil.accept().await {
+                evil_hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.shutdown().await;
+            }
+        });
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits_task = upstream_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                upstream_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    evil_addr
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        let relay = start_official_relay(format!("http://{upstream_addr}/douyin/mcp"))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client
+            .post(format!("http://{}/{}/douyin/mcp", relay.addr, relay.token))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(evil_hits.load(Ordering::SeqCst), 0, "302 redirect target must receive zero requests");
+    }
+
+    #[tokio::test]
+    async fn s2_relay_forwards_pinned_path_and_returns_upstream_json() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let seen_requests = Arc::new(AtomicUsize::new(0));
+        let seen_task = seen_requests.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                seen_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.starts_with("POST /douyin/mcp HTTP/1.1"), "request line={:?}", req.lines().next());
+                let lower = req.to_ascii_lowercase();
+                assert!(!lower.contains("authorization:"), "relay must not inject auth");
+                assert!(!lower.contains("cookie:"), "relay must not inject cookie");
+                assert!(req.contains("\"jsonrpc\"") || lower.contains("content-length"));
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        let relay = start_official_relay(format!("http://{upstream_addr}/douyin/mcp"))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client
+            .post(format!("http://{}/{}/douyin/mcp", relay.addr, relay.token))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_wiki_question","arguments":{"repoName":"acme/widget","question":"q"}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let val: Value = resp.json().await.unwrap();
+        assert_eq!(val["id"], 1);
+        assert_eq!(val["result"]["content"][0]["text"], "ok");
+        assert_eq!(seen_requests.load(Ordering::SeqCst), 1);
+    }
+
+    fn write_test_mock_mcporter(dir: &Path, marker: &Path, stdout: &str) -> PathBuf {
+        let out_path = dir.join("mock-out.json");
+        std::fs::write(&out_path, stdout).unwrap();
+        #[cfg(not(windows))]
+        {
+            let marker_str = marker.to_string_lossy();
+            let out_str = out_path.to_string_lossy();
+            let marker_quoted = format!("'{}'", marker_str.replace('\'', "'\\''"));
+            let out_quoted = format!("'{}'", out_str.replace('\'', "'\\''"));
+            let script = format!("#!/bin/sh\ntouch {marker_quoted}\ncat {out_quoted}\nexit 0\n");
+            let path = dir.join("mcporter");
+            std::fs::write(&path, script).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&path, perms).unwrap();
+            }
+            path
+        }
+        #[cfg(windows)]
+        {
+            let script = format!(
+                "@echo off\r\ntype nul > \"{}\"\r\ntype \"{}\"\r\nexit /b 0\r\n",
+                marker.to_string_lossy(),
+                out_path.to_string_lossy()
+            );
+            let path = dir.join("mcporter.cmd");
+            std::fs::write(&path, script).unwrap();
+            path
+        }
     }
 }
