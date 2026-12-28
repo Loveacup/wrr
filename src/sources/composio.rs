@@ -320,6 +320,7 @@ impl ComposioClient {
             .send()
             .await
             .with_context(|| format!("Composio GET {} failed", url))?;
+        crate::quota_ledger::capture_composio_headers(resp.headers());
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         let val = serde_json::from_str::<Value>(&text)
@@ -797,6 +798,7 @@ impl ComposioClient {
                 .send()
                 .await
                 .with_context(|| format!("Composio execute {} HTTP failed", tool_slug))?;
+            crate::quota_ledger::capture_composio_headers(resp.headers());
             let status = resp.status().as_u16();
             let raw_text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&raw_text)

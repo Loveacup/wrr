@@ -780,6 +780,22 @@ impl SecretStore {
         self.get_op_ref_for_names(&names).await.ok()
     }
 
+    /// Optional TikHub API key used only for the $0 account balance probe.
+    pub async fn get_tikhub_api_key(&self) -> Option<String> {
+        let names = ["TIKHUB_API_KEY"];
+        if let Some(k) = self.get_env_or_sops(&names).await {
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        self.get_op_ref_for_names(&names)
+            .await
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
     pub async fn get_tavily_api_key(&self) -> Option<String> {
         let names = ["TAVILY_API_KEY"];
         if let Some(k) = self.get_env_or_sops(&names).await {

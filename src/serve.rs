@@ -433,7 +433,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                     Ok(view) => {
                         let ch_state = state.channels.snapshot();
                         let profile = state.engine.effective_profile();
-                        let cache_dir = crate::profile::resolved_cache_dir();
+                        let cache_dir =
+                            crate::profile::resolved_quota_cache_dir_for_profile(&profile);
                         let report = build_status_report(
                             &ch_state,
                             &state.state_dir,

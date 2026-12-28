@@ -194,6 +194,9 @@ async fn doctor_with_hub_and_profile(
     hub: RemoteHubClient,
     active_profile: crate::profile::ProfileConfig,
 ) -> Result<DoctorReport> {
+    if live {
+        let _ = crate::quota_ledger::refresh_quotas_for_profile(&active_profile, &secrets).await;
+    }
     // Collect local capabilities independently, even when the primary route is remote.
     let remote_hub = RemoteHubClient::disabled(secrets.clone());
     let client = reqwest::Client::builder()

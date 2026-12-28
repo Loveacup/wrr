@@ -159,6 +159,9 @@ enum Commands {
         /// View detail level: summary|full
         #[arg(long, default_value = "full")]
         view: String,
+        /// Explicitly refresh local quota cache via $0 official probes (TTL/cooldown gated)
+        #[arg(long)]
+        refresh_quotas: bool,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
@@ -587,16 +590,20 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Commands::Status { group, view, json } => {
+        Commands::Status { group, view, refresh_quotas, json } => {
             let view_mode = StatusView::from_str_opt(Some(&view))?;
             let channels = ChannelsManager::from_env_and_profile();
             let ch_state = channels.snapshot();
             let profile = load_profile();
             let secrets = SecretStore::new();
+            if refresh_quotas {
+                let _ = wrr::quota_ledger::refresh_quotas_for_profile(&profile, &secrets).await;
+            }
+            let quota_cache_dir = wrr::profile::resolved_quota_cache_dir_for_profile(&profile);
             let report = build_status_report(
                 &ch_state,
                 &resolved_state_dir(),
-                &resolved_cache_dir(),
+                &quota_cache_dir,
                 &profile,
                 &secrets,
                 group.as_deref(),

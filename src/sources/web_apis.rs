@@ -183,6 +183,7 @@ impl SourceAdapter for TavilyAdapter {
             return Err(anyhow!("Tavily HTTP {}", status));
         }
         let body: Value = resp.json().await.context("invalid JSON from Tavily")?;
+        crate::quota_ledger::capture_tavily_usage_body(&body);
         Ok(Self::parse_response(&body, max_results))
     }
 }
@@ -320,6 +321,7 @@ impl SourceAdapter for BraveAdapter {
             .send()
             .await
             .context("Brave Search HTTP request failed")?;
+        crate::quota_ledger::capture_brave_headers(resp.headers());
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();

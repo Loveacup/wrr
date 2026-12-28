@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod feedback;
 pub mod health_ledger;
 pub mod profile;
+pub mod quota_ledger;
 pub mod provider;
 pub mod remote;
 pub mod secrets;

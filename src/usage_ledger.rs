@@ -1541,12 +1541,24 @@ pub fn record_remote_attempts_with_metadata(
             counts[i] = counts[i].saturating_add(1);
         }
     }
+    // Legacy/remote responses that carry evidence for a source but omit attempts (or report 0)
+    // still represent one real executed source: preserve 1 attempt / 1 row per evidenced source.
+    // Explicit non-zero attempts were already preserved above and are never overwritten.
+    for count in &mut counts {
+        if *count == 0 {
+            *count = 1;
+        }
+    }
 
     let mut micros = vec![0u64; n];
     let mut explicit_idx: Vec<bool> = vec![false; n];
     let mut explicit_sum = 0u64;
+    let mut free_explicit_sum = 0u64;
     for i in 0..n {
         if !paid[i] {
+            if let Some(m) = entries[i].2.cost_micros {
+                free_explicit_sum = free_explicit_sum.saturating_add(m);
+            }
             continue;
         }
         if let Some(m) = entries[i].2.cost_micros {
@@ -1560,12 +1572,16 @@ pub fn record_remote_attempts_with_metadata(
     } else {
         0
     };
-    // Explicit per-source amounts are authoritative and never trimmed or inflated. The
-    // response total is still conserved when it exceeds the explicit sum.
+    // Explicit per-source amounts are authoritative and never trimmed or inflated. A remote
+    // positive amount attributed to a source treated as free locally is never swallowed nor
+    // attributed to that free source (or inflated onto another paid source): it becomes its own
+    // non-executed unattributed remote cost, conserving the reported total.
     let total_micros = reported_micros.max(explicit_sum);
-    let mut unattributed_micros = 0u64;
-    if paid.iter().any(|p| *p) {
-        let mut remainder = total_micros.saturating_sub(explicit_sum);
+    let unattributed_micros = if paid.iter().any(|p| *p) {
+        let free_capacity = total_micros.saturating_sub(explicit_sum);
+        let free_unattributed = free_explicit_sum.min(free_capacity);
+        let paid_pool_micros = total_micros.saturating_sub(free_unattributed);
+        let mut remainder = paid_pool_micros.saturating_sub(explicit_sum);
         if remainder > 0 {
             let unassigned: Vec<(usize, u64)> = (0..n)
                 .filter(|i| paid[*i] && !explicit_idx[*i] && counts[*i] > 0)
@@ -1576,12 +1592,11 @@ pub fn record_remote_attempts_with_metadata(
                 remainder = 0;
             }
         }
-        unattributed_micros = remainder;
+        free_unattributed.saturating_add(remainder)
     } else {
-        for value in &mut micros {
-            *value = 0;
-        }
-    }
+        micros.fill(0);
+        reported_micros.max(free_explicit_sum)
+    };
 
     if let Some(tracker) = current_attempt_tracker() {
         for (i, (source, _, _)) in entries.iter().enumerate() {

@@ -94,6 +94,26 @@ pub struct QuotaBucketStatus {
     pub cooldown_until: Option<String>,
     pub attempts_24h: u64,
     pub remaining: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_credit_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_pool: Option<crate::quota_ledger::MonidFreePool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +593,16 @@ pub fn build_status_report(
             cooldown_until: None,
             attempts_24h: 0,
             remaining: "unknown".to_string(),
+            limit: None,
+            balance_usd: None,
+            held_usd: None,
+            free_credit_usd: None,
+            credits_used: None,
+            reset_at: None,
+            source_kind: None,
+            fetched_at: None,
+            stale: false,
+            free_pool: None,
         });
         qb.attempts_24h = qb.attempts_24h.saturating_add(rolling.attempts);
         if matches!(state, "quota_exhausted" | "cooldown_429") {
@@ -793,6 +823,18 @@ pub fn build_status_report(
 
     let stale = channels_state.last_reload_error.is_some() || any_freshness_stale;
     let is_full = view == StatusView::Full;
+    if is_full {
+        let quota_cache_dir = if let Some(explicit) = profile.cache_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut p = profile.clone();
+            p.cache_dir = Some(explicit.to_string());
+            crate::quota_ledger::quota_cache_dir_for_profile(&p)
+        } else if profile.is_isolated() && !crate::profile::is_test_harness() {
+            crate::quota_ledger::quota_cache_dir_for_profile(profile)
+        } else {
+            cache_dir.to_path_buf()
+        };
+        merge_quota_cache_into_status(&mut quotas, profile, &quota_cache_dir);
+    }
     let (usage_summary, cost_summary) = crate::usage_ledger::summarize_usage_ledger(state_dir);
 
     StatusReport {
@@ -813,6 +855,113 @@ pub fn build_status_report(
         topology: is_full.then_some(topology),
         usage_summary,
         cost_summary,
+    }
+}
+
+fn format_quota_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "unknown".to_string();
+    }
+    let v = value.max(0.0);
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{:.4}", v);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn merge_quota_cache_into_status(
+    quotas: &mut BTreeMap<String, QuotaBucketStatus>,
+    profile: &ProfileConfig,
+    cache_dir: &std::path::Path,
+) {
+    if let Some(exa) = quotas.get_mut("exa") {
+        if exa.source_kind.is_none() {
+            exa.source_kind = Some(crate::quota_ledger::SOURCE_DASHBOARD_ONLY.to_string());
+        }
+    }
+    let cache = crate::quota_ledger::load_quota_cache(cache_dir);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for (key, entry) in cache.entries {
+        let targets: Vec<String> = match key.as_str() {
+            "monid" => vec![
+                "monid".to_string(),
+                "monid_sft".to_string(),
+                "monid_tinyfish".to_string(),
+            ],
+            other => vec![other.to_string()],
+        };
+        let suppressed = profile.is_isolated()
+            && crate::quota_ledger::PERSONAL_WALLET_PROVIDERS.contains(&key.as_str());
+        for target in targets {
+            let qb = quotas.entry(target).or_insert_with(|| QuotaBucketStatus {
+                state: "ok".to_string(),
+                cooldown_until: None,
+                attempts_24h: 0,
+                remaining: "unknown".to_string(),
+                limit: None,
+                balance_usd: None,
+                held_usd: None,
+                free_credit_usd: None,
+                credits_used: None,
+                reset_at: None,
+                source_kind: None,
+                fetched_at: None,
+                stale: false,
+                free_pool: None,
+            });
+            if suppressed {
+                qb.remaining = "unknown".to_string();
+                qb.limit = None;
+                qb.balance_usd = None;
+                qb.held_usd = None;
+                qb.free_credit_usd = None;
+                qb.credits_used = None;
+                qb.reset_at = None;
+                qb.free_pool = None;
+                qb.source_kind = Some(crate::quota_ledger::SOURCE_ISOLATED_SUPPRESSED.to_string());
+                qb.fetched_at = None;
+                qb.stale = false;
+                continue;
+            }
+            if let Some(v) = entry.remaining {
+                qb.remaining = format_quota_number(v);
+            }
+            if let Some(v) = entry.limit {
+                qb.limit = Some(format_quota_number(v));
+            }
+            if entry.balance_usd.is_some() {
+                qb.balance_usd = entry.balance_usd;
+            }
+            if entry.held_usd.is_some() {
+                qb.held_usd = entry.held_usd;
+            }
+            if entry.free_credit_usd.is_some() {
+                qb.free_credit_usd = entry.free_credit_usd;
+            }
+            if entry.credits_used.is_some() {
+                qb.credits_used = entry.credits_used;
+            }
+            if entry
+                .reset_at
+                .as_deref()
+                .is_some_and(|r| chrono::DateTime::parse_from_rfc3339(r).is_ok())
+            {
+                qb.reset_at = entry.reset_at.clone();
+            }
+            if crate::quota_ledger::ALLOWED_SOURCE_KINDS.contains(&entry.source_kind.as_str()) {
+                qb.source_kind = Some(entry.source_kind.clone());
+            }
+            if chrono::DateTime::parse_from_rfc3339(&entry.fetched_at).is_ok() {
+                qb.fetched_at = Some(entry.fetched_at.clone());
+            }
+            qb.free_pool = entry.free_pool.clone();
+            qb.stale = crate::quota_ledger::entry_is_stale(&entry, now_unix);
+        }
     }
 }
 

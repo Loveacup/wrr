@@ -96,7 +96,9 @@ impl AcademicAdapter {
                 req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key));
             }
         }
-        Ok(req.send().await?)
+        let resp = req.send().await?;
+        crate::quota_ledger::capture_openalex_headers(resp.headers());
+        Ok(resp)
     }
 
     pub fn detect_doi(text: &str) -> Option<String> {

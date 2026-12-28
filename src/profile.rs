@@ -829,6 +829,26 @@ pub fn resolved_cache_dir() -> PathBuf {
     default_platform_cache_dir()
 }
 
+/// Quota cache directory resolution. Isolated profiles must never fall back to the personal
+/// platform cache (`~/.cache/wrr`); they use their own configured cache_dir / WRR_CACHE_DIR,
+/// or an isolated state-dir subfolder when neither is configured.
+pub fn resolved_quota_cache_dir_for_profile(profile: &ProfileConfig) -> PathBuf {
+    let profile_cache = clean_opt(profile.cache_dir.clone());
+    if let Some(p) = profile_cache.as_deref() {
+        return expand_tilde(p);
+    }
+    if is_test_harness() {
+        return resolved_cache_dir();
+    }
+    if profile.is_isolated() {
+        if let Some(v) = non_empty_env("WRR_CACHE_DIR") {
+            return expand_tilde(&v);
+        }
+        return resolved_state_dir().join("quota-cache");
+    }
+    resolved_cache_dir()
+}
+
 fn push_unique_url(out: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim().trim_end_matches('/');
     if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
