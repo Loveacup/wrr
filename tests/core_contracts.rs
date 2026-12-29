@@ -2924,9 +2924,20 @@ async fn test_v023_three_stage_open_waterfall_and_firecrawl_credit_guard() {
     assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
     assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
 
+    // Default paid lock: without explicit --allow-paid-extract no paid stage runs.
+    let locked_err = registry
+        .open_locator(&format!("{}/js-shell", base), None)
+        .await;
+    assert!(locked_err.is_err(), "default paid lock must block Exa/Firecrawl");
+    assert_eq!(exa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(firecrawl_calls.load(Ordering::SeqCst), 0);
+
     // Stage 2 success (HTTP < 180 chars, Exa /contents >= 180 chars): Exa called once, Firecrawl NOT called!
     let r2 = registry
-        .open_locator(&format!("{}/js-shell", base), None)
+        .open_locator_with_options(
+            &format!("{}/js-shell", base),
+            wrr::types::OpenOptions { allow_paid_extract: true, ..Default::default() },
+        )
         .await
         .unwrap();
     assert_eq!(r2.source, "exa_contents");
@@ -2935,7 +2946,10 @@ async fn test_v023_three_stage_open_waterfall_and_firecrawl_credit_guard() {
 
     // Stage 1 fallback preservation (HTTP 180..239 chars, Exa fails): returns http_fetch WITHOUT burning Firecrawl!
     let r_med = registry
-        .open_locator(&format!("{}/medium", base), None)
+        .open_locator_with_options(
+            &format!("{}/medium", base),
+            wrr::types::OpenOptions { allow_paid_extract: true, ..Default::default() },
+        )
         .await
         .unwrap();
     assert_eq!(r_med.source, "http_fetch");
@@ -2944,7 +2958,10 @@ async fn test_v023_three_stage_open_waterfall_and_firecrawl_credit_guard() {
 
     // Stage 3 fallback (HTTP < 180 chars AND Exa fails): Firecrawl called once and succeeds!
     let r3 = registry
-        .open_locator(&format!("{}/js-blocked", base), None)
+        .open_locator_with_options(
+            &format!("{}/js-blocked", base),
+            wrr::types::OpenOptions { allow_paid_extract: true, ..Default::default() },
+        )
         .await
         .unwrap();
     assert_eq!(r3.source, "composio:firecrawl");

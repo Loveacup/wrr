@@ -449,7 +449,8 @@ impl SourceAdapter for BochaAdapter {
         let payload = json!({
             "query": query,
             "count": max_results.clamp(1, 10),
-            "summary": true
+            "summary": true,
+            "freshness": "noLimit"
         });
         let permit = crate::usage_ledger::reserve_current_paid_call("bocha", None)?;
         let request = self

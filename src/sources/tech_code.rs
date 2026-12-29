@@ -663,6 +663,13 @@ pub fn parse_package_spec(input: &str) -> Option<PackageSpec> {
             return package_from_prefix("go", &segs.join("/"));
         }
     }
+    static SPACE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let space_re = SPACE_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(crate|crates|cargo|pypi|npm|go|golang|maven|nuget)\s+(\S+)\s*$").unwrap()
+    });
+    if let Some(caps) = space_re.captures(trimmed) {
+        return package_from_prefix(&caps[1], &caps[2]);
+    }
     static PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let re = PREFIX_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:^|\s)(crate|crates|cargo|pypi|npm|go|golang|maven|nuget):([A-Za-z0-9_.\-/@:+]+)").unwrap()
@@ -680,12 +687,63 @@ fn vuln_id_re() -> &'static Regex {
     })
 }
 
+fn looks_like_explicit_osv_request(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("osv:") || low.starts_with("osv://") {
+        return true;
+    }
+    for prefix in ["cve-", "ghsa-", "rustsec-", "pysec-", "osv-", "zdi-", "jlsec-"] {
+        if low.starts_with(prefix) {
+            return true;
+        }
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next().unwrap_or("").to_ascii_lowercase();
+    let first_trim = first.trim_end_matches(':');
+    if matches!(
+        first_trim,
+        "crate" | "crates" | "cargo" | "pypi" | "npm" | "go" | "golang" | "maven" | "nuget"
+    ) {
+        // Explicit ecosystem syntax (with colon or whitespace) must parse or error honestly.
+        return first.contains(':') || parts.next().is_some();
+    }
+    if trimmed.contains(':') && !trimmed.contains("://") {
+        return true;
+    }
+    false
+}
+
 pub fn extract_vuln_id(input: &str) -> Option<String> {
-    vuln_id_re().find(input).map(|m| m.as_str().to_ascii_uppercase())
+    vuln_id_re().find(input).map(|m| {
+        let raw = m.as_str();
+        match raw.split_once('-') {
+            Some((prefix, rest)) => format!("{}-{}", prefix.to_ascii_uppercase(), rest),
+            None => raw.to_ascii_uppercase(),
+        }
+    })
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+fn sanitize_error_reason(msg: &str) -> String {
+    let single = msg.replace('\n', " ").replace('\r', " ");
+    truncate_chars(single.trim(), 240)
+}
+
+fn is_no_results_sentinel(text: &str) -> bool {
+    let t = text.trim().trim_matches('"').trim();
+    let low = t.to_ascii_lowercase();
+    t.eq_ignore_ascii_case("No results found for your query.")
+        || low == "no results found for your query"
+        || low == "no results found"
+        || low.starts_with("no results found for your query.")
+        || low.starts_with("no results found for your query")
 }
 
 pub struct DeepWikiAdapter {
@@ -723,15 +781,18 @@ impl DeepWikiAdapter {
 
     async fn call(&self, tool: &str, arguments: Value) -> Result<String> {
         let client = self.client.as_ref().map_err(|e| anyhow!("no_redirect_client_build_failed: {e}"))?;
-        streamable_http_mcp_call(
+        let fut = streamable_http_mcp_call(
             client,
             &self.endpoint,
             "deepwiki",
             tool,
             arguments,
             MAX_MCP_RESPONSE_BYTES,
-        )
-        .await
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(18), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow!("deepwiki mcp timed out after 18s")),
+        }
     }
 
     pub async fn ask_wiki_question(&self, repo: &str, question: &str) -> Result<String> {
@@ -808,6 +869,9 @@ impl SourceAdapter for DeepWikiAdapter {
         }
         let repo_name = format!("{owner}/{repo}");
         let text = self.ask_wiki_question(&repo_name, query).await?;
+        if is_no_results_sentinel(&text) {
+            return Ok(Vec::new());
+        }
         Ok(vec![self.evidence_from_text(
             &repo_name,
             "ask_wiki_question",
@@ -888,26 +952,38 @@ impl GrepAppAdapter {
 
     async fn call_search(&self, query: &str) -> Result<String> {
         let client = self.client.as_ref().map_err(|e| anyhow!("no_redirect_client_build_failed: {e}"))?;
-        streamable_http_mcp_call(
+        let fut = streamable_http_mcp_call(
             client,
             &self.endpoint,
             "grep_app",
             "searchGitHub",
             json!({ "query": query }),
             MAX_MCP_RESPONSE_BYTES,
-        )
-        .await
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(18), fut).await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow!("grep_app mcp timed out after 18s")),
+        }
     }
 
     fn items_from_text(&self, query: &str, text: &str, max_results: usize) -> Vec<EvidenceItem> {
         let cap = max_results.max(1);
+        if is_no_results_sentinel(text) {
+            return Vec::new();
+        }
         let locator = format!("https://grep.app/search?q={}", url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>());
         if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
-            if let Some(hits) = val
-                .pointer("/hits/hits")
-                .or_else(|| val.get("hits"))
-                .and_then(|v| v.as_array())
-            {
+            if val.pointer("/hits/total").and_then(|v| v.as_u64()) == Some(0) {
+                return Vec::new();
+            }
+            if let Some(hits_val) = val.pointer("/hits/hits").or_else(|| val.get("hits")) {
+                let Some(hits) = hits_val.as_array() else {
+                    // Structured zero-hit envelopes (e.g. {"hits":{"total":0}}) are empty.
+                    return Vec::new();
+                };
+                if hits.is_empty() {
+                    return Vec::new();
+                }
                 let mut out = Vec::new();
                 for hit in hits.iter().take(cap) {
                     let repo = hit
@@ -961,9 +1037,7 @@ impl GrepAppAdapter {
                     });
                     out.push(item);
                 }
-                if !out.is_empty() {
-                    return out;
-                }
+                return out;
             }
         }
         let mut item = EvidenceItem::new(
@@ -1394,16 +1468,28 @@ impl DepsDevAdapter {
         Ok(val)
     }
 
-    async fn package_bundle(&self, spec: &PackageSpec) -> Result<(String, Value, Option<Value>, Option<Value>)> {
+    async fn package_bundle(
+        &self,
+        spec: &PackageSpec,
+    ) -> Result<(String, Value, Option<Value>, Option<Value>, Option<String>, Option<String>)> {
         let package_val = self.fetch_package_value(spec).await?;
         let version = select_package_version(spec, &package_val)?;
         let details = self.fetch_version_details(spec, &version).await;
         let deps = self.fetch_dependencies(spec, &version).await;
         match (details, deps) {
             (Err(details_err), Err(deps_err)) => Err(anyhow!(
-                "deps_dev package enrichment unavailable: version details failed ({details_err}); dependency graph failed ({deps_err})"
+                "deps_dev package enrichment unavailable: version details failed ({}); dependency graph failed ({})",
+                sanitize_error_reason(&details_err.to_string()),
+                sanitize_error_reason(&deps_err.to_string())
             )),
-            (details, deps) => Ok((version, package_val, details.ok(), deps.ok())),
+            (details, deps) => Ok((
+                version,
+                package_val,
+                details.as_ref().ok().cloned(),
+                deps.as_ref().ok().cloned(),
+                details.err().map(|e| sanitize_error_reason(&e.to_string())),
+                deps.err().map(|e| sanitize_error_reason(&e.to_string())),
+            )),
         }
     }
 
@@ -1414,7 +1500,65 @@ impl DepsDevAdapter {
         package_val: &Value,
         details: Option<&Value>,
         deps: Option<&Value>,
+        details_error: Option<&str>,
+        dependencies_error: Option<&str>,
     ) -> EvidenceItem {
+        let versions = package_val
+            .get("versions")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let versions_total = versions.len();
+        let mut version_entries: Vec<(String, String, bool, bool)> = Vec::new();
+        let mut published_at: Option<String> = None;
+        let mut is_default = false;
+        let mut is_deprecated = false;
+        let mut deprecated_reason = String::new();
+        for entry in versions {
+            let Some(vk) = entry.get("versionKey") else { continue };
+            let Some(v) = vk.get("version").and_then(|v| v.as_str()) else { continue };
+            let p = entry.get("publishedAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let default = entry.get("isDefault").and_then(|v| v.as_bool()) == Some(true);
+            let deprecated = entry.get("isDeprecated").and_then(|v| v.as_bool()) == Some(true);
+            if v == version {
+                if published_at.is_none() && !p.is_empty() {
+                    published_at = Some(p.clone());
+                }
+                is_default = default;
+                is_deprecated = deprecated;
+                deprecated_reason = entry
+                    .get("deprecatedReason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            version_entries.push((v.to_string(), p, default, deprecated));
+        }
+        if let Some(d) = details {
+            if let Some(p) = d.get("publishedAt").and_then(|v| v.as_str()) {
+                if !p.is_empty() {
+                    published_at = Some(p.to_string());
+                }
+            }
+            if let Some(b) = d.get("isDefault").and_then(|v| v.as_bool()) {
+                is_default = b;
+            }
+            if let Some(b) = d.get("isDeprecated").and_then(|v| v.as_bool()) {
+                is_deprecated = b;
+            }
+            if let Some(r) = d.get("deprecatedReason").and_then(|v| v.as_str()) {
+                if !r.is_empty() {
+                    deprecated_reason = r.to_string();
+                }
+            }
+        }
+        version_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let recent_versions: Vec<String> = version_entries
+            .iter()
+            .filter(|(v, _, _, _)| v != version)
+            .take(5)
+            .map(|(v, _, _, _)| v.clone())
+            .collect();
         let licenses = details
             .and_then(|v| v.get("licenses"))
             .and_then(|v| v.as_array())
@@ -1446,9 +1590,48 @@ impl DepsDevAdapter {
             }
         }
         let dependencies_known = deps.is_some();
-        let dependencies = deps
-            .map(summarize_dependencies)
+        let dependencies = deps.map(summarize_dependencies).unwrap_or_default();
+        let slsa: Vec<Value> = details
+            .and_then(|d| d.get("slsaProvenances"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| {
+                        json!({
+                            "source_repository": p.get("sourceRepository").and_then(|v| v.as_str()).unwrap_or(""),
+                            "commit": p.get("commit").and_then(|v| v.as_str()).unwrap_or(""),
+                            "verified": p.get("verified").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "url": p.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
+        let provenance_status = if slsa.is_empty() {
+            "unknown"
+        } else if slsa.iter().any(|p| p.get("verified").and_then(|v| v.as_bool()) == Some(true)) {
+            "verified"
+        } else {
+            "unverified"
+        };
+        let source_repo = details
+            .and_then(|d| d.get("links"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find(|l| l.get("label").and_then(|v| v.as_str()) == Some("SOURCE_REPO"))
+            })
+            .and_then(|l| l.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let scorecard = details.and_then(|d| d.get("scorecard")).cloned().unwrap_or(Value::Null);
+        let scorecard_score = scorecard.get("overallScore").and_then(|v| v.as_f64());
+        let scorecard_status = if scorecard.is_null() {
+            "not_included"
+        } else if scorecard_score.is_some() {
+            "reported"
+        } else {
+            "unknown"
+        };
         let advisories_label = if !advisories_known {
             "unknown".to_string()
         } else if advisories.is_empty() {
@@ -1463,15 +1646,24 @@ impl DepsDevAdapter {
         };
         let locator = format!("deps_dev:{}/{}", spec.system, spec.package);
         let mut content = format!(
-            "# deps.dev {}:{} @ {}\nLicenses: {}\nAdvisories: {}\nDirect dependencies: {}\n",
+            "# deps.dev {}:{} @ {}\nPublished: {}\nLicenses: {}\nAdvisories: {}\nDirect dependencies: {}\nProvenance/SLSA: {} ({})\nScorecard: {}\nVersions total: {}\nRecent versions: {}\n",
             spec.system,
             spec.package,
             version,
+            published_at.as_deref().unwrap_or("unknown"),
             if licenses.is_empty() { "unknown".to_string() } else { licenses.join(", ") },
             advisories_label,
-            dependencies_label
+            dependencies_label,
+            provenance_status,
+            if source_repo.is_empty() { "unknown".to_string() } else { source_repo.to_string() },
+            match scorecard_score { Some(s) => format!("{s}"), None => scorecard_status.to_string() },
+            versions_total,
+            if recent_versions.is_empty() { "none".to_string() } else { recent_versions.join(", ") },
         );
-        if !dependencies.is_empty() {
+        if advisories_known && !advisories.is_empty() {
+            content.push_str(&format!("Advisory IDs: {}\n", advisories.join(", ")));
+        }
+        if dependencies_known && !dependencies.is_empty() {
             content.push_str("Dependencies:\n");
             for dep in dependencies.iter().take(24) {
                 content.push_str("- ");
@@ -1479,15 +1671,14 @@ impl DepsDevAdapter {
                 content.push('\n');
             }
         }
-        content.push_str("\nPackage response:\n");
-        content.push_str(&serde_json::to_string_pretty(package_val).unwrap_or_default());
-        if let Some(details) = details {
-            content.push_str("\nVersion details:\n");
-            content.push_str(&serde_json::to_string_pretty(details).unwrap_or_default());
+        if let Some(err) = dependencies_error {
+            content.push_str(&format!("Dependencies note: {}\n", err));
         }
-        if let Some(deps) = deps {
-            content.push_str("\nDependency graph:\n");
-            content.push_str(&serde_json::to_string_pretty(deps).unwrap_or_default());
+        if let Some(err) = details_error {
+            content.push_str(&format!("Version details note: {}\n", err));
+        }
+        if is_deprecated {
+            content.push_str(&format!("Deprecated: {}\n", if deprecated_reason.is_empty() { "yes" } else { deprecated_reason.as_str() }));
         }
         let mut item = EvidenceItem::new(
             "deps_dev",
@@ -1498,20 +1689,37 @@ impl DepsDevAdapter {
             ReadDepth::PartialWindow,
         );
         item.source_family = format!("pkg:{}:{}", spec.system, spec.package.to_ascii_lowercase());
+        item.published_at = published_at.clone();
         item.excerpt = Some(content);
         item.metadata = json!({
             "provider": "deps_dev",
+            "package": spec.package,
+            "package_name": spec.package,
             "ecosystem": spec.system,
             "osv_ecosystem": spec.ecosystem,
-            "package": spec.package,
             "version": version,
+            "target_version": version,
+            "latest_version": version,
+            "is_default": is_default,
+            "is_deprecated": is_deprecated,
+            "deprecated_reason": deprecated_reason,
+            "published_at": published_at,
             "licenses": licenses,
             "advisory_ids": if advisories_known { json!(advisories) } else { Value::Null },
-            "dependencies": if dependencies_known { json!(dependencies) } else { Value::Null },
             "advisories_status": if !advisories_known { "unknown" } else if advisories.is_empty() { "none" } else { "reported" },
+            "dependencies": if dependencies_known { json!(dependencies) } else { Value::Null },
             "dependencies_status": if dependencies_known { "reported" } else { "unknown" },
+            "dependencies_error": dependencies_error,
+            "details_error": details_error,
             "version_details": details.is_some(),
             "dependency_graph": deps.is_some(),
+            "provenance_status": provenance_status,
+            "slsa_provenances": slsa,
+            "source_repository": source_repo,
+            "scorecard": scorecard,
+            "scorecard_status": scorecard_status,
+            "versions_total": versions_total,
+            "recent_versions": recent_versions,
             "endpoint": self.base,
         });
         item
@@ -1522,10 +1730,20 @@ impl DepsDevAdapter {
         let score = val
             .pointer("/scorecard/overallScore")
             .and_then(|v| v.as_f64());
+        let score_date = val
+            .pointer("/scorecard/scorecardDate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let checks = val
+            .pointer("/scorecard/checks")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
         let content = format!(
-            "# deps.dev project github.com/{owner}/{repo}\nScorecard: {:?}\n{}",
-            score,
-            serde_json::to_string_pretty(val).unwrap_or_default()
+            "# deps.dev project github.com/{owner}/{repo}\nScorecard: {}\nScorecard date: {}\nChecks: {}\n",
+            match score { Some(s) => format!("{s}"), None => "unknown".to_string() },
+            if score_date.is_empty() { "unknown" } else { score_date },
+            checks
         );
         let mut item = EvidenceItem::new(
             "deps_dev",
@@ -1541,6 +1759,9 @@ impl DepsDevAdapter {
             "provider": "deps_dev",
             "project": format!("github.com/{owner}/{repo}"),
             "scorecard": score,
+            "scorecard_date": score_date,
+            "scorecard_checks": checks,
+            "scorecard_status": if score.is_some() { "reported" } else { "unknown" },
             "endpoint": self.base,
         });
         item
@@ -1588,13 +1809,16 @@ impl SourceAdapter for DepsDevAdapter {
             return Ok(Vec::new());
         }
         if let Some(spec) = parse_package_spec(query) {
-            let (version, package_val, details, deps) = self.package_bundle(&spec).await?;
+            let (version, package_val, details, deps, details_error, dependencies_error) =
+                self.package_bundle(&spec).await?;
             return Ok(vec![self.package_item(
                 &spec,
                 &version,
                 &package_val,
                 details.as_ref(),
                 deps.as_ref(),
+                details_error.as_deref(),
+                dependencies_error.as_deref(),
             )]);
         }
         let Some((owner, repo)) = parse_owner_repo(query) else {
@@ -1614,13 +1838,16 @@ impl SourceAdapter for DepsDevAdapter {
         };
         match kind {
             ResultKind::Package(spec) => {
-                let (version, package_val, details, deps) = self.package_bundle(&spec).await?;
+                let (version, package_val, details, deps, details_error, dependencies_error) =
+                    self.package_bundle(&spec).await?;
                 let item = self.package_item(
                     &spec,
                     &version,
                     &package_val,
                     details.as_ref(),
                     deps.as_ref(),
+                    details_error.as_deref(),
+                    dependencies_error.as_deref(),
                 );
                 self.item_to_open(item, line_range)
             }
@@ -1680,8 +1907,20 @@ impl OsvAdapter {
     }
 
     pub fn is_osv_locator(locator: &str) -> bool {
-        let low = locator.trim().to_ascii_lowercase();
-        low.starts_with("osv:") || low.starts_with("osv://")
+        let trimmed = locator.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("osv:") || low.starts_with("osv://") {
+            return true;
+        }
+        // Bare native vulnerability IDs (GHSA-f82v-jwr5-mffw, CVE-..., RUSTSEC-..., PYSEC-...)
+        // route directly to OSV without requiring the osv: prefix.
+        if trimmed.chars().any(|c| c.is_whitespace() || c == '/' || c == '\\') {
+            return false;
+        }
+        if let Some(m) = vuln_id_re().find(trimmed) {
+            return m.start() == 0 && m.end() == trimmed.len();
+        }
+        false
     }
 
     async fn fetch_vuln(&self, id: &str) -> Result<Value> {
@@ -1807,6 +2046,11 @@ impl SourceAdapter for OsvAdapter {
             return Ok(vec![self.vuln_item(&val, query)]);
         }
         let Some(spec) = parse_package_spec(query) else {
+            if looks_like_explicit_osv_request(query) {
+                return Err(anyhow!(
+                    "osv query is not a valid vulnerability ID or package spec; use <ID> or <ecosystem>:<package> (for example npm:@scope/pkg)"
+                ));
+            }
             return Ok(Vec::new());
         };
         let val = self.query_package(&spec).await?;

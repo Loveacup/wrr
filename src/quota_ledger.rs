@@ -17,7 +17,7 @@ use crate::profile::{
 use crate::secrets::SecretStore;
 use crate::session::{acquire_file_lock, atomic_write_bytes_mode_0600};
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -212,6 +212,19 @@ fn validate_cache(mut cache: QuotaCache) -> Result<QuotaCache> {
     if cache.schema_version != QUOTA_CACHE_SCHEMA_VERSION {
         return Err(anyhow!("unsupported_quota_cache_schema"));
     }
+    // Legacy/passive relative reset_at values for brave/composio/openalex are anchored to
+    // fetched_at and converted to UTC before validation.
+    for entry in cache.entries.values_mut() {
+        if let Some(raw_reset) = entry.reset_at.clone() {
+            if DateTime::parse_from_rfc3339(&raw_reset).is_err()
+                && matches!(entry.provider.as_str(), "brave" | "composio" | "openalex")
+            {
+                if let Some(norm) = normalize_reset_at_with_anchor(&raw_reset, &entry.fetched_at) {
+                    entry.reset_at = Some(norm);
+                }
+            }
+        }
+    }
     cache.entries.retain(|key, entry| {
         is_safe_provider_id(key) && entry.provider == *key && validate_entry(entry)
     });
@@ -296,27 +309,93 @@ fn rfc3339_from_unix(unix: u64) -> String {
     dt.to_rfc3339()
 }
 
-fn normalize_reset_value(raw: &str) -> Option<String> {
+fn parse_relative_reset_secs(raw: &str) -> Option<i64> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    // Composite forms such as 1m30s / 500ms / 30s / plain seconds.
+    let bytes = t.as_bytes();
+    let mut idx = 0usize;
+    let mut total: f64 = 0.0;
+    let mut parsed_any = false;
+    while idx < bytes.len() {
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let num: f64 = t[start..idx].parse().ok()?;
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let unit = &t[unit_start..idx];
+        let mult = match unit {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "ms" => 0.001,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            _ => return None,
+        };
+        total += num * mult;
+        parsed_any = true;
+    }
+    if !parsed_any || !total.is_finite() || total < 0.0 {
+        return None;
+    }
+    Some(total.ceil() as i64)
+}
+
+fn rfc3339_utc_from_unix(unix: i64) -> String {
+    Utc.timestamp_opt(unix, 0)
+        .single()
+        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap())
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Normalizes a reset value against an explicit anchor (fetched_at). Relative values
+/// (`30`, `30s`, `1m30s`) are added to the anchor; epoch values (seconds/milliseconds) are
+/// interpreted as absolute UTC; RFC3339 values are converted to UTC.
+pub fn normalize_reset_at_with_anchor(raw: &str, anchor_rfc3339: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
         return None;
     }
     if t.contains(',') {
-        // Multi-window headers are accepted conservatively using the first (smallest) window.
-        return t.split(',').find_map(normalize_reset_value);
+        return t.split(',').find_map(|p| normalize_reset_at_with_anchor(p, anchor_rfc3339));
     }
-    if DateTime::parse_from_rfc3339(t).is_ok() {
-        return Some(t.to_string());
+    if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true));
     }
+    let anchor_unix = DateTime::parse_from_rfc3339(anchor_rfc3339)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| now_unix_secs() as i64);
     if t.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(mut n) = t.parse::<u64>() {
-            if n > 10_000_000_000 {
-                n /= 1000;
+        if let Ok(n) = t.parse::<u64>() {
+            if n >= 1_000_000_000 {
+                let secs = if n >= 10_000_000_000 { (n / 1000) as i64 } else { n as i64 };
+                return Some(rfc3339_utc_from_unix(secs));
             }
-            return Some(rfc3339_from_unix(n));
+            return Some(rfc3339_utc_from_unix(anchor_unix + n as i64));
         }
+        return None;
     }
-    None
+    let rel = parse_relative_reset_secs(t)?;
+    Some(rfc3339_utc_from_unix(anchor_unix + rel))
+}
+
+fn normalize_reset_value(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let anchor = rfc3339_from_unix(now_unix_secs());
+    normalize_reset_at_with_anchor(t, &anchor)
 }
 
 fn parse_header_f64(raw: &str) -> Option<f64> {

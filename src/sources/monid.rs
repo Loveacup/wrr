@@ -2324,6 +2324,11 @@ fn parse_tinyfish_fetch_response_for_endpoint(
         .unwrap_or(url)
         .to_string();
 
+    let wall_probe = format!("{}\n{}", title, content);
+    if let Some(ce) = crate::sources::web_extract::detect_verification_wall(&wall_probe, url, 200) {
+        return Err(ce.into());
+    }
+
     let published_at = first.and_then(|entry| {
         normalize_partial_timestamp(
             entry

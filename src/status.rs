@@ -15,7 +15,7 @@ use crate::secrets::SecretStore;
 use crate::sources::web_extract::webxtract_readiness;
 use crate::types::now_rfc3339;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +185,7 @@ pub fn sanitize_display_label(raw: &str) -> String {
     if t.is_empty() || t.len() > 64 {
         return REDACTED.to_string();
     }
+    let low_t = t.to_ascii_lowercase();
     if t.contains("://")
         || t.contains('\\')
         || t.contains("..")
@@ -194,6 +195,21 @@ pub fn sanitize_display_label(raw: &str) -> String {
         || t.contains('%')
         || t.starts_with('~')
         || t.starts_with('/')
+        || low_t.starts_with("sk-")
+        || low_t.starts_with("pk-")
+        || low_t.starts_with("ghp_")
+        || low_t.starts_with("gho_")
+        || low_t.starts_with("github_pat_")
+        || low_t.starts_with("xoxb-")
+        || low_t.starts_with("xoxp-")
+        || low_t.starts_with("akia")
+        || low_t.contains("bearer")
+        || low_t.contains("apikey")
+        || low_t.contains("api_key")
+        || low_t.contains("secret")
+        || low_t.contains("token")
+        || low_t.contains("password")
+        || low_t.starts_with("-----begin")
     {
         return REDACTED.to_string();
     }
@@ -218,7 +234,6 @@ pub fn sanitize_display_label(raw: &str) -> String {
         if !BUILTIN_COLON_ADAPTERS.contains(&adapter)
             || subtool.contains(':')
             || subtool.starts_with('/')
-            || subtool.starts_with(|c: char| c.is_ascii_digit())
         {
             false
         } else {
@@ -704,7 +719,7 @@ pub fn build_status_report(
     let mut failover_groups = 0usize;
     let mut degraded_groups = 0usize;
     let mut down_groups = 0usize;
-    for grp in filtered_groups {
+    for grp in &filtered_groups {
         let routing_str = match grp.routing {
             crate::channels::GroupRouting::Order => "order",
             crate::channels::GroupRouting::Parallel => "parallel",
@@ -742,7 +757,21 @@ pub fn build_status_report(
         });
     }
 
-    let providers_out: Vec<ProviderStatus> = provider_map.into_values().collect();
+    let allowed_provider_ids: Option<HashSet<String>> = filter_norm.as_ref().map(|_| {
+        filtered_groups
+            .iter()
+            .flat_map(|g| g.sorted_members().into_iter().map(|m| m.provider_id.clone()))
+            .collect::<HashSet<String>>()
+    });
+    let providers_out: Vec<ProviderStatus> = provider_map
+        .into_iter()
+        .filter(|(id, _)| {
+            allowed_provider_ids
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(id))
+        })
+        .map(|(_, v)| v)
+        .collect();
     let mut summary = StatusSummary {
         active_verified: 0,
         configured_untested: 0,

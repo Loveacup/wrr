@@ -53,10 +53,23 @@ impl std::fmt::Display for BreakerSkippedError {
 
 impl std::error::Error for BreakerSkippedError {}
 
+fn executed_sources_for_trace(
+    tracker: &crate::usage_ledger::AttemptTracker,
+    hop: usize,
+    selected: &[String],
+) -> Vec<String> {
+    let attempted = tracker.attempts_by_source_for_hop(hop);
+    selected
+        .iter()
+        .filter(|id| attempted.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 fn is_upstream_degradation_reason(reason: &str) -> bool {
     !matches!(
         reason,
-        "missing_config" | "optional_unconfigured" | "skipped:missing_config"
+        "missing_config" | "optional_unconfigured" | "skipped:missing_config" | "skipped:invalid_args"
     )
 }
 
@@ -1213,6 +1226,19 @@ impl ResearchEngine {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("source '{id}' timed out")));
             let result = result.map_err(crate::sources::web_extract::normalize_captcha_error);
+            if let Some(skipped) = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<crate::sources::InvocationSkipped>())
+            {
+                return Err(BreakerSkippedError {
+                    skip_marker: skipped.marker,
+                    blocked_key: id.to_string(),
+                    runtime: self.sources.runtime_snapshot(id),
+                    remaining_cooldown_ms: 0,
+                }
+                .into());
+            }
             let request_cost_after = crate::usage_ledger::current_request_source_metrics(&[id.to_string()])
                 .map(|(_, cost)| cost)
                 .unwrap_or(0.0);
@@ -2861,7 +2887,9 @@ impl ResearchEngine {
                     }
                     Err(e) => {
                         if let Some(skipped) = e.downcast_ref::<BreakerSkippedError>() {
-                            if skipped.skip_marker != "skipped:missing_config" {
+                            if skipped.skip_marker != "skipped:missing_config"
+                                && skipped.skip_marker != "skipped:invalid_args"
+                            {
                                 hop_upstream_failure = true;
                             }
                             let bridge_entry = bridge
@@ -3206,7 +3234,7 @@ impl ResearchEngine {
                     hop,
                     judge_backend: last_judge_backend.clone(),
                     planner_backend: last_planner_backend.clone(),
-                    selected_sources: selected_source_ids,
+                    selected_sources: executed_sources_for_trace(attempt_tracker.as_ref(), hop, &selected_source_ids),
                     dialect_queries,
                     raw_candidates: raw_candidates_count,
                     scout_leads_extracted,
@@ -3399,7 +3427,7 @@ impl ResearchEngine {
                     hop,
                     judge_backend: last_judge_backend.clone(),
                     planner_backend: last_planner_backend.clone(),
-                    selected_sources: selected_source_ids,
+                    selected_sources: executed_sources_for_trace(attempt_tracker.as_ref(), hop, &selected_source_ids),
                     dialect_queries,
                     raw_candidates: raw_candidates_count,
                     scout_leads_extracted,
@@ -3577,7 +3605,7 @@ impl ResearchEngine {
                 hop,
                 judge_backend: last_judge_backend.clone(),
                 planner_backend: last_planner_backend.clone(),
-                selected_sources: selected_source_ids,
+                selected_sources: executed_sources_for_trace(attempt_tracker.as_ref(), hop, &selected_source_ids),
                 dialect_queries,
                 raw_candidates: raw_candidates_count,
                 scout_leads_extracted,
@@ -3652,13 +3680,30 @@ impl ResearchEngine {
             &active_checkpoint,
         );
         let safe_summary = self.secrets.redact(&summary).await;
-        let unresolved_gaps = ledger.unresolved_gap_count();
         let degraded = response_degraded
             || source_errors.values().any(|r| is_upstream_degradation_reason(r))
             || ledger
                 .hop_trace
                 .iter()
                 .any(|t| t.result_class == "empty_upstream_error");
+        if degraded {
+            for (src, reason) in &source_errors {
+                if !is_upstream_degradation_reason(reason) {
+                    continue;
+                }
+                let gap_id = format!("source_error:{src}");
+                if !ledger.open_gaps.iter().any(|g| g.id == gap_id) {
+                    ledger.open_gaps.push(crate::types::EvidenceGap {
+                        id: gap_id,
+                        description: format!("source {src} degraded during execution: {reason}"),
+                        severity: "medium".to_string(),
+                        suggested_queries: Vec::new(),
+                        resolved: false,
+                    });
+                }
+            }
+        }
+        let unresolved_gaps = ledger.unresolved_gap_count();
         let status = QueryResponse::status_for_outcome(&active_checkpoint, unresolved_gaps, degraded);
         ledger.status = Some(status.clone());
         let ledger_path = self

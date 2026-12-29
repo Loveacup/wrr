@@ -69,6 +69,10 @@ fn trusted_official_probe_url(raw: &str) -> bool {
             | "backend.composio.dev"
             | "api.fxtwitter.com"
             | "api.bilibili.com"
+            | "mcp.deepwiki.com"
+            | "mcp.grep.app"
+            | "api.deps.dev"
+            | "api.osv.dev"
     )
 }
 
@@ -1834,7 +1838,8 @@ pub async fn probe_bocha_with_base(
     let payload = serde_json::json!({
         "query": "rust",
         "count": 1,
-        "summary": true
+        "summary": true,
+        "freshness": "noLimit"
     });
     match client
         .post(&ep)

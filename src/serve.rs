@@ -575,6 +575,13 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                         });
                         let req_paid_extract = payload.allow_paid_extract.unwrap_or(false);
                         let req_paid_monid = payload.allow_paid_monid.unwrap_or(false);
+                        let effective_allow_paid_extract =
+                            crate::channels::resolve_effective_allow_paid_extract(
+                                req_paid_extract,
+                                isolation_profile.allow_paid_providers,
+                                ch_state.config.default_paid_locked,
+                                request_isolated,
+                            );
                         if !target_allowed || explicit_group_denied {
                             let mut err = json!({"error": "group_not_allowed"});
                             if let Some(ref gid) = explicit_group {
@@ -582,7 +589,8 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                             }
                             (403, "Forbidden", err)
                         } else if !caller.check_paid_allowed(req_paid_monid || req_paid_extract)
-                            || ((req_paid_monid || req_paid_extract) && !effective_allow_paid)
+                            || (req_paid_monid && !effective_allow_paid)
+                            || (req_paid_extract && !effective_allow_paid_extract)
                         {
                             (
                                 403,
@@ -613,12 +621,12 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 depth: parsed_depth.unwrap_or(OpenDepth::Standard),
                                 layers: payload.layers,
                                 source_status_id: payload.source_status_id,
-                                allow_paid_extract: req_paid_extract && effective_allow_paid,
+                                allow_paid_extract: req_paid_extract && effective_allow_paid_extract,
                                 allow_paid_monid: req_paid_monid && effective_allow_paid,
                                 max_monid_usd: payload.max_monid_usd.unwrap_or(0.05),
                                 group: explicit_group,
                                 extractor: payload.extractor,
-                                caller_allow_paid: Some(effective_allow_paid),
+                                caller_allow_paid: Some(effective_allow_paid_extract),
                                 allowed_groups: caller.effective_allowed_groups(),
                                 tenant_taint: caller.tenant_taint.clone(),
                                 max_cost_usd: payload.max_cost_usd,

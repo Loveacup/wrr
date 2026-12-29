@@ -24,7 +24,8 @@ impl PackagesAdapter {
 
     pub fn is_package_locator(locator: &str) -> bool {
         let low = locator.trim().to_ascii_lowercase();
-        low.starts_with("crate:")
+        low.starts_with("pkg:")
+            || low.starts_with("crate:")
             || low.starts_with("pypi:")
             || low.starts_with("npm:")
             || low.contains("crates.io/crates/")
@@ -35,6 +36,39 @@ impl PackagesAdapter {
     pub fn parse_package_locator(locator: &str) -> Option<(&'static str, String)> {
         let trimmed = locator.trim();
         let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("pkg:") {
+            let rest = &trimmed[4..];
+            let (eco_raw, name_raw) = rest
+                .split_once(':')
+                .or_else(|| rest.split_once('/'))?;
+            let eco = match eco_raw.to_ascii_lowercase().as_str() {
+                "crate" | "crates" | "cargo" => "crates",
+                "pypi" => "pypi",
+                "npm" => "npm",
+                _ => return None,
+            };
+            let decoded = name_raw
+                .replace("%40", "@")
+                .replace("%2f", "/")
+                .replace("%2F", "/");
+            let name = if eco == "npm" {
+                decoded.trim().trim_matches('/').to_string()
+            } else {
+                decoded.trim().trim_matches('/').to_ascii_lowercase()
+            };
+            if name.is_empty() || name == "@" {
+                return None;
+            }
+            if eco == "npm" && name.starts_with('@') {
+                let Some((scope, pkg)) = name.split_once('/') else {
+                    return None;
+                };
+                if scope.len() < 2 || pkg.is_empty() || pkg.contains('/') {
+                    return None;
+                }
+            }
+            return Some((eco, name));
+        }
         if let Some(rest) = low.strip_prefix("crate:") {
             let name = rest.trim().trim_matches('/');
             if !name.is_empty() {
@@ -264,19 +298,32 @@ impl PackagesAdapter {
 
     async fn fetch_npm_exact(&self, name: &str) -> Result<EvidenceItem> {
         let encoded = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
-        let url = format!("https://registry.npmjs.org/{}", encoded);
+        let tags_url = format!("https://registry.npmjs.org/-/package/{}/dist-tags", encoded);
+        let tags_resp = self.client.get(&tags_url).send().await?;
+        if !tags_resp.status().is_success() {
+            return Err(anyhow!("npm tags HTTP {} for {}", tags_resp.status().as_u16(), name));
+        }
+        let tags: Value = tags_resp.json().await?;
+        let ver = tags
+            .get("latest")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| anyhow!("npm dist-tags missing latest for {}", name))?
+            .to_string();
+        let ver_encoded = url::form_urlencoded::byte_serialize(ver.as_bytes()).collect::<String>();
+        let url = format!("https://registry.npmjs.org/{}/{}", encoded, ver_encoded);
         let resp = self.client.get(&url).send().await?;
         if !resp.status().is_success() {
-            return Err(anyhow!("npm HTTP {} for {}", resp.status().as_u16(), name));
+            return Err(anyhow!("npm HTTP {} for {}@{}", resp.status().as_u16(), name, ver));
         }
         let body: Value = resp.json().await?;
         let pname = body.get("name").and_then(|v| v.as_str()).unwrap_or(name);
-        let ver = body
-            .pointer("/dist-tags/latest")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
         let desc = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
-        let license = body.get("license").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let license = body
+            .get("license")
+            .and_then(|v| v.as_str())
+            .or_else(|| body.pointer("/license/type").and_then(|v| v.as_str()))
+            .unwrap_or("unknown");
         let raw_repo = body
             .pointer("/repository/url")
             .or_else(|| body.get("repository"))
@@ -299,10 +346,6 @@ impl PackagesAdapter {
         );
         item.source_family = format!("pkg:npm:{}", pname.to_ascii_lowercase());
         item.excerpt = Some(full);
-        item.published_at =
-            normalize_partial_timestamp(body.pointer("/time/created").and_then(|v| v.as_str()));
-        item.updated_at =
-            normalize_partial_timestamp(body.pointer("/time/modified").and_then(|v| v.as_str()));
         if !repo.is_empty() {
             item.extracted_leads.push(repo.clone());
         }

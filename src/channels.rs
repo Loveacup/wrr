@@ -291,17 +291,49 @@ pub fn resolve_effective_cli_allow_paid(
     }
 }
 
-/// Resolves whether CLI open calls may invoke paid extractors under `channels.default_paid_locked`.
+/// Resolves whether open calls may invoke paid extractors under `channels.default_paid_locked`.
+/// When the default paid lock is enabled, only an explicit `--allow-paid-extract` / request flag
+/// can unlock paid extraction: a non-isolated profile opt-in cannot widen extraction.
 pub fn resolve_cli_allow_paid_extract(
     cli_allow_paid_extract: bool,
     profile_allow_paid: Option<bool>,
     default_paid_locked: bool,
 ) -> bool {
-    resolve_cli_allow_paid_providers(
-        cli_allow_paid_extract,
-        profile_allow_paid,
-        default_paid_locked,
-    )
+    if default_paid_locked {
+        // Under the locked default, a non-isolated profile allow_paid_providers=true
+        // cannot widen paid extraction; only the explicit --allow-paid-extract flag can.
+        cli_allow_paid_extract
+    } else {
+        resolve_cli_allow_paid_providers(
+            cli_allow_paid_extract,
+            profile_allow_paid,
+            default_paid_locked,
+        )
+    }
+}
+
+/// Isolation-aware paid-extract permission. Preserves the isolated-profile invariant
+/// (`profile.allow_paid_providers: false` always denies; `None` requires the global lock open)
+/// while enforcing that a locked default requires the explicit extract flag.
+pub fn resolve_effective_allow_paid_extract(
+    cli_allow_paid_extract: bool,
+    profile_allow_paid: Option<bool>,
+    default_paid_locked: bool,
+    isolated: bool,
+) -> bool {
+    if isolated {
+        match profile_allow_paid {
+            Some(false) => false,
+            Some(true) => cli_allow_paid_extract,
+            None => cli_allow_paid_extract && !default_paid_locked,
+        }
+    } else {
+        resolve_cli_allow_paid_extract(
+            cli_allow_paid_extract,
+            profile_allow_paid,
+            default_paid_locked,
+        )
+    }
 }
 
 pub fn normalize_group_id(raw: &str) -> String {
@@ -1237,7 +1269,13 @@ mod tests {
         assert!(resolve_cli_allow_paid_providers(false, None, false));
         assert!(!resolve_cli_allow_paid_extract(false, None, true));
         assert!(resolve_cli_allow_paid_extract(true, None, true));
-        assert!(resolve_cli_allow_paid_extract(false, Some(true), true));
+        assert!(!resolve_cli_allow_paid_extract(false, Some(true), true));
+        assert!(resolve_cli_allow_paid_extract(true, Some(false), true));
+        assert!(resolve_cli_allow_paid_extract(false, Some(true), false));
+        assert!(!resolve_effective_allow_paid_extract(false, Some(true), true, false));
+        assert!(!resolve_effective_allow_paid_extract(true, Some(false), true, true));
+        assert!(!resolve_effective_allow_paid_extract(true, None, true, true));
+        assert!(resolve_effective_allow_paid_extract(true, Some(true), true, true));
 
         let def = builtin_default_channels();
         let tw = def.provider("tikhub-wechat").unwrap();

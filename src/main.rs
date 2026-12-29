@@ -548,7 +548,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .default_paid_locked;
             let is_isolated = profile.is_isolated()
                 || wrr::profile::resolved_obsidian_isolation_enabled();
-            let caller_allow_paid = wrr::channels::resolve_effective_cli_allow_paid(
+            let caller_allow_paid = wrr::channels::resolve_effective_allow_paid_extract(
                 allow_paid_extract,
                 profile.allow_paid_providers,
                 default_paid_locked,
@@ -562,7 +562,7 @@ async fn run(cli: Cli) -> Result<()> {
                 source_status_id: source_status_id
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
-                allow_paid_extract,
+                allow_paid_extract: caller_allow_paid,
                 allow_paid_monid,
                 max_monid_usd,
                 group,

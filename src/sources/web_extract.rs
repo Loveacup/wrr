@@ -214,6 +214,15 @@ pub fn detect_verification_wall(
         }
     }
 
+    // 1b. Douyin login / scan-login walls returned by extractors or upstream HTML.
+    if low_html.contains("log in to douyin") || low_html.contains("scan to log in") {
+        return Some(CaptchaRequiredError {
+            wall_kind: "douyin_login_wall".to_string(),
+            url: final_url.to_string(),
+            reason: "Douyin login/scan wall detected; aborting without bypass".to_string(),
+        });
+    }
+
     // 2. Cloudflare JS challenge ("Just a moment..." + Cloudflare challenge token).
     if let Some(ref title) = parsed.html_title {
         if title.trim().eq_ignore_ascii_case("just a moment...") {

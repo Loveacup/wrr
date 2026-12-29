@@ -300,6 +300,7 @@ async fn m2_open_composite_paid_cap_no_upstream_and_structured_signal() {
             wrr::types::OpenOptions {
                 max_cost_usd: Some(0.001),
                 caller_id: Some("cli".into()),
+                allow_paid_extract: true,
                 ..Default::default()
             },
         )

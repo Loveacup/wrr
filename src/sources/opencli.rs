@@ -94,11 +94,11 @@ pub const TIER_A_PUBLIC_HTTP_ALLOWLIST: &[OpenCliCommandSpec] = &[
     },
     // M1: 16 independently verified zero-browser / anonymous `opencli 2.2.0` Tier A sites.
     OpenCliCommandSpec { site: "pubmed", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
-    OpenCliCommandSpec { site: "openfda", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "openfda", command: "drug-label", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "semanticscholar", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "openreview", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "hf", command: "search", tier: OpenCliTier::PublicHttp, browser: false },
-    OpenCliCommandSpec { site: "eastmoney", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
+    OpenCliCommandSpec { site: "eastmoney", command: "kuaixun", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "sinafinance", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "36kr", command: "news", tier: OpenCliTier::PublicHttp, browser: false },
     OpenCliCommandSpec { site: "juejin", command: "hot", tier: OpenCliTier::PublicHttp, browser: false },
@@ -268,50 +268,172 @@ fn strip_routing_prefix_tokens(query: &str, remove_phrases: &[&str]) -> String {
     }
 }
 
-fn tier_a_args_for_site(site: &str, query: &str, max_results: usize) -> Vec<String> {
-    let limit = max_results.clamp(1, 10).to_string();
-    let q = strip_routing_prefix_tokens(query, &[site]);
-    let q = if q.trim().is_empty() { query.trim().to_string() } else { q };
-    match site {
-        "pubmed" | "openfda" | "semanticscholar" | "openreview"
-        | "mdn" | "archive" => vec![q, "--limit".into(), limit],
-        "eastmoney" => vec![q],
-        "hf" => vec!["--search".into(), q, "--limit".into(), limit],
-        "sinafinance" | "36kr" | "github-trending" => vec!["--limit".into(), limit],
-        "juejin" => {
-            let mut args = vec!["--limit".into(), limit];
-            if !q.is_empty() && q != query.trim() {
-                args.splice(0..0, ["--category".into(), q]);
+fn valid_osv_ecosystems() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("npm", "npm"),
+        ("pypi", "PyPI"),
+        ("pip", "PyPI"),
+        ("crates.io", "crates.io"),
+        ("crates", "crates.io"),
+        ("cargo", "crates.io"),
+        ("go", "Go"),
+        ("golang", "Go"),
+        ("maven", "Maven"),
+        ("nuget", "NuGet"),
+        ("rubygems", "RubyGems"),
+        ("packagist", "Packagist"),
+    ]
+}
+
+fn extract_cve_id(query: &str) -> Option<String> {
+    for raw in query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let t = raw.trim();
+        let low = t.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("cve-") {
+            let mut parts = rest.split('-');
+            let year = parts.next().unwrap_or("");
+            let seq = parts.next().unwrap_or("");
+            if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit())
+                && seq.len() >= 4 && seq.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(format!("CVE-{}-{}", year, seq));
             }
-            args
         }
-        "osv" => {
-            let package = q.split_whitespace().next().unwrap_or("").to_string();
-            let mut args = vec![package];
-            if q.to_ascii_lowercase().contains("pypi") || q.to_ascii_lowercase().contains("pip ") {
-                args.push("--ecosystem".into());
-                args.push("PyPI".into());
-            } else if q.to_ascii_lowercase().contains("npm") {
-                args.push("--ecosystem".into());
-                args.push("npm".into());
-            }
-            args
+    }
+    None
+}
+
+/// Validates the strong argument contract for a Tier A site command against opencli 2.2.0.
+/// Returns `Err(())` when the query cannot be mapped to valid argv; callers must skip
+/// before spawning any subprocess.
+pub fn tier_a_args_checked(site: &str, query: &str, max_results: usize) -> std::result::Result<Vec<String>, &'static str> {
+    let limit = max_results.clamp(1, 10).to_string();
+    let q_raw = strip_routing_prefix_tokens(query, &[site]);
+    let q = if q_raw.trim().is_empty() { query.trim().to_string() } else { q_raw };
+    let q = q.trim();
+    match site {
+        "hf" => {
+            // opencli 2.2.0 `hf` has no `search` command (datasets/models/paper/spaces/top).
+            Err("unsupported hf search command in opencli 2.2.0")
         }
         "nvd" => {
-            let id = q
-                .split_whitespace()
-                .find(|w| w.to_ascii_lowercase().starts_with("cve-"))
-                .unwrap_or(q.split_whitespace().next().unwrap_or(""))
-                .to_string();
-            vec![id]
+            let id = extract_cve_id(q).ok_or("nvd cve requires a CVE-YYYY-NNNN id")?;
+            Ok(vec![id])
+        }
+        "osv" => {
+            let mut parts: Vec<&str> = q.split_whitespace().collect();
+            if parts.first().is_some_and(|p| {
+                let l = p.to_ascii_lowercase();
+                l == "query" || l == "vulnerability" || l == "vuln"
+            }) {
+                parts.remove(0);
+            }
+            let mut package = String::new();
+            let mut ecosystem: Option<&'static str> = None;
+            for part in parts {
+                let l = part.to_ascii_lowercase();
+                if let Some((_, eco)) = valid_osv_ecosystems().iter().find(|(k, _)| *k == l) {
+                    ecosystem = Some(*eco);
+                    continue;
+                }
+                if l == "--ecosystem" || l == "--version" || l == "--limit" {
+                    continue;
+                }
+                if package.is_empty() {
+                    package = part.trim_matches(|c: char| c == '"' || c == '\'').to_string();
+                }
+            }
+            if package.is_empty()
+                || package.starts_with('-')
+                || package.contains('/')
+                    && !package.starts_with('@') && !package.contains("://")
+                || !package.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '_' | '-' | ':' | '+'))
+            {
+                return Err("osv query requires a single valid package name");
+            }
+            // Allow scoped npm package org/pkg while rejecting path-like inputs.
+            if package.contains('/') && !package.starts_with('@') && !package.contains("://") {
+                return Err("osv query package must be a single package identifier");
+            }
+            let mut args = vec![package];
+            if let Some(eco) = ecosystem {
+                args.push("--ecosystem".into());
+                args.push(eco.into());
+            }
+            Ok(args)
         }
         "rfc" => {
-            let n = q.trim().trim_start_matches("rfc").trim().to_string();
-            vec![if n.is_empty() { "1".into() } else { n }]
+            let mut t = q.trim();
+            if let Some(rest) = t.to_ascii_lowercase().strip_prefix("rfc") {
+                let off = q.len() - rest.len();
+                t = q[off..].trim().trim_start_matches(|c: char| c == '-' || c == ':' || c == ' ');
+            }
+            let number = t.split_whitespace().next().unwrap_or("");
+            if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+                return Err("rfc rfc requires a numeric RFC number");
+            }
+            Ok(vec![number.to_string()])
         }
-        "endoflife" => vec![q],
-        _ => vec![q, "--limit".into(), limit],
+        "endoflife" => {
+            let mut parts = q.split_whitespace().peekable();
+            let mut product = "";
+            while let Some(p) = parts.next() {
+                if p.eq_ignore_ascii_case("product") { continue; }
+                product = p;
+                break;
+            }
+            let product = product.trim().to_ascii_lowercase();
+            if product.is_empty()
+                || !product.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err("endoflife product requires a single product slug");
+            }
+            Ok(vec![product])
+        }
+        "pubmed" | "openfda" => {
+            let mut words = q.split_whitespace().peekable();
+            if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("search")) {
+                words.next();
+            }
+            let term = words.collect::<Vec<_>>().join(" ");
+            if term.trim().is_empty() || term.eq_ignore_ascii_case(site) {
+                return Err("search query must be non-empty");
+            }
+            Ok(vec![term, "--limit".into(), limit])
+        }
+        "semanticscholar" | "openreview" | "archive" | "mdn" => {
+            let mut words = q.split_whitespace().peekable();
+            if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("search")) {
+                words.next();
+            }
+            let term = words.collect::<Vec<_>>().join(" ");
+            if term.trim().is_empty() || term.eq_ignore_ascii_case(site) {
+                return Err("search query must be non-empty");
+            }
+            Ok(vec![term, "--limit".into(), limit])
+        }
+        "eastmoney" => Ok(vec!["--limit".into(), limit]),
+        "juejin" => {
+            let mut args = vec!["--limit".into(), limit];
+            // Only a recognized opencli 2.2.0 category slug or numeric category id is valid.
+            let candidate = q.split_whitespace().next().unwrap_or("").trim();
+            let low = candidate.to_ascii_lowercase();
+            let valid_slug = matches!(low.as_str(), "backend" | "frontend" | "android" | "ios" | "ai");
+            let valid_numeric = !candidate.is_empty() && candidate.chars().all(|c| c.is_ascii_digit());
+            if (valid_slug || valid_numeric) && !candidate.eq_ignore_ascii_case("hot") {
+                args.splice(0..0, ["--category".into(), low]);
+            }
+            Ok(args)
+        }
+        "sinafinance" | "36kr" | "github-trending" => {
+            Ok(vec!["--limit".into(), limit])
+        }
+        _ => Ok(vec![q.to_string(), "--limit".into(), limit]),
     }
+}
+
+fn tier_a_args_for_site(site: &str, query: &str, max_results: usize) -> Vec<String> {
+    tier_a_args_checked(site, query, max_results).unwrap_or_default()
 }
 
 /// Routes a query to one of the compile-time allowlisted Tier A (`PublicHttp`) OpenCLI commands.
@@ -471,14 +593,17 @@ fn entry_url_for_tier_a(site: &str, entry: &Value) -> String {
             .and_then(|v| v.as_str())
             .map(|id| format!("https://huggingface.co/{}", id.trim_start_matches('/')))
             .unwrap_or_default(),
-        "eastmoney" => entry
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|id| format!("https://quote.eastmoney.com/{}", id))
-            .unwrap_or_default(),
+        "eastmoney" => {
+            let time = entry.get("time").and_then(|v| v.as_str()).unwrap_or("");
+            if !time.is_empty() {
+                format!("https://kuaixun.eastmoney.com/7x24.html?time={}", time.replace(' ', "T"))
+            } else {
+                "https://kuaixun.eastmoney.com/".to_string()
+            }
+        },
         "sinafinance" => entry
             .get("id")
-            .and_then(|v| v.as_str())
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
             .map(|id| format!("https://finance.sina.com.cn/{}", id))
             .unwrap_or_default(),
         "osv" => entry
@@ -506,6 +631,7 @@ fn entry_url_for_tier_a(site: &str, entry: &Value) -> String {
             .unwrap_or_default(),
         "rfc" => entry
             .get("number")
+            .or_else(|| entry.get("rfc"))
             .or_else(|| entry.get("id"))
             .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
             .map(|n| format!("https://www.rfc-editor.org/rfc/rfc{}.html", n.trim_start_matches("rfc")))
@@ -577,16 +703,84 @@ pub fn parse_opencli_tier_a_items(
     let mut matched = Vec::new();
     let mut fallback = Vec::new();
     for entry in data {
-        let title = entry
+        let site_title = match site {
+            "endoflife" => {
+                let product = entry.get("product").and_then(|v| v.as_str()).unwrap_or("");
+                let cycle = entry.get("cycle").and_then(|v| v.as_str()).unwrap_or("");
+                if product.is_empty() && cycle.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} {}", product, cycle).trim().to_string())
+                }
+            }
+            "nvd" | "osv" => entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            "sinafinance" => entry
+                .get("content")
+                .or_else(|| entry.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(80).collect::<String>()),
+            "openfda" => entry
+                .get("brandName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    entry
+                        .get("genericName")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                }),
+            _ => None,
+        };
+        let raw_title = entry
             .get("title")
             .or_else(|| entry.get("name"))
             .or_else(|| entry.get("handle"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else if let Some(t) = site_title.as_deref() {
+            t
+        } else {
+            continue;
+        };
         let url = entry_url_for_tier_a(site, &entry);
         if title.is_empty() || url.is_empty() {
             continue;
+        }
+        if site == "mdn" {
+            let mut meaningful: Vec<String> = low
+                .split(|c: char| !(c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c)))
+                .filter(|w| !w.is_empty() && w.len() >= 2 && *w != "mdn" && *w != "search")
+                .map(String::from)
+                .collect();
+            if !meaningful.is_empty() {
+                let hay = format!(
+                    "{} {} {} {}",
+                    title,
+                    entry.get("slug").and_then(|v| v.as_str()).unwrap_or(""),
+                    entry.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
+                    url
+                )
+                .to_ascii_lowercase();
+                let matched_any = meaningful.iter().any(|t| hay.contains(t));
+                if !matched_any {
+                    continue;
+                }
+            }
+            meaningful.clear();
         }
         let score = entry.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
         let comments = entry
@@ -601,13 +795,33 @@ pub fn parse_opencli_tier_a_items(
             .or_else(|| entry.get("publisher"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let site_desc_owned = match site {
+            "endoflife" => {
+                let latest = entry.get("latest").and_then(|v| v.as_str()).unwrap_or("");
+                let eol = entry.get("eol").and_then(|v| v.as_str()).unwrap_or("");
+                let status = entry.get("eolStatus").and_then(|v| v.as_str()).unwrap_or("");
+                let lts = entry.get("lts").and_then(|v| v.as_bool().map(|b| b.to_string()).or_else(|| v.as_str().map(String::from))).unwrap_or_default();
+                Some(format!("latest={} lts={} eol={} status={}", latest, lts, eol, status))
+            }
+            "openfda" => entry
+                .get("indications")
+                .or_else(|| entry.get("purpose"))
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            _ => None,
+        };
         let desc = entry
             .get("snippet")
             .or_else(|| entry.get("description"))
             .or_else(|| entry.get("summary"))
+            .or_else(|| entry.get("brief"))
+            .or_else(|| entry.get("abstract"))
+            .or_else(|| entry.get("content"))
+            .or_else(|| entry.get("text"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or(site_desc_owned.as_deref().map(str::trim).filter(|s| !s.is_empty()));
         let snippet = if let Some(d) = desc {
             d.chars().take(420).collect::<String>()
         } else {
@@ -627,6 +841,7 @@ pub fn parse_opencli_tier_a_items(
         item.published_at = entry
             .get("published")
             .or_else(|| entry.get("date"))
+            .or_else(|| entry.get("time"))
             .or_else(|| entry.get("updated"))
             .or_else(|| entry.get("creation_date"))
             .and_then(|v| v.as_str())
@@ -657,6 +872,7 @@ pub fn parse_opencli_tier_a_items(
         && (low.contains("hackernews")
             || low.contains("hn")
             || low.contains("v2ex")
+            || low.contains("juejin")
             || low.contains("top")
             || low.contains("hot"))
     {
@@ -667,16 +883,43 @@ pub fn parse_opencli_tier_a_items(
 }
 
 /// Extracts the first JSON object/array from CLI stdout (ignoring trailing update notices).
+fn unwrap_mcp_json_value(mut val: Value) -> Value {
+    for _ in 0..2 {
+        if let Some(text) = val
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.iter().find_map(|item| {
+                item.get("text").and_then(|t| t.as_str())
+            }))
+            .map(str::to_string)
+        {
+            if let Ok(inner) = serde_json::from_str::<Value>(text.trim()) {
+                val = inner;
+                continue;
+            }
+        }
+        if val.get("jsonrpc").is_some() {
+            if let Some(result) = val.get("result").cloned() {
+                val = result;
+                continue;
+            }
+        }
+        break;
+    }
+    val
+}
+
 pub fn parse_first_json_value(stdout: &str) -> Result<Value> {
     let trimmed = stdout.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Ok(v);
+        return Ok(unwrap_mcp_json_value(v));
     }
     for line in trimmed.lines() {
         let l = line.trim();
         if (l.starts_with('{') && l.ends_with('}')) || (l.starts_with('[') && l.ends_with(']')) {
             if let Ok(v) = serde_json::from_str::<Value>(l) {
-                return Ok(v);
+                return Ok(unwrap_mcp_json_value(v));
             }
         }
     }
@@ -684,7 +927,7 @@ pub fn parse_first_json_value(stdout: &str) -> Result<Value> {
     if let Some(idx) = trimmed.find(|c| c == '{' || c == '[') {
         let mut de = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
         if let Some(Ok(v)) = de.next() {
-            return Ok(v);
+            return Ok(unwrap_mcp_json_value(v));
         }
     }
     Err(anyhow!("CLI output did not contain valid JSON"))
@@ -778,9 +1021,17 @@ impl OpenCliAdapter {
         .context("failed to wait for opencli")?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if out.status.success() {
-            let val = parse_first_json_value(&stdout)?;
-            if val.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+        if let Ok(val) = parse_first_json_value(&stdout) {
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let code = val
+                    .pointer("/error/code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if matches!(code, "EMPTY_RESULT" | "NO_DATA") {
+                    // A clean upstream "no matching results" is empty verification, not a source error.
+                    return Ok(json!({"ok": true, "data": []}));
+                }
+            } else if out.status.success() {
                 return Ok(val);
             }
         }
@@ -889,7 +1140,13 @@ impl SourceAdapter for OpenCliAdapter {
         if query_explicitly_names_forbidden_site(query) {
             return Ok(Vec::new());
         }
-        let (site, command, args) = select_tier_a_opencli_command(query, max_results);
+        let (site, command, _args) = select_tier_a_opencli_command(query, max_results);
+        let args = tier_a_args_checked(site, query, max_results).map_err(|reason| {
+            crate::sources::InvocationSkipped {
+                marker: "skipped:invalid_args",
+                detail: reason.to_string(),
+            }
+        })?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let val = self.run_opencli_tier_a_json(site, command, &arg_refs).await?;
         Ok(parse_opencli_tier_a_items(
@@ -1555,7 +1812,12 @@ impl SourceAdapter for OpenCliSiteAdapter {
 
     async fn search(&self, query: &str, max_results: usize) -> Result<Vec<EvidenceItem>> {
         let spec = validate_opencli_tier_a(self.site, self.command)?;
-        let args = tier_a_args_for_site(spec.site, query, max_results);
+        let args = tier_a_args_checked(spec.site, query, max_results).map_err(|reason| {
+            crate::sources::InvocationSkipped {
+                marker: "skipped:invalid_args",
+                detail: reason.to_string(),
+            }
+        })?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let val = self
             .inner

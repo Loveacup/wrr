@@ -97,6 +97,23 @@ impl Drop for RuntimeFileLock {
     }
 }
 
+/// Raised by an adapter when the requested query cannot satisfy the command's strong
+/// argument contract. Callers must treat this as a pre-spawn skip: no subprocess, no
+/// source error, and no health/ok_rate sample.
+#[derive(Debug, Clone)]
+pub struct InvocationSkipped {
+    pub marker: &'static str,
+    pub detail: String,
+}
+
+impl std::fmt::Display for InvocationSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.marker, self.detail)
+    }
+}
+
+impl std::error::Error for InvocationSkipped {}
+
 #[async_trait]
 pub trait SourceAdapter: Send + Sync {
     fn id(&self) -> &str;
@@ -2686,7 +2703,11 @@ impl SourceRegistry {
 
         // Stage 2: Paid Exa `/contents` (`ExaDirectAdapter::open()`)
         let mut exa_fallback: Option<OpenResponse> = None;
-        if caller_allow_paid && !ch_cfg.is_group_member_disabled(&extract_group, "exa") {
+        let extract_permitted = caller_allow_paid
+            && (!ch_cfg.default_paid_locked || opts.allow_paid_extract);
+        if extract_permitted
+            && !ch_cfg.is_group_member_disabled(&extract_group, "exa")
+        {
             if let Some(exa) = self.get("exa") {
                 let exa_paid = ch_cfg.provider_billing("exa") == crate::channels::BillingMode::Paid;
                 let permit = reserve_open_adapter(exa.as_ref(), "exa", None)?;
@@ -2730,7 +2751,7 @@ impl SourceRegistry {
 
         // Stage 3: `composio:firecrawl` (`FIRECRAWL_SCRAPE`) ONLY when active on Composio AND
         // Stages 1, 1.5 & 2 failed or yielded insufficient content (< 180 chars).
-        if caller_allow_paid
+        if extract_permitted
             && !self.is_disabled("composio:firecrawl")
             && !ch_cfg.is_group_member_disabled(&extract_group, "composio:firecrawl")
         {
