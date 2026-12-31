@@ -15,6 +15,9 @@ pub fn emit(s: &str) -> Result<()> {
             start.elapsed() < Duration::from_millis(2500),
             "output_timeout"
         );
+        #[cfg(windows)]
+        let result = sink.write(&rest[..rest.len().min(4096)], start)?;
+        #[cfg(not(windows))]
         let result = {
             let _gate = crate::access::output()?;
             sink.write(&rest[..rest.len().min(4096)])
@@ -66,17 +69,13 @@ impl Drop for Sink {
 use windows::Sink;
 #[cfg(windows)]
 mod windows {
-    use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr::null_mut};
+    use super::*;
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut, sync::mpsc, thread};
+
     type Handle = *mut c_void;
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileType(h: Handle) -> u32;
-        fn SetNamedPipeHandleState(
-            h: Handle,
-            mode: *const u32,
-            max: *mut u32,
-            timeout: *mut u32,
-        ) -> i32;
+        fn CancelSynchronousIo(thread: Handle) -> i32;
         fn WriteFile(
             h: Handle,
             data: *const u8,
@@ -85,44 +84,72 @@ mod windows {
             overlapped: Handle,
         ) -> i32;
     }
-    pub(super) struct Sink(Handle, bool);
+
+    pub(super) struct Sink;
     impl Sink {
         pub(super) fn open() -> io::Result<Self> {
-            let h = io::stdout().as_raw_handle();
-            // SAFETY: stdout is locked by the caller and its handle is borrowed.
-            unsafe {
-                let pipe = GetFileType(h) == 3;
-                if pipe && SetNamedPipeHandleState(h, &1, null_mut(), null_mut()) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(Self(h, pipe))
-            }
+            Ok(Self)
         }
-        pub(super) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let mut n = 0;
-            // SAFETY: synchronous bounded write, no pointers retained.
-            if unsafe {
-                WriteFile(
-                    self.0,
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    &mut n,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(n as usize)
-        }
-    }
-    impl Drop for Sink {
-        fn drop(&mut self) {
-            if self.1 {
-                unsafe {
-                    SetNamedPipeHandleState(self.0, &0, null_mut(), null_mut());
+
+        pub(super) fn write(&mut self, bytes: &[u8], start: Instant) -> Result<io::Result<usize>> {
+            // Only the caller has the task-local authorization context. Transfer
+            // its generation guard to a single writer, never queue another block.
+            let (permit, ready) = mpsc::channel::<Option<std::fs::File>>();
+            let (done, completion) = mpsc::channel();
+            let data = bytes.to_vec();
+            let writer = thread::Builder::new().spawn(move || {
+                let h = io::stdout().as_raw_handle();
+                let mut n = 0;
+                let Ok(gate) = ready.recv() else { return };
+                drop(gate);
+                // SAFETY: stdout stays locked in emit, data and n live until
+                // synchronous completion. Never change the inherited pipe mode.
+                let ok =
+                    unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, &mut n, null_mut()) };
+                let result = if ok == 0 {
+                    Err(io::Error::last_os_error())
+                } else if n == 0 {
+                    Err(io::ErrorKind::WriteZero.into())
+                } else {
+                    Ok(n as usize)
+                };
+                let _ = done.send(result);
+            })?;
+            let result = (|| {
+                let gate = crate::access::output()?;
+                ensure!(
+                    start.elapsed() < Duration::from_millis(2500),
+                    "output_timeout"
+                );
+                permit
+                    .send(gate)
+                    .map_err(|_| anyhow::anyhow!("writer stopped"))?;
+                loop {
+                    let status = completion.recv_timeout(Duration::from_millis(5));
+                    drop(crate::access::output()?);
+                    ensure!(
+                        start.elapsed() < Duration::from_millis(2500),
+                        "output_timeout"
+                    );
+                    match status {
+                        Ok(n) => return Ok(n),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => anyhow::bail!("writer stopped"),
+                    }
                 }
+            })();
+            drop(permit);
+            // Cancellation can race entry into WriteFile (ERROR_NOT_FOUND).
+            // Retry through completion and always reap before releasing stdout.
+            while result.is_err() && !writer.is_finished() {
+                // SAFETY: the JoinHandle owns this thread handle until join.
+                unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+                thread::sleep(Duration::from_millis(1));
             }
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("writer panicked"))?;
+            result
         }
     }
 }

@@ -48,6 +48,33 @@ fn denied(c: &mut Command) {
     assert!(out.stdout.is_empty());
 }
 #[test]
+fn open_delivers_both_lines_before_parent_reads() {
+    let tmp = fixture();
+    let mut child = cmd(tmp.path())
+        .arg("open")
+        .arg(tmp.path().join("notes/sample.md"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the title in the pipe while the child emits the body.
+    child.wait().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (title, body) = text.split_once('\n').unwrap();
+    assert!(
+        title.starts_with("# sample") && title.ends_with(')'),
+        "{title}"
+    );
+    assert_eq!(body, "sample\nonly local 42.010 kg\n");
+}
+
+#[test]
 fn issued_ticket_bridge_and_operator_receipts() {
     let tmp = fixture();
     let root = tmp.path();
