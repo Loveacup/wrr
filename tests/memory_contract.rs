@@ -316,28 +316,40 @@ fn approval_replay_and_wait() {
 }
 #[test]
 fn mixed_provenance_stays_pending() {
+    if let Some(path) = std::env::var_os("WRR_SYNTHETIC_POINTER") {
+        let a = AuthorizationContext::local("cli", "ask").unwrap();
+        let store = DiskStore::local(&a).unwrap();
+        let mut doc = Document {
+            source: "https://example.org/".into(),
+            text: "external".into(),
+            original: "external".into(),
+            extractor_version: "test".into(),
+            representation_variant: "text".into(),
+            complete: true,
+            ..Default::default()
+        };
+        doc.taint.level = 1;
+        doc.taint.origins.insert("web".into());
+        fs::write(
+            path,
+            store.commit(&a, doc, now()).unwrap().pointer().unwrap(),
+        )
+        .unwrap();
+        return;
+    }
     let l = Lab::new("enterprise_curated");
-    let mut a = l.grant.clone();
-    a.parent_delegation = "local".into();
     let root = l.root.path();
-    let store = DiskStore::open(
-        &root.join(".cache/wrr-vfs"),
-        &root.join(".local/state/wrr/vfs-fences"),
-        &a,
-    )
-    .unwrap();
-    let mut doc = Document {
-        source: "https://example.org/".into(),
-        text: "external".into(),
-        original: "external".into(),
-        extractor_version: "test".into(),
-        representation_variant: "text".into(),
-        complete: true,
-        ..Default::default()
-    };
-    doc.taint.level = 1;
-    doc.taint.origins.insert("web".into());
-    let external = store.commit(&a, doc, now()).unwrap().pointer().unwrap();
+    let file = root.join("test-pointer");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mixed_provenance_stays_pending"])
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("WRR_PROFILE_PATH", root.join("profile.json"))
+        .env("WRR_SYNTHETIC_POINTER", &file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let external = fs::read_to_string(file).unwrap();
     let local = ok(&mut l.cmd(&["ask", "sample", "--sources", "obsidian_qmd", "--raw"]));
     let ptr = local["pointers"][0].as_str().unwrap();
     for mixed in [true, false] {
