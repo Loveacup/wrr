@@ -307,6 +307,7 @@ async fn dispatch(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
         "/v1/health" => "/v1/health",
         "/v1/status" => "/v1/status",
         "/v1/doctor" => "/v1/doctor",
+        "/v1/connectors/search" => "/v1/connectors/search",
         "/v1/query" | "/v1/query-direct-v1" => "/v1/query",
         "/v1/open" => "/v1/open",
         "/v1/hithink" => "/v1/hithink",
@@ -405,7 +406,7 @@ async fn dispatch(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
         .unwrap_or((req.target.as_str(), ""));
 
     let action = match path {
-        "/v1/query" | "/v1/query-direct-v1" => Some("query"),
+        "/v1/query" | "/v1/query-direct-v1" | "/v1/connectors/search" => Some("query"),
         "/v1/open" => Some("open"), "/v1/hithink" => Some("hithink"),
         "/v1/status" => Some("status"), "/v1/doctor" => Some("doctor"), _ => None,
     };
@@ -701,6 +702,30 @@ async fn dispatch(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
                             .await,
                     ),
                 }
+            }
+        }
+        ("POST", "/v1/connectors/search") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search { question: String, sources: Vec<String> }
+            let snapshot = state.channels.snapshot();
+            if snapshot.last_reload_error.is_some() {
+                extra_headers.push(("X-WRR-Reload".into(), "retained".into()));
+            }
+            match serde_json::from_slice::<Search>(&req.body) {
+                Ok(p) if caller.has_scope(CallerScope::Query) && caller.tenant_taint.is_empty()
+                    && (1..=8).contains(&p.sources.len()) && p.sources.iter().all(|id|
+                        snapshot.config.connector(id).is_some() && caller.allows_source_under_groups(id, &snapshot.config)) => {
+                    match tokio::time::timeout(Duration::from_millis(2500),
+                        crate::connectors::collect(&snapshot.config, &p.sources, &p.question, false)).await {
+                        Ok(Ok(rows)) => (200, "OK", json!({"items":rows,"revision":snapshot.config_revision})),
+                        Ok(Err(e)) if e.is::<CaptchaRequiredError>() =>
+                            (422, "Unprocessable Entity", json!({"error":"captcha_required"})),
+                        _ => (502, "Bad Gateway", json!({"error":"connector_unavailable"})),
+                    }
+                }
+                Ok(_) => (403, "Forbidden", json!({"error":"connector_denied"})),
+                Err(_) => (400, "Bad Request", json!({"error":"invalid_input"})),
             }
         }
         ("POST", "/v1/query" | "/v1/query-direct-v1") => {

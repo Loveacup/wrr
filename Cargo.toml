@@ -29,5 +29,9 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
+http = "1"
 tempfile = "3"

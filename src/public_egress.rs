@@ -217,6 +217,37 @@ impl Resolver {
             .map(|ip| SocketAddr::new(ip, port))
             .collect())
     }
+    async fn connector(
+        &self,
+        url: Url,
+        body: Option<&serde_json::Value>,
+        session: Option<&str>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Response> {
+        let addresses = self.addresses(&url).await?;
+        let client = pinned(&url, &addresses)?;
+        let mut builder = if let Some(json) = body {
+            client
+                .post(url)
+                .json(json)
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-06-18")
+        } else {
+            client.get(url).header("Accept", "application/json")
+        };
+        if let Some(s) = session {
+            builder = builder.header("Mcp-Session-Id", s);
+        }
+        let request = builder
+            .header("User-Agent", "WRR/0.4 (https://github.com/Loveacup/wrr)")
+            .build()?;
+        check()?;
+        #[cfg(test)]
+        if let Some(stub) = &self.stub {
+            return stub.send(request, addresses);
+        }
+        Ok(client.execute(request).await?)
+    }
     async fn get(&self, url: Url) -> Result<Response> {
         let addresses = self.addresses(&url).await?;
         let client = pinned(&url, &addresses)?;
@@ -232,6 +263,34 @@ impl Resolver {
         }
         Ok(client.execute(request).await?)
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RESPONSES: std::cell::RefCell<std::collections::VecDeque<reqwest::Response>>;
+}
+
+pub(crate) async fn connector(
+    url: Url,
+    body: Option<&serde_json::Value>,
+    session: Option<&str>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Response> {
+    #[cfg(test)]
+    if let Ok(response) = RESPONSES.try_with(|q| {
+        q.borrow_mut()
+            .pop_front()
+            .expect("unexpected additional dispatch")
+    }) {
+        check()?;
+        return Ok(response);
+    }
+    Resolver {
+        #[cfg(test)]
+        stub: None,
+    }
+    .connector(url, body, session, check)
+    .await
 }
 
 pub(crate) async fn get(url: Url) -> Result<Response> {

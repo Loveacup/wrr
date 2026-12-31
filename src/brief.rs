@@ -17,6 +17,9 @@ use tokio::time::timeout;
 #[derive(Args, Debug)]
 pub struct Ask {
     pub question: String,
+    /// Run the selected connector's due free positive control instead of a search.
+    #[arg(long)]
+    pub weekly_probe: bool,
     #[arg(long, value_enum, default_value = "quick")]
     pub brief: Mode,
     #[arg(long, value_delimiter = ',')]
@@ -307,10 +310,8 @@ fn from_item(i: EvidenceItem) -> Document {
         complete: i.metadata.get("truncated").and_then(|v| v.as_bool()) != Some(true),
     }
 }
-fn selectors(args: &Ask) -> Result<Vec<String>> {
-    use crate::channels::{BillingMode, ChannelsManager};
-    let channels = ChannelsManager::from_env_and_profile().snapshot();
-    let cfg = &channels.config;
+fn selectors(args: &Ask, cfg: &crate::channels::ChannelsConfig) -> Result<Vec<String>> {
+    use crate::channels::BillingMode;
     ensure!(
         args.sources
             .iter()
@@ -525,6 +526,7 @@ mod deadlines {
             crate::access::install(a, "ask").unwrap();
             let args = Ask {
                 question: "sample".into(),
+                weekly_probe: false,
                 brief: Mode::Quick,
                 sources: vec![],
                 group: vec![],
@@ -619,6 +621,7 @@ mod deadlines {
             crate::access::install(a, "ask").unwrap();
             let args = Ask {
                 question: "sample".into(),
+                weekly_probe: false,
                 brief: Mode::Quick,
                 sources: ["brave", "obsidian_qmd", "openalex"]
                     .map(String::from)
@@ -855,9 +858,9 @@ pub async fn ask(args: Ask) -> Result<()> {
     .await
 }
 async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Result<()> {
-    let a = crate::access::current()
-        .ok_or_else(|| anyhow!("missing_grant"))?
-        .auth;
+    let request = crate::access::current().ok_or_else(|| anyhow!("missing_grant"))?;
+    let root = request.budget;
+    let a = request.auth;
     a.check("ask")?;
     ensure!(
         a.allowed_tags.is_empty()
@@ -870,6 +873,7 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
     let mut metadata = BTreeMap::new();
     let mut blobs = Vec::new();
     let mut gaps = Vec::new();
+    ensure!(!args.weekly_probe || args.sources.len() == 1, "probe_requires_one_connector");
     let direct = if args.sources.is_empty()
         && args.group.is_empty()
         && !args.synthesize
@@ -895,7 +899,7 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
         } else {
             let d = timeout(
                 crate::access::remaining(Duration::from_millis(2500))?,
-                fetch(&url),
+                root.free(fetch(&url)),
             )
             .await
             .map_err(|_| anyhow!("degraded_offline"))??;
@@ -906,7 +910,14 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
             json!({"latency_ms":started.elapsed().as_millis(),"status":"ok"}),
         );
     } else {
-        let ids = selectors(&args)?;
+        let snapshot = crate::channels::ChannelsManager::from_env_and_profile().snapshot();
+        if snapshot.last_reload_error.is_some() { eprintln!("channels_reload_failed"); }
+        let ids = selectors(&args, &snapshot.config)?;
+        if args.weekly_probe {
+            ensure!(ids.len() == 1 && snapshot.config.connector(&ids[0]).is_some(), "probe_requires_one_connector");
+            let rows = crate::connectors::collect(&snapshot.config, &ids, q, true).await?;
+            return print_guarded(&store, &a, "ask", &json!({"control_hits":rows.len(),"cost_micro_usd":0}).to_string(), args.raw);
+        }
         let registry = registry();
         let mut docs = Vec::new();
         let terms = crate::ranking::arm_a(q);
@@ -915,6 +926,20 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
         let fanout = tokio::time::Instant::now();
         let deadline = fanout + crate::access::remaining(Duration::from_millis(2200))?;
         for id in ids {
+            if snapshot.config.connector(&id).is_some() {
+                let start = Instant::now();
+                let items = tokio::time::timeout_at(deadline, crate::connectors::collect(
+                    &snapshot.config, std::slice::from_ref(&id), q, false,
+                )).await.map_err(|_|anyhow!("connector_timeout"))??;
+                let status = if items.is_empty() { "empty" } else { "ok" };
+                metadata.insert(id, json!({"status":status,"latency_ms":start.elapsed().as_millis(),"revision":snapshot.config_revision}));
+                for item in items {
+                    let mut doc = from_item(item);
+                    doc.taint.injection |= crate::decision::heuristic_judge::HeuristicJudge::is_prompt_injection(&doc.text);
+                    docs.push(doc);
+                }
+                continue;
+            }
             let local = id == "obsidian_qmd";
             let available = matches!(
                 id.as_str(),
@@ -962,11 +987,12 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                 } else {
                     adapter
                 };
+            let branch = root.clone();
             jobs.push(async move {
                 let start = Instant::now();
                 let result = tokio::time::timeout_at(
                     deadline,
-                    bounded(fanout, &id, adapter.search(query, 4)),
+                    bounded(fanout, &id, branch.free(adapter.search(query, 4))),
                 )
                 .await
                 .and_then(|v| v);
@@ -1027,7 +1053,7 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                     .saturating_sub(fanout.elapsed())
                     .min(Duration::from_millis(200));
                 let rerank = async { CompatibleReranker(url.parse()?).rank(q, &docs).await };
-                match timeout(crate::access::remaining(budget)?, rerank).await {
+                match timeout(crate::access::remaining(budget)?, root.free(rerank)).await {
                     Ok(Ok(scores)) => {
                         let mut ranked: Vec<_> = scores.into_iter().zip(docs).collect();
                         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));

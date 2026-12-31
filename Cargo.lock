@@ -1775,6 +1775,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "http",
  "libc",
  "regex",
  "reqwest",
@@ -1786,6 +1787,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

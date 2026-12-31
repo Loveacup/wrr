@@ -1,5 +1,7 @@
 pub mod auth;
 pub mod channels;
+pub mod budget;
+pub mod connectors;
 pub mod decision;
 pub mod doctor;
 pub mod feedback;

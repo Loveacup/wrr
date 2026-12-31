@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "connectors": [
+    {
+      "id": "public:hn", "price": "verified-free", "control": "Rust",
+      "transport": {"template":"rest-json", "endpoint":"https://hn.algolia.com/api/v1/search", "query":"query", "limit":"hitsPerPage", "fixed":{"tags":"story"}},
+      "output": {"rows":"/hits", "title":"/title", "key":"/objectID", "link":"https://news.ycombinator.com/item?id="}
+    },
+    {
+      "id": "public:wiki_en", "price": "verified-free", "control": "Earth",
+      "transport": {"template":"rest-json", "endpoint":"https://en.wikipedia.org/w/rest.php/v1/search/page", "query":"q", "limit":"limit"},
+      "output": {"rows":"/pages", "title":"/title", "key":"/key", "text":"/excerpt", "link":"https://en.wikipedia.org/wiki/"}
+    },
+    {
+      "id": "public:wiki_zh", "price": "verified-free", "control": "地球",
+      "transport": {"template":"rest-json", "endpoint":"https://zh.wikipedia.org/w/rest.php/v1/search/page", "query":"q", "limit":"limit"},
+      "output": {"rows":"/pages", "title":"/title", "key":"/key", "text":"/excerpt", "link":"https://zh.wikipedia.org/wiki/"}
+    }
+  ]
+}

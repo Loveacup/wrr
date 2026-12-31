@@ -63,6 +63,32 @@ Optional operator overlays may add extra groups (for example, a dedicated Reddit
 
 ---
 
+### Channels v2 and migration from the fetch bridge
+
+Use `wrr ask "Earth" --sources public:wiki_en` with an approved channels v2 manifest. The sample also includes `public:wiki_zh` and `public:hn`. Only verified free definitions run. A verification wall stops the selection immediately (CLI 2 or HTTP 422). Never retry with another key or a paid source. Use `wrr skill show channels-and-waterfall` for migration and weekly controls.
+
+Set `WRR_CHANNELS_FILE` to a private copy of `tools/channels.v2.example.json`, or keep the v1 provider overlays and groups in their original order, set `schema_version` to 2 and add the example's `connectors` array. No migration is required to run v1. A server pins one snapshot per selection. Replacing the file hot-loads a valid revision. A bad replacement preserves the previous revision and reports `X-WRR-Reload: retained` on connector requests. A fresh process has no previous revision.
+
+| Legacy search source | Declarative selection | Behavior |
+| --- | --- | --- |
+| `bridge:hn_algolia` | `public:hn` | HN stories with discussion links and titles |
+| `bridge:wiki_en` | `public:wiki_en` | English page excerpts |
+| `bridge:wiki_zh` | `public:wiki_zh` | Chinese page excerpts |
+
+These searches go directly to the official HTTPS JSON service. The bridge on port 18992 provides search and health. Keep the existing `fetch_bridge` configuration for legacy clients, cookie-dependent Bilibili and HTML-based YouTube. Plain public URL reads still use `ask` with the strict public transport. Never copy private manifests, authentication material or browser state into a shared repository.
+
+For HTTP use `POST /v1/connectors/search` with query scope and a body such as `{"sources":["public:hn"],"question":"Rust"}`. Only these two fields are accepted. The HTTP response contains items and the revision. CLI evidence goes through the usual subject store. No redirects are followed. A successful empty result is independent of control health.
+
+#### Operator approval
+
+The bundled approval list contains only the sample definitions. To approve a new service, independently review its official endpoint, free access, stable control and output schema. Set `WRR_CONNECTOR_POLICY` to a separate operator-controlled file containing only `schema_version` and approved `connectors`. Each definition must match in full. This list replaces the bundled approvals. Remove an entry here to stop its use immediately, including during an invalid channels reload. Missing or unreadable configured approval fails closed. Never derive approval from an untrusted manifest.
+
+* `rest-json` uses GET, a fixed HTTPS endpoint without query, a string query parameter and integer limit parameter. Optional `fixed` pairs are static. Output requires static `rows`, `title` and `key` pointers, an optional required `text` pointer and a fixed link prefix ending in a slash or `?id=`. Limits are eight pointer segments, 20 rows, 8 KiB per field and 512 KiB per response.
+* `streamable-mcp` uses a fixed `endpoint` and `tool`, protocol 2025-06-18, a fresh subject-bound session, and exactly `{query: string, limit: integer}`. Results use `structuredContent`. No discovery or server-initiated methods are allowed. Each frame is capped at 64 KiB and each response at 16 events. The entire operation has 2.1 seconds.
+* `opencli-json` requires an absolute `program` named opencli or opencli.exe, its `sha256`, a fixed `site` and `command` set to search. Approve only audited self-contained offline implementations. The process receives a clean environment, a temporary working directory and `--site-session ephemeral`. macOS also denies network access via sandbox-exec. Windows uses a kill-on-close Job Object for process cleanup and relies on the pinned offline executable for network policy.
+
+Schedule `wrr ask control --sources public:hn --weekly-probe` once a week per source. This substitutes the approved positive control and never grants paid authority. A second independent weekly empty control isolates the source as `empty_shell`. The next due control alone may probe it and a nonempty result restores service. Transport errors and challenges do not prove an empty shell. All attempts share the task budget. Caps round down and cost ceilings round up to microdollars. Only unsent reservations may be released.
+
 ## 3. Decision Backends & Model Scouts
 
 | Backend / Scout ID | Role | Notes |

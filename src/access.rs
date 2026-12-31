@@ -326,6 +326,7 @@ pub fn operate(op: Operator) -> Result<()> {
 pub struct Request {
     pub auth: AuthorizationContext,
     pub store: DiskStore,
+    pub(crate) budget: crate::budget::Root,
     action: String,
     started: std::time::Instant,
     legacy_policy: bool,
@@ -378,8 +379,18 @@ pub fn install(auth: AuthorizationContext, action: &str) -> Result<()> {
         drop(store.output_guard(&auth, action)?);
         consume(&auth.task_id)?;
     }
+    // Recovered work uses the same subject/task ledger. No automatic paid authority.
+    let budget = if action == "ask" {
+        let dir = crate::profile::resolved_state_dir().join("task-budgets");
+        std::fs::create_dir_all(&dir)?;
+        let key = crate::channels::sha256_hex(&serde_json::to_vec(&(&auth.subject_id, &auth.task_id))?);
+        crate::budget::Root::open(&dir.join(key), auth.max_cost_micro_usd)?
+    } else {
+        crate::budget::Root::new(auth.max_cost_micro_usd)
+    }.automatic();
     REQUEST.with(|slot| {
         *slot.borrow_mut() = Some(Request {
+            budget,
             auth,
             store,
             action: action.into(),

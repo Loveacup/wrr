@@ -165,6 +165,19 @@ async fn public_and_fake_paths_pin_both_families() {
     }
 }
 #[tokio::test]
+async fn connector_fake_dns_private_has_no_dispatch() {
+    let resolver = fixture(&[FAKE], answer("10.0.0.1"), answer(V6)).await;
+    for body in [None, Some(serde_json::json!({"method":"tools/call"}))] {
+        let outcome = resolver
+            .connector(URL.parse().unwrap(), body.as_ref(), None, || {
+                panic!("unexpected dispatch")
+            })
+            .await;
+        assert_eq!(outcome.unwrap_err().to_string(), "unverified_address");
+    }
+    assert!(resolver.log().sent.lock().unwrap().is_empty());
+}
+#[tokio::test]
 async fn unsafe_doh_never_retries_or_connects() {
     let empty = r#"{"Status":0}"#;
     for (a, aaaa) in [

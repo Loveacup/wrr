@@ -173,6 +173,8 @@ impl GroupConfig {
 pub struct ChannelsConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<crate::connectors::Connector>,
     #[serde(default = "default_true")]
     pub default_paid_locked: bool,
     #[serde(default)]
@@ -218,6 +220,8 @@ struct RawProviderOverlay {
 struct RawChannelsFile {
     #[serde(default = "default_schema_version")]
     schema_version: u32,
+    #[serde(default)]
+    connectors: Vec<crate::connectors::Connector>,
     #[serde(default)]
     default_paid_locked: Option<bool>,
     #[serde(default)]
@@ -602,6 +606,7 @@ pub fn builtin_default_channels() -> ChannelsConfig {
 
     ChannelsConfig {
         schema_version: 1,
+        connectors: Vec::new(),
         default_paid_locked: true,
         replace_defaults: false,
         providers,
@@ -690,11 +695,11 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
     ensure!(val.is_object(), "channels.json root must be a JSON object");
     scan_for_plaintext_secrets(&val, "$")?;
 
-    let incoming: RawChannelsFile = serde_json::from_value(val)
+    let incoming: RawChannelsFile = serde_json::from_slice(raw)
         .context("channels.json failed schema validation")?;
     ensure!(
-        incoming.schema_version == 1,
-        "unsupported channels.json schema_version {} (expected 1)",
+        (incoming.schema_version == 1 && incoming.connectors.is_empty()) || incoming.schema_version == 2,
+        "unsupported channels.json schema_version {} (expected 1 or 2)",
         incoming.schema_version
     );
     if let Some(ref cap) = incoming.cost_cap {
@@ -737,6 +742,10 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
         overlays.push(overlay);
     }
 
+    for c in &incoming.connectors {
+        c.validate()?;
+        ensure!(seen_providers.insert(c.id.clone()), "duplicate connector");
+    }
     let mut groups = incoming.groups;
     let mut seen_groups = BTreeSet::new();
     for grp in &mut groups {
@@ -790,6 +799,7 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
         }
         return Ok(ChannelsConfig {
             schema_version: incoming.schema_version,
+            connectors: incoming.connectors,
             default_paid_locked: incoming.default_paid_locked.unwrap_or(true),
             replace_defaults: true,
             providers,
@@ -801,6 +811,8 @@ pub fn parse_and_validate_channels(raw: &[u8]) -> Result<ChannelsConfig> {
     // Partial overlay onto built-in defaults by ID so overriding e.g. `restrictions`
     // preserves built-in `billing`, `disabled`, `disabled_reason`, `quota_group`, and `kind`.
     let mut base = builtin_default_channels();
+    base.schema_version = incoming.schema_version;
+    base.connectors = incoming.connectors;
     if incoming.cost_cap.is_some() {
         base.cost_cap = incoming.cost_cap.clone();
     }
@@ -1091,6 +1103,7 @@ impl ChannelsState {
 pub struct ChannelsManager {
     path: Option<PathBuf>,
     inner: RwLock<ChannelsState>,
+    reload: std::sync::Mutex<()>,
 }
 
 impl ChannelsManager {
@@ -1099,6 +1112,7 @@ impl ChannelsManager {
         let mgr = Self {
             path,
             inner: RwLock::new(initial),
+            reload: Default::default(),
         };
         let _ = mgr.snapshot();
         mgr
@@ -1112,6 +1126,7 @@ impl ChannelsManager {
         Self {
             path: None,
             inner: RwLock::new(ChannelsState::builtin(None, 0)),
+            reload: Default::default(),
         }
     }
 
@@ -1128,6 +1143,7 @@ impl ChannelsManager {
             return self.inner.read().expect("channels lock").clone();
         };
 
+        let _reload = self.reload.lock().expect("channels reload lock");
         let meta_res = std::fs::metadata(path);
         let (stat_changed, was_builtin, existing_seen_hash, current_stamp) = {
             let guard = self.inner.read().expect("channels lock");
@@ -1218,7 +1234,10 @@ impl ChannelsManager {
             return guard.clone();
         }
 
-        match parse_and_validate_channels(&raw) {
+        match parse_and_validate_channels(&raw).and_then(|config| {
+            config.check_approval(path)?;
+            Ok(config)
+        }) {
             Ok(cfg) => {
                 let next_seq = guard.seq.saturating_add(1);
                 let rev = format!("rev-{}-{}", next_seq, &hash[..12]);

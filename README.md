@@ -48,6 +48,8 @@ WRR unifies internal knowledge sources (`obsidian_qmd`, `linear`, optional `hind
 
 ## Core CLI Reference (9 legacy commands and evidence tools)
 
+Use `wrr ask "Earth" --sources public:wiki_en` with an approved channels v2 manifest. The sample also includes `public:wiki_zh` and `public:hn`. Only verified free definitions run. A verification wall stops the selection immediately (CLI 2 or HTTP 422). Never retry with another key or a paid source. Use `wrr skill show channels-and-waterfall` for migration and weekly controls.
+
 ### Evidence briefs and offline reading
 
 Use `wrr ask '<question>'` for a quick brief, `--brief structured` to preserve numeric lines or `--brief research` for quotations. The UTF-8 limits including the final newline are 2560, 4096 and 6144 bytes. For the complete evidence records and source results add `--raw`. Explicit `--sources`, `--group`, `--tags` and `--exclude` take comma-separated values. Unavailable sources are reported. `--no-brain` skips optional reranking. No paid provider is enabled by ask.
