@@ -740,17 +740,31 @@ impl Reranker for CompatibleReranker {
             "rerank_denied"
         );
         let body = json!({"model":"bge-reranker-v2-m3","query":q,"documents":docs.iter().map(|d|&d.text).collect::<Vec<_>>()});
-        let data = reqwest::Client::builder()
+        let mut response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?
             .post(self.0.clone())
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
             .await?;
+        let status = response.status();
+        crate::connectors::wall(&[], status.as_u16())?;
+        if response.headers().get("cf-mitigated").is_some_and(|v| v == "challenge") {
+            crate::connectors::wall(b"captcha", status.as_u16())?;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            let start = bytes.len().saturating_sub(1024);
+            let remaining = crate::connectors::MAX_BYTES - bytes.len();
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            crate::connectors::wall(&bytes[start..], status.as_u16())?;
+            ensure!(chunk.len() <= remaining, "rerank_response_limit");
+        }
+        crate::connectors::wall(&bytes, status.as_u16())?;
+        let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        crate::connectors::wall(&serde_json::to_vec(&data)?, status.as_u16())?;
+        ensure!(status.is_success(), "rerank_unavailable");
         let mut scores = vec![None; docs.len()];
         for row in data
             .get("results")
@@ -1059,6 +1073,7 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
                         docs = ranked.into_iter().map(|(_, d)| d).collect()
                     }
+                    Ok(Err(e)) if e.is::<web_extract::CaptchaRequiredError>() => return Err(e),
                     _ => gaps.push("degraded_offline rerank unavailable".into()),
                 }
             }

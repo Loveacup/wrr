@@ -23,7 +23,7 @@ mod process;
 mod tests;
 mod wire;
 const PUBLIC: &str = include_str!("../../tools/channels.v2.example.json");
-const MAX_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_BYTES: usize = 512 * 1024;
 const WEEK: i64 = 7 * 86400;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -403,7 +403,7 @@ fn inspect(v: &Value, depth: usize) -> Result<()> {
     }
     Ok(())
 }
-fn wall(bytes: &[u8], status: u16) -> Result<()> {
+pub(crate) fn wall(bytes: &[u8], status: u16) -> Result<()> {
     let text = String::from_utf8_lossy(bytes);
     let lower = text.to_ascii_lowercase();
     if matches!(status, 403 | 429)

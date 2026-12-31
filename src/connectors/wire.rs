@@ -76,7 +76,13 @@ impl Connector {
             Ok(())
         })
         .await
-        .map_err(|_| anyhow!("connector_transport"))?;
+        .map_err(|e| {
+            if e.is::<web_extract::CaptchaRequiredError>() {
+                e
+            } else {
+                anyhow!("connector_transport")
+            }
+        })?;
         let status = response.status();
         wall(&[], status.as_u16())?;
         if response

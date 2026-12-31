@@ -51,6 +51,21 @@ async fn offline_transports() {
     let call = |body: &str| response(200, "text/event-stream", body);
     access::scoped(async{
         access::install(crate::vfs::AuthorizationContext::local("cli","ask").unwrap(),"ask").unwrap();
+        for id in ["public:hn", "public:mcp_search"] {
+            let ids = [id.to_owned(), "public:wiki_en".to_owned()];
+            for status in [403, 429, 400] {
+                for ipv6 in [false, true] {
+                    let err = crate::public_egress::without_dispatch(
+                        status, ipv6, collect(&cfg, &ids, "Earth", false),
+                    ).await.unwrap_err();
+                    if status == 400 {
+                        assert_eq!(format!("{err:#}"), "connector_transport");
+                    } else {
+                        assert!(err.is::<web_extract::CaptchaRequiredError>(), "{id} {status} ipv6={ipv6}");
+                    }
+                }
+            }
+        }
         let run=|id:&'static str,frames:Vec<reqwest::Response>|{let cfg=&cfg;RESPONSES.scope(std::cell::RefCell::new(frames.into()),async move {collect(cfg,&[id.to_owned()],"Earth",false).await})};
         let rows=run("public:hn",vec![response(200,"application/json",r#"{"hits":[{"title":"Rust","objectID":"100"}]}"#)]).await.unwrap();assert_eq!(rows.len(),1);
         let rows=run("public:wiki_en",vec![response(200,"application/json",r#"{"pages":[{"title":"Earth","key":"Earth","excerpt":"Planet"}]}"#)]).await.unwrap();assert_eq!(rows.len(),1);

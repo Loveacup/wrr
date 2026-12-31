@@ -137,23 +137,23 @@ impl Resolver {
                 .stub
                 .as_ref()
                 .map_or(endpoint, |s| s.endpoint(endpoint));
-            let pair = tokio::join!(
-                query(&client, endpoint, host, "A"),
-                query(&client, endpoint, host, "AAAA")
-            );
             use Failure::*;
-            match pair {
-                (Ok(mut v4), Ok(v6)) => {
-                    v4.extend(v6);
-                    return Ok(v4);
-                }
-                (Err(Wall), _) | (_, Err(Wall)) => {
-                    return Err(crate::sources::web_extract::CaptchaRequiredError {
+            // Only a wall may cancel its sibling. Other failures must wait for
+            // both families before deciding whether a fallback is safe.
+            let family = async |kind| {
+                match query(&client, endpoint, host, kind).await {
+                    Err(Wall) => Err(crate::sources::web_extract::CaptchaRequiredError {
                         wall_kind: "verification_wall".into(),
                         url: endpoint.into(),
                         reason: "resolver denied request".into(),
-                    }
-                    .into())
+                    }),
+                    result => Ok(result),
+                }
+            };
+            match tokio::try_join!(family("A"), family("AAAA"))? {
+                (Ok(mut v4), Ok(v6)) => {
+                    v4.extend(v6);
+                    return Ok(v4);
                 }
                 (Err(Invalid), _) | (_, Err(Invalid)) => break,
                 _ => continue,
@@ -285,6 +285,10 @@ pub(crate) async fn connector(
         check()?;
         return Ok(response);
     }
+    #[cfg(test)]
+    if let Ok(resolver) = tests::CONNECTOR_RESOLVER.try_with(Arc::clone) {
+        return resolver.connector(url, body, session, check).await;
+    }
     Resolver {
         #[cfg(test)]
         stub: None,
@@ -302,5 +306,7 @@ pub(crate) async fn get(url: Url) -> Result<Response> {
     .await
 }
 
+#[cfg(test)]
+pub(crate) use tests::without_dispatch;
 #[cfg(test)]
 mod tests;

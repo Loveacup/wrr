@@ -81,6 +81,40 @@ async fn fixture(system: &[&str], a: String, aaaa: String) -> Resolver {
     });
     Resolver { stub: Some(stub) }
 }
+tokio::task_local! {
+    pub(super) static CONNECTOR_RESOLVER: Arc<Resolver>;
+}
+
+pub(crate) async fn without_dispatch<T>(
+    status: u16,
+    ipv6: bool,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let (a, aaaa) = if ipv6 {
+        (answer(V4), status.to_string())
+    } else {
+        (status.to_string(), answer(V6))
+    };
+    let resolver = Arc::new(fixture(&[FAKE], a, aaaa).await);
+    let result = CONNECTOR_RESOLVER.scope(resolver.clone(), work).await;
+    let log = resolver.log();
+    assert_eq!(log.lookups.lock().unwrap().len(), 1, "successor lookup");
+    assert!(log.sent.lock().unwrap().is_empty());
+    let queries = log.queries.lock().unwrap();
+    assert!(!queries.is_empty() && queries.iter().all(|q| q.starts_with("GET /primary?")));
+    result
+}
+
+#[tokio::test]
+async fn doh_wall_survives_stalled_sibling() {
+    for (a, aaaa) in [("403", "stall"), ("stall", "429")] {
+        let r = fixture(&[FAKE], a.into(), aaaa.into()).await;
+        let err = r.get(URL.parse().unwrap()).await.unwrap_err();
+        assert!(err.is::<crate::sources::web_extract::CaptchaRequiredError>());
+        assert!(r.log().sent.lock().unwrap().is_empty());
+    }
+}
+
 impl Resolver {
     fn log(&self) -> &Stub {
         self.stub.as_ref().unwrap()
