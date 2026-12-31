@@ -470,6 +470,8 @@ pub struct UsageSubjectSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UsageSummary {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub brief_counts:BTreeMap<String,u64>,
     pub ledger_file: String,
     pub total_entries: u64,
     pub malformed_lines: u64,
@@ -487,11 +489,18 @@ pub struct CostSummary {
     pub cost_capped_events: u64,
 }
 
+pub fn read_brief_counts(dir:&Path)->BTreeMap<String,u64>{
+    let mut counts:BTreeMap<String,u64>=std::fs::read(dir.join("usage-aggregate.json")).ok().and_then(|raw|serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    counts.retain(|key,_|matches!(key.split(':').collect::<Vec<_>>().as_slice(),[v,"standard"|"isolated","ask"|"inspect","true"|"false"] if v.len()<=24 && v.split('.').count()==3 && v.split('.').all(|n|n.parse::<u32>().is_ok())));
+    counts
+}
+
 /// Read-only, tolerant aggregator used by `wrr status` / `GET /v1/status`. Corrupt or partial
 /// lines are skipped and counted; a missing file is a clean zero summary.
 pub fn summarize_usage_ledger(state_dir: &Path) -> (UsageSummary, CostSummary) {
     let path = state_dir.join(USAGE_LEDGER_FILENAME);
     let mut summary = UsageSummary {
+        brief_counts:read_brief_counts(state_dir),
         ledger_file: USAGE_LEDGER_FILENAME.to_string(),
         ..Default::default()
     };

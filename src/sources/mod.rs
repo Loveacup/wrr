@@ -1503,9 +1503,18 @@ impl SourceRegistry {
         locator: &str,
         mut opts: OpenOptions,
     ) -> Result<OpenResponse> {
+        if crate::access::current().is_some(){drop(crate::access::output()?);}else{crate::vfs::AuthorizationContext::local(opts.caller_id.as_deref().unwrap_or("cli"),"open")?.check_legacy("open")?;}
         let loc = locator.trim();
         // Route classification is intentionally before any l0 redirect or DNS work.
         let id = classify_open_route_id(loc, opts.l0_only)?;
+        if crate::access::restricted(){
+            anyhow::ensure!(id=="obsidian_qmd" && !opts.allow_paid_extract && !opts.allow_paid_monid && !opts.l0_only,"delegation_denied");
+            opts.caller_allow_paid=Some(false);
+        }
+        if !opts.l0_only && self.is_disabled("tikhub-douyin") && opts.allow_paid_extract &&
+            url::Url::parse(loc).ok().is_some_and(|u| u.host_str().is_some_and(|h| h=="douyin.com" || h.ends_with(".douyin.com"))) {
+            anyhow::bail!("disabled douyin extractor");
+        }
         let ch_state_gate = self.channels_manager().snapshot();
         let active_profile = crate::profile::load_profile();
         let is_isolated = active_profile.is_isolated()

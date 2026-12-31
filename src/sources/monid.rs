@@ -1678,7 +1678,7 @@ impl MonidClient {
                 probe_now,
                 60,
             ) {
-                Ok(crate::quota_ledger::ProbeClaim::Claimed(attempt_ts)) => {
+                Ok(crate::quota_ledger::ProbeClaim::Claimed(attempt_ts,_lease)) => {
                     claimed_attempt = Some(attempt_ts);
                     tokio::join!(
                         self.get_balance(),

@@ -255,6 +255,9 @@ pub fn record_operation_to(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // A source error may quote an excerpt. Scoped operations retain only
+    // the reason code and aggregate metadata outside the generation store.
+    let raw_error_summary = if crate::access::current().is_some() { "" } else { raw_error_summary };
     let clean_summary: String = sanitize_error_text(raw_error_summary)
         .chars()
         .take(240)

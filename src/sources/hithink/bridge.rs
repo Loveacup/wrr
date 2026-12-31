@@ -105,12 +105,8 @@ impl Args {
         } else {
             local(&secrets, &args).await?
         };
-        if self.json {
-            println!("{value}")
-        } else {
-            println!("{}", serde_json::to_string_pretty(&value)?)
-        }
-        Ok(())
+        let text=if self.json {value.to_string()} else {serde_json::to_string_pretty(&value)?};
+        crate::delivery::emit(&format!("{text}\n"))
     }
 }
 fn installed() -> bool {

@@ -1082,11 +1082,11 @@ async fn m1_degraded_group_member_is_demoted_to_tail_but_explicit_sources_win() 
 
 fn synthetic_isolated_profile(tenant: &str) -> ProfileConfig {
     let tenant_specific = match tenant {
-        "aidali" => "x_public",
-        "zhongye" => "bilibili_public",
+        "sample-a" => "x_public",
+        "sample-b" => "bilibili_public",
         "shared" => "raw_md",
-        "person-dasheng" => "defuddle",
-        "person-naomi" => "html_parser",
+        "sample-d" => "defuddle",
+        "sample-e" => "html_parser",
         other => panic!("unexpected synthetic tenant {other}"),
     };
     ProfileConfig {
@@ -1110,7 +1110,7 @@ fn synthetic_isolated_profile(tenant: &str) -> ProfileConfig {
 
 #[tokio::test]
 async fn m1_all_five_isolated_seats_fail_closed_private_and_inherit_academic() {
-    for tenant in ["aidali", "zhongye", "shared", "person-dasheng", "person-naomi"] {
+    for tenant in ["sample-a", "sample-b", "shared", "sample-d", "sample-e"] {
         let profile = synthetic_isolated_profile(tenant);
         assert!(profile.is_isolated());
         assert!(profile.effective_github_public_only());
@@ -1147,7 +1147,7 @@ async fn m1_all_five_isolated_seats_fail_closed_private_and_inherit_academic() {
 #[tokio::test]
 async fn m1_isolated_seat_default_public_query_succeeds() {
     let dir = tempfile::tempdir().unwrap();
-    let profile = synthetic_isolated_profile("aidali");
+    let profile = synthetic_isolated_profile("sample-a");
     let calls = Arc::new(AtomicUsize::new(0));
     let sec = secrets(&[("BRAVE_API_KEY", "dummy-brave")]);
     let reg = SourceRegistry::new_local_only(sec.clone(), HashMap::new())
@@ -1850,7 +1850,7 @@ async fn m1_b5_automatic_query_never_forces_exa_when_brave_succeeds() {
 
 #[tokio::test]
 async fn m1_b6_five_distinct_isolated_configs_run_query_private_denied_public_ok_academic_zero() {
-    let tenants = ["aidali", "zhongye", "shared", "person-dasheng", "person-naomi"];
+    let tenants = ["sample-a", "sample-b", "shared", "sample-d", "sample-e"];
     let profiles: Vec<ProfileConfig> = tenants
         .iter()
         .map(|t| synthetic_isolated_profile(t))

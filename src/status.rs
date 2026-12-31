@@ -180,6 +180,20 @@ pub struct StatusReport {
 /// or embedded IPv4-like dotted quad (including underscore/prefix/suffix adjacent quads).
 /// Anything else is redacted as a whole string.
 pub fn sanitize_display_label(raw: &str) -> String {
+    sanitize_identifier(raw)
+}
+
+pub fn sanitize_group_name(raw: &str) -> String {
+    let label = raw.trim_matches(' ');
+    if label.is_empty() || label.len() > 64 || label.split(' ').any(|part| {
+        !matches!(part, "/" | "&" | "+") && sanitize_identifier(part) != part
+    }) || !label.starts_with(|c: char| c.is_ascii_alphanumeric()) || !label.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+        return "[redacted]".into();
+    }
+    label.to_owned()
+}
+
+fn sanitize_identifier(raw: &str) -> String {
     const REDACTED: &str = "[redacted]";
     let t = raw.trim();
     if t.is_empty() || t.len() > 64 {
@@ -749,7 +763,7 @@ pub fn build_status_report(
         }
         groups_out.push(GroupStatus {
             id: sanitize_display_label(&grp.id),
-            name: sanitize_display_label(&grp.name),
+            name: sanitize_group_name(&grp.name),
             routing: routing_str.to_string(),
             state: gstate,
             active_primary: active_primary.map(|p| sanitize_display_label(&p)),

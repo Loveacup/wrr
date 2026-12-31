@@ -233,6 +233,7 @@ impl RemoteHubClient {
     }
 
     pub fn may_fallback(&self, error: &anyhow::Error) -> bool {
+        if crate::access::restricted() || std::env::var_os("WRR_REMOTE_DELEGATION_FILE").is_some(){return false;}
         self.fallback
             && self.mode != RemoteMode::RemoteOnly
             && matches!(
@@ -377,6 +378,7 @@ impl RemoteHubClient {
     pub async fn probe_reachable_hub(
         &self,
     ) -> std::result::Result<(String, u64), RemoteHubProbeError> {
+        if crate::access::restricted() || crate::access::output().is_err(){return Err(RemoteHubProbeError::AuthFailed("authorization_denied".into()));}
         if self.urls.is_empty() {
             return Err(RemoteHubProbeError::NotConfigured);
         }
@@ -445,6 +447,7 @@ impl RemoteHubClient {
     }
 
     pub async fn hithink(&self, args: &[String]) -> Result<serde_json::Value> {
+        crate::access::remote("hithink")?;
         crate::sources::hithink::bridge::enabled()?;
         crate::sources::hithink::bridge::validate(args)?;
         if crate::profile::resolved_disable_remote_fallback() {
@@ -456,7 +459,7 @@ impl RemoteHubClient {
         if let Some(token) = self.secrets.get("WRR_SERVE_TOKEN").await {
             req = req.bearer_auth(token);
         }
-        let response = req.send().await.map_err(transport_error)?;
+        let response = crate::access::attach(req,&hub)?.send().await.map_err(transport_error)?;
         if response.status().as_u16() == 404 {
             anyhow::bail!("HTTP 404: remote hub does not support /v1/hithink");
         }
@@ -476,6 +479,7 @@ impl RemoteHubClient {
         payload: &RemoteQueryRequest,
         track_remote: bool,
     ) -> Result<QueryResponse> {
+        crate::access::remote("query")?;
         let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let direct = direct_protocol() && payload.judge.as_deref() != Some("heuristic");
@@ -512,6 +516,7 @@ impl RemoteHubClient {
         if let Some(a) = allowance.as_mut() {
             a.mark_dispatched();
         }
+        let req=crate::access::attach(req,&hub)?;
         let decoded: Result<QueryResponse> = if !direct {
             decode(req).await
         } else {
@@ -566,6 +571,7 @@ impl RemoteHubClient {
         locator: &str,
         opts: &OpenOptions,
     ) -> Result<OpenResponse> {
+        crate::access::remote("open")?;
         let (hub, _) = self.probe_reachable_hub().await?;
         let token = self.secrets.get("WRR_SERVE_TOKEN").await;
         let url = format!("{}/v1/open", hub);
@@ -631,6 +637,7 @@ impl RemoteHubClient {
         if let Some(a) = allowance.as_mut() {
             a.mark_dispatched();
         }
+        let req=crate::access::attach(req,&hub)?;
         let mut opened: OpenResponse = match decode(req).await {
             Ok(opened) => opened,
             Err(err) => {

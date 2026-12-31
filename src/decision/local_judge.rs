@@ -51,7 +51,7 @@ fn scoped_pair(base: &str, model: &str) -> bool {
 fn scoped_key() -> Option<String> {
     if !crate::remote::direct_protocol() { return None; }
     let p = crate::profile::load_profile();
-    if ["h200/qwen", HUB_GROUP, "gateway:magpie_nas"].iter()
+    if p.disabled_sources.iter().any(|id|id.trim().to_ascii_lowercase().ends_with("/qwen")) || ["local/qwen", HUB_GROUP, "gateway:magpie_nas"].iter()
         .any(|id| crate::profile::is_source_disabled_in(&p.disabled_sources, id)) {
         return None;
     }

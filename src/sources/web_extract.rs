@@ -1570,11 +1570,10 @@ pub fn resolve_webxtract_script() -> Option<std::path::PathBuf> {
             }
         }
     }
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tools")
-            .join("webxtract_extract.mjs"),
-    );
+    // Cargo provides this at runtime for development. Never embed a builder's home directory.
+    if let Some(root) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        candidates.push(Path::new(&root).join("tools").join("webxtract_extract.mjs"));
+    }
     candidates.push(std::path::PathBuf::from("tools").join("webxtract_extract.mjs"));
     candidates.into_iter().find(|p| p.is_file())
 }

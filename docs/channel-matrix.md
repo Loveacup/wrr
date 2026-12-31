@@ -77,6 +77,10 @@ Optional operator overlays may add extra groups (for example, a dedicated Reddit
 
 ## 4. Health & Status Contract (`wrr.status.v1`)
 
+Default status reads cached state without network probes. Use `--refresh-quotas` only for an explicitly authorized refresh. The quota cache preserves active probes, cooldowns and real balances. An unknown balance provides no authority to spend. Treat `configured_untested` as configuration evidence only.
+
+The read-only `usage_summary` and `cost_summary` read `usage-ledger.jsonl` from the selected state directory. Malformed lines are counted and skipped. Optional `usage_summary.brief_counts` aggregates only version, profile class, command and raw mode. No prompts, URLs, note contents or pointers belong in counters. Use `wrr gc --dry-run --days 14` to preview retention before a separately authorized `--apply`. A cleanup run does not revoke authority or confirm remote erasure.
+
 `GET /v1/status?view=summary|full[&group=<id>]` and `wrr status` report:
 - **6 runtime states**: `active_verified`, `configured_untested` (`attempts == 0`, `ok_rate: null`), `degraded` (`attempts > 0 && ok_count == 0`), `cooldown_429`, `quota_exhausted` (strictly dominates shorter `cooldown_429`), `empty_shell` (`bridge-freshness.json` `empty_shell_200` / `stale`).
 - **2 configuration states**: `disabled`, `missing_config`.

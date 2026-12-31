@@ -1006,23 +1006,25 @@ impl ResearchEngine {
         session_id: &str,
         question: &str,
         base_taint: &[String],
-    ) -> SessionLedger {
+    ) -> Result<SessionLedger> {
+        let _guard=crate::access::data()?;
         let dir = self
             .cache_dir
             .clone()
             .unwrap_or_else(crate::session::cache_root);
+        let dir=crate::access::session_dir(dir)?;
         let primary_path = SessionLedger::session_path_for_taint_in(&dir, session_id, base_taint);
         let untainted_path = SessionLedger::session_path_in(&dir, session_id);
         let mut ledger = if primary_path.is_file() {
             SessionLedger::load_or_create_at(&primary_path, session_id, question)
-        } else if !base_taint.is_empty() && untainted_path.is_file() {
+        } else if crate::access::current().is_none() && !base_taint.is_empty() && untainted_path.is_file() {
             // Read-only seed from untainted legacy session; writes go strictly to tainted namespace.
             SessionLedger::load_or_create_at(&untainted_path, session_id, question)
         } else {
             SessionLedger::new(session_id, question)
         };
         if !SessionLedger::is_restrictions_subset(&ledger.session_restrictions, base_taint) {
-            return SessionLedger::new(session_id, question);
+            return Ok(SessionLedger::new(session_id, question));
         }
         ledger
             .evidence_items
@@ -1039,7 +1041,8 @@ impl ResearchEngine {
                 );
             }
         }
-        ledger
+        drop(crate::access::output()?);
+        Ok(ledger)
     }
 
     fn save_session_ledger(
@@ -1077,8 +1080,13 @@ impl ResearchEngine {
             .cache_dir
             .clone()
             .unwrap_or_else(crate::session::cache_root);
+        let _guard=crate::access::data()?;
+        let dir=crate::access::session_dir(dir)?;
         let path = SessionLedger::session_path_for_taint_in(&dir, &ledger.session_id, &save_taint);
-        ledger.save_to(&path)?;
+        if let Some(r)=crate::access::current() {
+            ledger.updated_at=crate::types::now_rfc3339();
+            r.store.publish(&r.auth,"query",&path,&serde_json::to_vec_pretty(&ledger)?)?;
+        } else { ledger.save_to(&path)?; }
         Ok(path)
     }
 
@@ -1383,6 +1391,13 @@ impl ResearchEngine {
         mut emitter: Option<&mut (dyn FnMut(Value) + Send)>,
     ) -> Result<QueryResponse> {
         let mut opts = opts;
+        if let Some(r)=crate::access::current(){
+            r.auth.check("query")?;drop(crate::access::output()?);
+            if crate::access::restricted(){
+                anyhow::ensure!(opts.explicit_sources.as_ref().is_some_and(|ids|ids.len()==1 && ids[0]=="obsidian_qmd") && opts.groups.is_empty() && !opts.deep && !opts.allow_paid_monid && !r.auth.allowed_roots.is_empty(),"delegation_denied");
+                opts.judge_mode=JudgeMode::Heuristic;opts.allow_paid_providers=false;opts.max_cost_usd=None;opts.max_hops=1;
+            }
+        }else{crate::vfs::AuthorizationContext::local(opts.caller_id.as_deref().unwrap_or("cli"),"query")?.check_legacy("query")?;}
         opts.exclude_sources = crate::profile::normalize_source_ids(opts.exclude_sources);
         anyhow::ensure!(opts.tags.iter().all(|s| !s.trim().is_empty()), "empty tag");
         opts.tags = crate::profile::normalize_source_ids(opts.tags);
@@ -1694,7 +1709,7 @@ impl ResearchEngine {
                 || (opts.delivery_mode == DeliveryMode::Auto
                     && (!opts.tags.is_empty() || explicit_fast || !requested_groups.is_empty())));
         let mut router = self.router.clone();
-        if quick { router.mode = JudgeMode::Heuristic; }
+        if quick || crate::access::restricted() || crate::profile::resolved_obsidian_isolation_enabled() || !opts.tenant_taint.is_empty() { router.mode = JudgeMode::Heuristic; }
         // Hard-block explicitly requested `disabled_sources` before any routing or network call.
         if let Some(explicit) = &opts.explicit_sources {
             self.sources.reject_disabled(explicit)?;
@@ -1770,7 +1785,7 @@ impl ResearchEngine {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("wrr_{}", &Uuid::new_v4().to_string()[..8]));
-        let mut ledger = self.load_session_ledger(&session_id, &opts.question, &base_taint);
+        let mut ledger = self.load_session_ledger(&session_id, &opts.question, &base_taint)?;
         let prior_trace_len = ledger.hop_trace.len();
         if ledger.evidence_items.iter().any(|it| !eligible(&it.source) || opts.explicit_sources.as_ref().is_some_and(|ids| !ids.contains(&it.source))) {
             anyhow::bail!("session contains evidence outside current source scope");
@@ -2676,6 +2691,7 @@ impl ResearchEngine {
                     let is_remote_cascade = remote_wrr_adapters.contains_key(src_id);
                     let search_budget = cost_budget.clone();
                     search_futs.push(async move {
+                        let started = Instant::now();
                         let id = a_clone.id();
                         let mut last_error = None;
                         for (idx, query) in queries.iter().enumerate() {
@@ -2704,7 +2720,7 @@ impl ResearchEngine {
                             match &res {
                                 Ok((items, _)) if !items.is_empty() || idx + 1 == queries.len() => {
                                     Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
-                                    return (id.to_owned(), res);
+                                    return (id.to_owned(), res, started.elapsed());
                                 }
                                 Ok(_) => {
                                     Self::record_op(op_cache_dir.as_ref(), id, elapsed, true, FaultClass::None, "ok", "");
@@ -2718,7 +2734,7 @@ impl ResearchEngine {
                             }
                         }
                         let final_res = last_error.unwrap_or_else(|| Ok((Vec::new(), Value::Null)));
-                        (id.to_owned(), final_res)
+                        (id.to_owned(), final_res, started.elapsed())
                     });
                 }
             }
@@ -2729,7 +2745,9 @@ impl ResearchEngine {
                 search_stream.push(fut);
             }
             let mut parallel_outputs: Vec<(String, Result<(Vec<EvidenceItem>, Value)>)> = Vec::new();
-            while let Some((src, res)) = search_stream.next().await {
+            let mut timings = std::collections::HashMap::new();
+            while let Some((src, res, elapsed)) = search_stream.next().await {
+                timings.insert(src.clone(), elapsed.as_millis());
                 if let Err(err) = &res {
                     if let Some(ce) = err.downcast_ref::<crate::sources::web_extract::CaptchaRequiredError>() {
                         return Err(ce.clone().into());
@@ -2837,6 +2855,8 @@ impl ResearchEngine {
             let mut first_captcha_err: Option<crate::sources::web_extract::CaptchaRequiredError> =
                 None;
             for (src, res) in search_outputs {
+                let key = src.clone();
+                let status = if res.is_ok() {"ok"} else {"error"};
                 match res {
                     Ok((mut items, meta)) => {
                         let mut meta = if meta.is_null() { json!({}) } else { meta };
@@ -2948,6 +2968,13 @@ impl ResearchEngine {
                             }
                             source_errors.insert(src, sanitize_error_text(&reason));
                         }
+                    }
+                }
+                if let Some(ms) = timings.get(&key) {
+                    let meta = source_metadata.entry(key).or_insert_with(|| json!({}));
+                    if let Some(map) = meta.as_object_mut() {
+                        map.insert("latency_ms".into(), json!(ms));
+                        map.entry("status").or_insert(json!(status));
                     }
                 }
             }

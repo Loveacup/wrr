@@ -12,6 +12,14 @@ pub mod secrets;
 pub mod serve;
 pub mod session;
 pub mod setup;
+pub mod skill;
+pub mod vfs;
+pub mod access;
+pub mod delivery;
+#[cfg(windows)]
+mod windows_acl;
+pub mod brief;
+pub mod ranking;
 pub mod sources;
 pub mod status;
 pub mod telemetry;

@@ -222,7 +222,7 @@ pub async fn run_serve(bind_str: &str) -> Result<()> {
     eprintln!(
         "wrr {} listening on http://{} (auth={})",
         env!("CARGO_PKG_VERSION"),
-        addr,
+        listener.local_addr()?,
         auth_label
     );
     serve_listener(listener, state).await
@@ -238,7 +238,8 @@ pub async fn serve_listener(listener: TcpListener, state: Arc<ServeState>) -> Re
     }
 }
 
-pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
+pub async fn handle_connection(stream:TcpStream,state:Arc<ServeState>)->Result<()> {crate::access::scoped(Box::pin(dispatch(stream,state))).await}
+async fn dispatch(mut stream: TcpStream, state: Arc<ServeState>) -> Result<()> {
     let mut audit = Audit {
         started: std::time::Instant::now(), route: "unknown",
         source: match stream.peer_addr() {
@@ -302,6 +303,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
 
     let raw_path = req.target.split('?').next().unwrap_or_default();
     audit.route = match raw_path {
+        "/v1/vfs/inspect" => "/v1/vfs/inspect",
         "/v1/health" => "/v1/health",
         "/v1/status" => "/v1/status",
         "/v1/doctor" => "/v1/doctor",
@@ -402,8 +404,38 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         .split_once('?')
         .unwrap_or((req.target.as_str(), ""));
 
+    let action = match path {
+        "/v1/query" | "/v1/query-direct-v1" => Some("query"),
+        "/v1/open" => Some("open"), "/v1/hithink" => Some("hithink"),
+        "/v1/status" => Some("status"), "/v1/doctor" => Some("doctor"), _ => None,
+    };
+    let action=action.or_else(||(path=="/v1/vfs/inspect").then_some("inspect"));
+    if let Some(action)=action {
+        let identity=if caller.is_owner {"cli"}else{&caller.id};
+        if crate::vfs::AuthorizationContext::received(identity,action,req.headers.get("x-wrr-delegation").map(String::as_str)).and_then(|a|{a.check_legacy(action)?;crate::access::install(a,action)}).is_err(){
+            audit.respond(&mut stream,401,"Unauthorized",&json!({"error":"authorization_denied"})).await?;
+            return Ok(());
+        }
+    }
     let mut extra_headers: Vec<(String, String)> = Vec::new();
     let (status, reason, body_val) = match (req.method.as_str(), path) {
+        ("GET", "/v1/vfs/inspect") => {
+            use crate::vfs::{DiskStore,EvidenceStore,now};
+            if !state.auth.has_auth_configured() || !caller.has_scope(CallerScope::Open) || caller.id=="loopback" {
+                (401,"Unauthorized",json!({"error":"authorization_denied"}))
+            } else {
+                let read = || -> Result<Value> {
+                    let a=crate::access::current().ok_or_else(||anyhow::anyhow!("missing_grant"))?.auth;
+                    let pointer=url::form_urlencoded::parse(query_str.as_bytes()).find(|(k,_)|k=="pointer").ok_or_else(||anyhow::anyhow!("missing_pointer"))?.1;
+                    let store=DiskStore::local(&a)?;
+                    let blob=store.stat(&a,&pointer,now())?;
+                    anyhow::ensure!(blob.doc.taint.public() && caller.tenant_taint.is_empty(),"vfs_blob_remote_only");
+                    let value=serde_json::to_value(crate::access::Published::issue(blob)?)?;
+                    Ok(value)
+                };
+                match read(){Ok(v)=>(200,"OK",v),Err(_)=>(404,"Not Found",json!({"error":"vfs_blob_remote_only"}))}
+            }
+        }
         ("GET", "/v1/health") => (
             200,
             "OK",
@@ -745,6 +777,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                                 .transpose()
                                 .unwrap_or(Some(JudgeMode::Auto))
                                 .unwrap_or(JudgeMode::Auto);
+                            let jmode=if crate::access::restricted(){JudgeMode::Heuristic}else{jmode};
                             let mode_was_explicit = payload.mode.is_some();
                             let mut dmode = payload
                                 .mode
@@ -802,7 +835,7 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
                             {
                                 (403, "Forbidden", json!({"error":"direct_protocol_required"}))
                             } else {
-                                match eng_ref.run_query(opts).await {
+                                match Box::pin(eng_ref.run_query(opts)).await {
                                     Err(e)
                                         if e.downcast_ref::<crate::decision::DirectDenied>()
                                             .is_some_and(|e| e.0 == 429)
@@ -860,9 +893,11 @@ pub async fn handle_connection(mut stream: TcpStream, state: Arc<ServeState>) ->
         _ => (404, "Not Found", json!({"error": "endpoint not found"})),
     };
 
-    audit
-        .respond_with_headers(&mut stream, status, reason, &body_val, &extra_headers)
-        .await?;
+    let protected=crate::access::current().is_some();
+    let response=audit.respond_with_headers(&mut stream,status,reason,&body_val,&extra_headers);
+    if protected {
+        tokio::time::timeout(Duration::from_millis(2500),response).await??;
+    }else{response.await?;}
     drop(permit);
     Ok(())
 }
@@ -912,6 +947,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest> 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
+            if matches!(key.as_str(),"authorization"|"x-wrr-delegation") && headers.contains_key(&key){return Err(anyhow!("duplicate authorization"));}
             if key == "x-wrr-hop" && headers.contains_key(&key) {
                 return Err(anyhow!("duplicate X-WRR-Hop"));
             }
@@ -995,8 +1031,21 @@ impl Audit {
             }
         }
         header.push_str("Connection: close\r\n\r\n");
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(&body).await?;
+        for mut bytes in [header.as_bytes(), body.as_slice()] {
+            while !bytes.is_empty() {
+                stream.writable().await?;
+                let result = {
+                    let _gate = crate::access::output()?;
+                    stream.try_write(&bytes[..bytes.len().min(16384)])
+                };
+                match result {
+                    Ok(0) => return Err(anyhow!("connection_closed")),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         stream.flush().await?;
         Ok(())
     }

@@ -253,7 +253,24 @@ fn load_cache_unlocked(cache_dir: &Path) -> QuotaCache {
 /// Reads the persisted quota cache. Missing, corrupt, or schema-invalid files degrade safely to an
 /// empty cache and never panic or crash the server.
 pub fn load_quota_cache(cache_dir: &Path) -> QuotaCache {
-    load_cache_unlocked(cache_dir)
+    let cache = load_cache_unlocked(cache_dir);
+    let now = now_unix_secs();
+    let stale = |e: &QuotaEntry| e.fetched_at_unix == 0
+        && e.fetched_at == rfc3339_from_unix(0)
+        && e.error_code.is_none() && e.remaining.is_none() && e.limit.is_none()
+        && e.balance_usd.is_none() && e.held_usd.is_none() && e.free_credit_usd.is_none()
+        && e.credits_used.is_none() && e.reset_at.is_none() && e.free_pool.is_none()
+        && !entry_is_fresh_or_cooling(e, now)
+        && e.last_attempt_at_unix.is_none_or(|t| now.saturating_sub(t) >= effective_ttl(&e.provider, e.ttl_seconds).max(60));
+    if !cache.entries.values().any(stale) { return cache; }
+    let Ok(_guard) = acquire_file_lock(&quota_cache_lock_path(cache_dir)) else {return cache};
+    let mut current = load_cache_unlocked(cache_dir);
+    let before = current.entries.len();
+    current.entries.retain(|id,e| !stale(e) || !matches!(crate::session::try_acquire_file_lock(&probe_lock(cache_dir,id)),Ok(Some(_))));
+    if current.entries.len() != before {
+        let _ = save_quota_cache(cache_dir, &current);
+    }
+    current
 }
 
 /// Writes the cache atomically via temp file + cross-platform rename (0600 on Unix) using the
@@ -488,9 +505,9 @@ fn cached_probe_skip_reason(cache_dir: &Path, provider: &str, now_unix: u64) -> 
     Some(if fresh { "fresh" } else { "cooldown" })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn probe_lock(cache_dir:&Path,id:&str)->PathBuf{cache_dir.join(format!("probe-{}.lock",crate::vfs::digest(id.as_bytes())))}
 pub(crate) enum ProbeClaim {
-    Claimed(u64),
+    Claimed(u64,crate::session::FileLockGuard),
     Fresh,
     Cooling,
 }
@@ -501,6 +518,7 @@ pub(crate) fn claim_probe_slot(
     now_unix: u64,
     cooldown: u64,
 ) -> Result<ProbeClaim> {
+    let Some(lease)=crate::session::try_acquire_file_lock(&probe_lock(cache_dir,provider))? else{return Ok(ProbeClaim::Cooling)};
     update_cache_locked(cache_dir, |cache| {
         if let Some(entry) = cache.entries.get(provider) {
             if entry.source_kind == SOURCE_ISOLATED_SUPPRESSED {
@@ -535,7 +553,7 @@ pub(crate) fn claim_probe_slot(
         let attempt_ts = now_unix.max(entry.last_attempt_at_unix.unwrap_or(0));
         entry.last_attempt_at_unix = Some(attempt_ts);
         entry.cooldown_seconds = effective_cooldown(provider, cooldown);
-        Ok(ProbeClaim::Claimed(attempt_ts))
+        Ok(ProbeClaim::Claimed(attempt_ts,lease))
     })
 }
 
@@ -807,7 +825,7 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("monid:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "monid", now_unix, 60) {
-            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_monid(bases, secrets, cache_dir).await {
+            Ok(ProbeClaim::Claimed(attempt_ts,_lease)) => match probe_monid(bases, secrets, cache_dir).await {
                 Ok(entry) => {
                     if record_probe_success(
                         cache_dir,
@@ -855,7 +873,7 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("tikhub:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "tikhub", now_unix, 60) {
-            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_tikhub(bases, secrets, cache_dir).await {
+            Ok(ProbeClaim::Claimed(attempt_ts,_lease)) => match probe_tikhub(bases, secrets, cache_dir).await {
                 Ok(entry) => {
                     if record_probe_success(
                         cache_dir,
@@ -910,7 +928,7 @@ pub async fn refresh_quotas_with_bases(
         outcome.skipped.push("tavily:unconfigured".to_string());
     } else {
         match claim_probe_slot(cache_dir, "tavily", now_unix, TAVILY_COOLDOWN_SECS) {
-            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_tavily_usage(bases, secrets, cache_dir).await {
+            Ok(ProbeClaim::Claimed(attempt_ts,_lease)) => match probe_tavily_usage(bases, secrets, cache_dir).await {
                 Ok(entry) => {
                     if record_probe_success(
                         cache_dir,
@@ -960,7 +978,7 @@ pub async fn refresh_quotas_with_bases(
         outcome.errors.insert("github".into(), "untrusted_endpoint_blocked".into());
     } else {
         match claim_probe_slot(cache_dir, "github", now_unix, 60) {
-            Ok(ProbeClaim::Claimed(attempt_ts)) => match probe_github_rate_limit(profile, secrets, bases, cache_dir).await {
+            Ok(ProbeClaim::Claimed(attempt_ts,_lease)) => match probe_github_rate_limit(profile, secrets, bases, cache_dir).await {
                 Ok(entry) => {
                     if record_probe_success(
                         cache_dir,

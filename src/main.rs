@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use std::io::{self, Write};
+
 use std::path::PathBuf;
 use wrr::channels::ChannelsManager;
 use wrr::decision::JudgeMode;
@@ -14,6 +14,7 @@ use wrr::remote::RemoteMode;
 use wrr::secrets::SecretStore;
 use wrr::serve::run_serve;
 use wrr::setup::run_setup;
+use wrr::skill::{list_report, show_report};
 use wrr::sources::web_extract::CaptchaRequiredError;
 use wrr::status::{build_status_report, StatusView};
 use wrr::types::{DeliveryMode, OpenDepth, OpenOptions, OpenResponse, QueryResponse};
@@ -36,8 +37,19 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Local grant administration and revocation receipts
+    Access {#[command(subcommand)] command:wrr::access::Operator},
+    /// Return a bounded brief with evidence pointers
+    Ask(wrr::brief::Ask),
+    /// Read one or more evidence pointers
+    Inspect(wrr::brief::Inspect),
     /// Read-only financial data through hithink-finance
     Hithink(wrr::sources::hithink::bridge::Args),
+    /// Show read-only embedded WRR skill documentation (never installs anything)
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
+    },
     /// Run a verified gateway query (deterministic fast-path by default)
     Query {
         /// Question or exact identifier (DOI, arXiv ID, OpenAlex W-ID, Linear key, crate/pypi/npm, GitHub URL, Obsidian note)
@@ -210,6 +222,21 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum SkillCommands {
+    /// Show an embedded documentation topic (default: overview)
+    Show {
+        /// Topic: overview|groups-and-status|channels-and-waterfall|cli-and-json
+        topic: Option<String>,
+        /// List available topics and source docs
+        #[arg(long)]
+        list: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn parse_line_range(raw: &str) -> Result<(usize, usize)> {
     let (s, e) = raw
         .split_once(':')
@@ -263,28 +290,20 @@ fn validate_max_monid_usd(max_monid_usd: f64) -> Result<f64> {
     Ok(max_monid_usd)
 }
 
+macro_rules! deliver_line {
+    ($($arg:tt)*) => { wrr::delivery::emit(&format!("{}\n",format_args!($($arg)*)))? };
+}
 fn print_query_response(resp: &QueryResponse, json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(resp)?);
+        deliver_line!("{}", serde_json::to_string_pretty(resp)?);
     } else {
-        println!(
-            "Session: {} (mode={}, hops={}/{}, judge={})",
-            resp.session_id,
-            resp.delivery_mode,
-            resp.hops_executed,
-            resp.max_hops,
-            resp.judgment.backend_used
-        );
-        println!("{}", resp.summary);
-        for (id, route) in &resp.source_metadata {
-            println!("  {id} {route}");
+        deliver_line!("{}", resp.summary);
+        if !resp.source_errors.is_empty() {
+            eprintln!("Some sources unavailable. Use --json for details.");
         }
-        for (id, error) in &resp.source_errors {
-            eprintln!("  {id} {error}");
-        }
-        println!("\nCitations ({}):", resp.citations.len());
+        deliver_line!("\nCitations ({}):", resp.citations.len());
         for c in &resp.citations {
-            println!(
+            deliver_line!(
                 "  [{}] {} — {} ({})",
                 c.index, c.title, c.locator, c.source_family
             );
@@ -295,13 +314,13 @@ fn print_query_response(resp: &QueryResponse, json: bool) -> Result<()> {
 
 fn print_open_response(resp: &OpenResponse, json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(resp)?);
+        deliver_line!("{}", serde_json::to_string_pretty(resp)?);
     } else {
-        println!(
+        deliver_line!(
             "# {} ({}, depth={:?}, lines={:?}/{})",
             resp.title, resp.source, resp.read_depth, resp.line_range, resp.total_lines
         );
-        println!("{}", resp.content);
+        deliver_line!("{}", resp.content);
     }
     Ok(())
 }
@@ -355,7 +374,7 @@ fn check_direct_query(cli: &Cli) -> Option<()> {
         Some(path) if path.try_exists().ok()? => profile::validate_profile_file(&path).ok()?,
         _ => profile::ProfileConfig::default(),
     };
-    if ["h200/qwen", "group/lllm", "gateway:magpie_nas"].iter()
+    if p.disabled_sources.iter().any(|id|id.trim().to_ascii_lowercase().ends_with("/qwen")) || ["local/qwen", "group/lllm", "gateway:magpie_nas"].iter()
         .any(|id| profile::is_source_disabled_in(&p.disabled_sources, id))
         || p.remote_serve_url.is_some() || !p.remote_serve_urls.is_empty()
         || !p.remote_preferred_sources.is_empty() || p.opencli_remote_ssh.is_some()
@@ -372,6 +391,13 @@ fn check_direct_query(cli: &Cli) -> Option<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // `skill show` reads build-embedded documentation only: no network, no
+    // state, no profile, and no credentials. Dispatch it before profile or
+    // direct-hub access checks so broken/missing profile configuration or a
+    // residual WRR_DIRECT_HUB_KEY cannot block offline documentation access.
+    if let Commands::Skill { command } = &cli.command {
+        return run_skill(command);
+    }
     check_direct_query(&cli).ok_or_else(|| anyhow!("direct_access_denied"))?;
     // Set before the async runtime starts so no other thread observes the environment change.
     if let Some(p) = &cli.profile {
@@ -379,6 +405,10 @@ fn main() -> Result<()> {
         std::env::set_var("WRR_PROFILE_PATH", p);
     }
     install_explicit_profile()?;
+    if matches!(cli.command,Commands::Ask(_)|Commands::Inspect(_)) {
+        // Bound even a stalled filesystem, blocking resolver or subprocess shutdown.
+        std::thread::spawn(||{std::thread::sleep(std::time::Duration::from_millis(2900));eprintln!("request_deadline_exceeded");std::process::exit(1)});
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // Unoptimized query and doctor futures exceed the default MSVC main stack.
     #[cfg(all(windows, debug_assertions))]
@@ -396,9 +426,82 @@ fn main() -> Result<()> {
     runtime.block_on(run(cli))
 }
 
-async fn run(cli: Cli) -> Result<()> {
+fn run_skill(command: &SkillCommands) -> Result<()> {
+    match command {
+        SkillCommands::Show { topic, list, json } => {
+            if *list {
+                if topic.is_some() {
+                    anyhow::bail!("--list cannot be combined with a topic argument");
+                }
+                let report = list_report()?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "WRR skill topics (schema={}, installed={}, embedded read-only preview):",
+                        report.schema_version, report.installed
+                    );
+                    for item in &report.topics {
+                        println!(
+                            "  {:<24} {:>6} bytes  [{}]  {}",
+                            item.id,
+                            item.content_bytes,
+                            item.source_docs.join(", "),
+                            item.description
+                        );
+                    }
+                    println!("Use: wrr skill show <topic> [--json]");
+                }
+            } else {
+                let report = show_report(topic.as_deref())?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("Topic: {} — {}", report.topic, report.title);
+                    println!(
+                        "Source: {} (embedded at build time; read-only preview; installed={})",
+                        report.source_docs.join(", "),
+                        report.installed
+                    );
+                    println!();
+                    println!("{}", report.content);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run(cli:Cli)->Result<()> {wrr::access::scoped(Box::pin(dispatch(cli))).await}
+async fn dispatch(cli: Cli) -> Result<()> {
+    use wrr::vfs::AuthorizationContext;
+    if let Commands::Access{command}=cli.command{return wrr::access::operate(command);}
+    let action = match &cli.command {
+        Commands::Access{..}=>unreachable!(),
+        Commands::Ask(_) => "ask", Commands::Inspect(_) => "inspect",
+        Commands::Query{..} => "query", Commands::Open{..} => "open",
+        Commands::Status{..} => "status", Commands::Doctor{..} => "doctor",
+        Commands::Hithink(_) => "hithink", Commands::Serve{..} => "serve",
+        Commands::Gc{..} => "gc", Commands::Feedback{..} => "feedback",
+        Commands::Setup{..} => "setup", Commands::Skill{command} => return run_skill(command),
+    };
+    let grant = AuthorizationContext::local("cli",action)?;
+    grant.check_legacy(action)?;
+    if action!="serve" {wrr::access::install(grant,action)?;}
     match cli.command {
+        Commands::Access{..}=>unreachable!(),
+        Commands::Ask(args) => {
+            if let Err(error) = wrr::brief::ask(args).await {
+                if error.is::<CaptchaRequiredError>() {
+                    eprintln!("verification_wall");
+                    std::process::exit(2);
+                }
+                return Err(error);
+            }
+        }
+        Commands::Inspect(args) => wrr::brief::inspect(args).await?,
         Commands::Hithink(args) => args.run().await?,
+        Commands::Skill { command } => run_skill(&command)?,
         Commands::Query {
             question,
             context,
@@ -425,6 +528,7 @@ async fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             let judge_mode = JudgeMode::from_str_cli(&judge)?;
+            let judge_mode=if wrr::access::restricted(){JudgeMode::Heuristic}else{judge_mode};
             let mut delivery_mode = DeliveryMode::from_str_cli(&mode)?;
             if !deep
                 && !matches!(judge_mode, JudgeMode::Local | JudgeMode::Jev)
@@ -477,11 +581,10 @@ async fn run(cli: Cli) -> Result<()> {
             .with_depth(deep, max_hops);
 
             if delivery_mode == DeliveryMode::Staged {
-                let mut stdout = io::stdout();
+                let mut emission = Ok(());
                 let mut emit = |ev: serde_json::Value| {
                     if let Ok(line) = serde_json::to_string(&ev) {
-                        let _ = writeln!(stdout, "{}", line);
-                        let _ = stdout.flush();
+                        if emission.is_ok() { emission=wrr::delivery::emit(&format!("{line}\n")); }
                     }
                 };
                 if let Err(err) = engine.run_query_with_emitter(opts, Some(&mut emit)).await {
@@ -491,9 +594,10 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                     return Err(err);
                 }
+                emission?;
             } else {
                 match engine.run_query(opts).await {
-                    Ok(resp) => print_query_response(&resp, json)?,
+                    Ok(resp) => {print_query_response(&resp, json)?},
                     Err(err) => {
                         if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
                             if json {
@@ -576,7 +680,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;
             match res {
-                Ok(resp) => print_open_response(&resp, json)?,
+                Ok(resp) => {print_open_response(&resp, json)?},
                 Err(err) => {
                     if let Some(ce) = err.downcast_ref::<CaptchaRequiredError>() {
                         if json {
@@ -610,13 +714,13 @@ async fn run(cli: Cli) -> Result<()> {
                 view_mode,
             );
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                deliver_line!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
+                deliver_line!(
                     "WRR Status (schema={}, v={}, rev={}, stale={}):",
                     report.schema_version, report.version, report.config_revision, report.stale
                 );
-                println!(
+                deliver_line!(
                     "  providers: total={} active_verified={} configured_untested={} degraded={} cooldown_429={} quota_exhausted={} empty_shell={} disabled={} missing_config={}",
                     report.summary.total_providers,
                     report.summary.active_verified,
@@ -628,7 +732,7 @@ async fn run(cli: Cli) -> Result<()> {
                     report.summary.disabled,
                     report.summary.missing_config,
                 );
-                println!(
+                deliver_line!(
                     "  groups: total={} healthy={} failover={} degraded={} down={} default_paid_locked={}",
                     report.summary.total_groups,
                     report.summary.healthy_groups,
@@ -639,7 +743,7 @@ async fn run(cli: Cli) -> Result<()> {
                 );
                 if let Some(ref groups) = report.groups {
                     for g in groups {
-                        println!(
+                        deliver_line!(
                             "  - {} ({}, {}): primary={}",
                             g.id,
                             g.routing,
@@ -651,7 +755,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(ref providers) = report.providers {
                     for p in providers {
                         if let Some(ref detail) = p.detail {
-                            println!("  * {} [{}]: {}", p.id, p.state, detail);
+                            deliver_line!("  * {} [{}]: {}", p.id, p.state, detail);
                         }
                     }
                 }
@@ -660,18 +764,20 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Doctor { live, json } => {
             let report = run_doctor(live).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                deliver_line!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
+                use std::fmt::Write;
+                let mut text = String::new();
+                writeln!(text,
                     "WRR Doctor (live={}, cache={}):",
                     report.live_probed, report.cache_path
-                );
-                println!("Remote hub {}", report.remote_hub);
+                )?;
+                writeln!(text, "Remote hub {}", report.remote_hub)?;
                 for (id, route) in &report.source_routes {
-                    println!("  {id} {route}");
+                    writeln!(text, "  {id} {route}")?;
                 }
                 for ch in &report.channels {
-                    println!(
+                    writeln!(text,
                         "  [{:?}] {:<24} {:<16} {}ms — {}",
                         ch.status,
                         ch.id,
@@ -680,8 +786,9 @@ async fn run(cli: Cli) -> Result<()> {
                             .map(|m| m.to_string())
                             .unwrap_or_else(|| "-".into()),
                         ch.detail
-                    );
+                    )?;
                 }
+                wrr::delivery::emit(&text)?;
             }
         }
         Commands::Serve { bind } => {
@@ -690,10 +797,10 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Setup { channel, json } => {
             let report = run_setup(channel.as_deref()).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                deliver_line!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("WRR Setup (v{}):", report.version);
-                println!("  Ready ({}): {}", report.ready_channels.len(), report.ready_channels.join(", "));
+                deliver_line!("WRR Setup (v{}):", report.version);
+                deliver_line!("  Ready ({}): {}", report.ready_channels.len(), report.ready_channels.join(", "));
                 let groups = [
                     ("missing_config", &report.missing_config),
                     ("expired_auth_or_session", &report.expired_auth_or_session),
@@ -702,11 +809,11 @@ async fn run(cli: Cli) -> Result<()> {
                 ];
                 for (name, items) in groups {
                     if !items.is_empty() {
-                        println!("\n[{}] ({}):", name, items.len());
+                        deliver_line!("\n[{}] ({}):", name, items.len());
                         for it in items {
-                            println!("  - {}: {}", it.channel, it.detail);
+                            deliver_line!("  - {}: {}", it.channel, it.detail);
                             for step in &it.remediation {
-                                println!("      * {}", step);
+                                deliver_line!("      * {}", step);
                             }
                         }
                     }
@@ -716,16 +823,16 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Feedback { limit, out, json } => {
             let report = run_feedback(limit, out.as_deref()).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                deliver_line!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
+                deliver_line!(
                     "WRR Feedback (v{}, auto_submitted={}, drafts={}):",
                     report.version,
                     report.auto_submitted,
                     report.draft_files.len()
                 );
                 for agg in &report.aggregates {
-                    println!(
+                    deliver_line!(
                         "  [{}] {} ({:?}/{}) x{} -> {}",
                         agg.fingerprint,
                         agg.channel,
@@ -744,9 +851,9 @@ async fn run(cli: Cli) -> Result<()> {
             let cache_dir = resolved_cache_dir();
             let report = wrr::session::gc_cache(&cache_dir, days, apply)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                deliver_line!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
+                deliver_line!(
                     "WRR GC (dry_run={}, days={}): sessions_scanned={} expired_sessions={} removed_sessions={} orphan_locks={} removed_orphan_locks={} skipped_active_locks={} skipped_held_sessions={} operations_bytes={} operations_rotated={} archive={}",
                     report.dry_run,
                     report.days,

@@ -306,6 +306,7 @@ impl DecisionRouter {
     }
 
     fn ordered_judges_for_stage(&self, stage: &str) -> Vec<Arc<dyn DecisionJudge>> {
+        if crate::profile::resolved_obsidian_isolation_enabled() { return vec![self.heuristic.clone()]; }
         match self.mode {
             JudgeMode::Local => vec![
                 self.local.clone(),
@@ -501,7 +502,7 @@ impl DecisionRouter {
 
     async fn try_planner<T>(&self, call: impl Future<Output = Result<T>>) -> Result<Option<T>> {
         use std::time::{Duration, Instant};
-        if self.mode == JudgeMode::Heuristic || self.planner_failed.lock().ok().is_none_or(|last| last.is_some_and(|t| t.elapsed() < Duration::from_secs(30))) {
+        if crate::profile::resolved_obsidian_isolation_enabled() || self.mode == JudgeMode::Heuristic || self.planner_failed.lock().ok().is_none_or(|last| last.is_some_and(|t| t.elapsed() < Duration::from_secs(30))) {
             return Ok(None);
         }
         match tokio::time::timeout(Duration::from_secs(3), call).await {

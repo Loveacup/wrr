@@ -137,7 +137,7 @@ impl ObsidianQmdAdapter {
 
     /// Resolves a note locator to `(path to read, root used for vault-relative paths)`.
     fn resolve_note_path(&self, path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
-        if !self.isolated {
+        if !self.isolated && !crate::access::restricted() {
             let resolved = if path.is_absolute() {
                 path.to_path_buf()
             } else if let Some(root) = self.primary_root() {
@@ -251,20 +251,28 @@ impl ObsidianQmdAdapter {
         for width in 2..=4 { terms.extend(chinese.windows(width).map(|w| w.iter().collect::<String>())); }
         terms.sort(); terms.dedup();
         if terms.is_empty() { return Vec::new(); }
-        fn excluded_dir(name: &str) -> bool { matches!(name, ".git" | ".obsidian" | ".trash" | "node_modules") }
+        fn excluded_dir(name: &str) -> bool { matches!(name, ".git" | ".obsidian" | ".trash" | "node_modules") || name.eq_ignore_ascii_case("50-Self") }
 
+        let deadline=std::time::Instant::now()+std::time::Duration::from_millis(1400);
+        let mut limited=false;
+        let mut visited=0usize;
+        let mut budget=||{
+            visited+=1;
+            visited<=12_000 && std::time::Instant::now()<deadline
+                && (visited%64!=0 || crate::access::output().is_ok())
+        };
         let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
         let mut stack = roots.clone();
         let mut scanned = 0usize;
-        while let Some(dir) = stack.pop() {
+        'names: while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
             for entry in entries.flatten() {
+                if !budget() || scanned>=4000 {limited=true;break 'names;}
                 let p = entry.path();
                 let Ok(ft) = entry.file_type() else { continue; };
                 if ft.is_symlink() { continue; }
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue; };
                 if ft.is_dir() { if !excluded_dir(name) { stack.push(p); } continue; }
-                if scanned >= 4_000 { break; }
                 if !ft.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) { continue; }
                 scanned += 1;
                 let Some((confined, root)) = Self::confine(&p, &roots) else { continue; };
@@ -278,19 +286,21 @@ impl ObsidianQmdAdapter {
         if candidates.len() < max_results {
             let mut body_stack = roots.clone();
             let mut body_scanned = 0usize;
-            while let Some(dir) = body_stack.pop() {
+            'body: while let Some(dir) = body_stack.pop() {
                 let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
                 for entry in entries.flatten() {
+                    if !budget(){limited=true;break 'body;}
                     let p = entry.path();
                     let Ok(ft) = entry.file_type() else { continue; };
                     if ft.is_symlink() { continue; }
                     let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue; };
                     if ft.is_dir() { if !excluded_dir(name) { body_stack.push(p); } continue; }
-                    if body_scanned >= 500 { break; }
+                    if body_scanned >= 500 { limited=true;break 'body; }
                     if !ft.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) { continue; }
                     body_scanned += 1;
                     let Some((confined, root)) = Self::confine(&p, &roots) else { continue; };
                     if candidates.iter().any(|(_, existing, _)| existing == &confined) { continue; }
+                    if !confined.metadata().is_ok_and(|m|m.len()<=2_000_000){limited=true;continue;}
                     let Ok(raw) = std::fs::read_to_string(&confined) else { continue; };
                     let lower = raw.to_lowercase();
                     let score = terms.iter().filter_map(|term| lower.contains(term).then_some(if term.is_ascii() { 5 } else { 3 })).sum();
@@ -300,11 +310,13 @@ impl ObsidianQmdAdapter {
             candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
 
+        let truncated_ratio = candidates.len().saturating_sub(max_results) as f64 / candidates.len().max(1) as f64;
         candidates.into_iter().take(max_results).filter_map(|(score, path, root)| {
+            if !budget() || path.metadata().ok()?.len()>2_000_000{return None;}
             let raw = std::fs::read_to_string(&path).ok()?;
             let lower = raw.to_lowercase();
             let hit = terms.iter().filter_map(|term| lower.find(term)).min().unwrap_or(0);
-            let line = raw[..hit].chars().filter(|c| *c == '\n').count() + 1;
+            let line = lower[..hit].chars().filter(|c| *c == '\n').count() + 1;
             let opened = self.read_note_window(&path, Some((line.saturating_sub(12).max(1), line + 38)), false).ok()?;
             let mut item = EvidenceItem::new("obsidian_qmd", &opened.locator, &opened.title,
                 opened.content.chars().take(360).collect::<String>(), EvidenceTier::Primary, opened.read_depth);
@@ -314,7 +326,7 @@ impl ObsidianQmdAdapter {
             item.wikilinks = opened.wikilinks; item.backlinks = opened.backlinks; item.extracted_leads = opened.extracted_leads;
             item.published_at = opened.published_at; item.updated_at = opened.updated_at;
             item.metadata = serde_json::json!({"line_range": opened.line_range, "total_lines": opened.total_lines,
-                "matched_line": line, "vault_rel_path": opened.metadata.get("vault_rel_path"), "mode": "local_md_scan",
+                "matched_line": line, "vault_rel_path": opened.metadata.get("vault_rel_path"), "mode": "local_md_scan", "truncated_ratio": truncated_ratio, "scan_limit_reached": limited || scanned >= 4000,
                 "via_remote_hub": false, "search_backend": "vault_direct_scan"});
             Some(item)
         }).collect()
@@ -379,6 +391,13 @@ impl ObsidianQmdAdapter {
         include_backlinks: bool,
     ) -> Result<OpenResponse> {
         let (resolved, rel_root) = self.resolve_note_path(path)?;
+        if let Some(r)=crate::access::current(){
+            drop(crate::access::output()?);
+            if crate::access::restricted(){
+                anyhow::ensure!(r.auth.allowed_roots.iter().any(|root|root.canonicalize().is_ok_and(|dir|resolved.starts_with(dir))) && resolved.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("md")),"outside_vault");
+            }
+        }
+        anyhow::ensure!(!resolved.components().any(|part|part.as_os_str().eq_ignore_ascii_case("50-Self")), "zone_excluded");
         let raw = std::fs::read_to_string(&resolved)
             .with_context(|| format!("failed to read Obsidian markdown file {}", resolved.display()))?;
 
@@ -466,7 +485,7 @@ impl ObsidianQmdAdapter {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if name.starts_with('.') {
+                    if name.starts_with('.') || name.eq_ignore_ascii_case("50-Self") {
                         continue;
                     }
                 }
@@ -637,6 +656,10 @@ impl SourceAdapter for ObsidianQmdAdapter {
             }
         }
 
+        if crate::access::restricted(){
+            let r=crate::access::current().ok_or_else(||anyhow!("missing_grant"))?;
+            anyhow::ensure!(!r.auth.allowed_roots.is_empty() && self.vault_roots.iter().all(|root|r.auth.allowed_roots.contains(root)) && self.collections.iter().all(|col|r.auth.allowed_collections.contains(col)),"outside_vault");
+        }
         let collections = self.choose_collections(query);
         let mut qmd_succeeded = false;
         let bm25 = futures::future::join_all(
@@ -705,7 +728,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
             };
             // Isolation: drop every hit that does not canonicalize inside an allowed root.
             let confined_path;
-            let file_path: &str = if self.isolated {
+            let file_path: &str = if self.isolated || crate::access::restricted() {
                 let Some((canon, _)) = Self::confine(Path::new(hit_path), &family_roots) else {
                     continue;
                 };
@@ -714,6 +737,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
             } else {
                 hit_path
             };
+            if Path::new(file_path).components().any(|part|part.as_os_str().eq_ignore_ascii_case("50-Self")) {continue;}
             if !seen_paths.insert(file_path.to_string()) {
                 continue;
             }
