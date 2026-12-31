@@ -194,32 +194,12 @@ async fn remote_read(store: &DiskStore, a: &AuthorizationContext, p: &str) -> Re
 
 async fn fetch(url: &str) -> Result<Document> {
     let parsed = l0::validate_public_url_sync(url)?;
-    let host = parsed.host_str().ok_or_else(|| anyhow!("host_missing"))?;
-    let addresses: Vec<_> = tokio::net::lookup_host((
-        host.trim_matches(['[', ']']),
-        parsed.port_or_known_default().unwrap(),
-    ))
-    .await?
-    .collect();
-    ensure!(
-        !addresses.is_empty() && addresses.iter().all(|addr| l0::is_public_ip(addr.ip())),
-        "unverified_address"
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .build()?;
     let target = if parsed.path() == "/" && parsed.query().is_none() {
         parsed.join("/llms.txt")?
     } else {
         parsed.clone()
     };
-    let mut r = client
-        .get(target.clone())
-        .header("Accept", "text/markdown, text/html;q=0.9")
-        .send()
-        .await?;
+    let mut r = crate::public_egress::get(target.clone()).await?;
     if target != parsed && r.status().as_u16() == 404 {
         let mut body = Vec::new();
         while let Some(chunk) = r.chunk().await? {
@@ -233,11 +213,7 @@ async fn fetch(url: &str) -> Result<Document> {
         ) {
             return Err(w.into());
         }
-        r = client
-            .get(parsed.clone())
-            .header("Accept", "text/markdown, text/html;q=0.9")
-            .send()
-            .await?;
+        r = crate::public_egress::get(parsed.clone()).await?;
     }
     let status = r.status();
     let mut data = Vec::new();
@@ -401,6 +377,47 @@ fn selectors(args: &Ask) -> Result<Vec<String>> {
 #[cfg(test)]
 mod deadlines {
     use super::*;
+    #[test]
+    fn package_contract() {
+        for (a, b, tail) in [
+            ("npm:lodash", "npm/lodash", "/lodash/latest"),
+            (
+                "npm:@types/node",
+                "npm/%40types/node",
+                "/@types%2Fnode/latest",
+            ),
+            ("pypi:sample", "pypi/sample", "pkg:pypi%2Fsample"),
+            ("cargo:sample", "cargo/sample", "pkg:cargo%2Fsample"),
+        ] {
+            let url = package_url(a).unwrap();
+            assert_eq!(url, package_url(b).unwrap());
+            assert!(url.ends_with(tail));
+        }
+        for eco in ["npm", "pypi", "cargo"] {
+            for separator in [":", "/"] {
+                for bad in [
+                    ".",
+                    "..",
+                    ".hidden",
+                    "_bad",
+                    "../x",
+                    "%2e%2e",
+                    "@scope/.bad",
+                    "%40_bad/x",
+                    "x%2F..",
+                    "x@../y",
+                    "",
+                ] {
+                    assert_eq!(
+                        gear_zero(&format!("pkg:{eco}{separator}{bad}"))
+                            .unwrap_err()
+                            .to_string(),
+                        "invalid_package"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn offline_identifiers() {
         assert_eq!(
@@ -639,6 +656,63 @@ impl Reranker for CompatibleReranker {
             .ok_or_else(|| anyhow!("incomplete_ranking"))
     }
 }
+fn package_url(spec: &str) -> Result<String> {
+    let invalid = || anyhow!("invalid_package");
+    let (eco, raw) = spec.split_once([':', '/']).ok_or_else(invalid)?;
+    let eco = match eco.to_ascii_lowercase().as_str() {
+        "cargo" | "crate" | "crates" => "cargo",
+        "npm" => "npm",
+        "pypi" => "pypi",
+        _ => return Err(invalid()),
+    };
+    let decoded = raw
+        .replace("%40", "@")
+        .replace("%2f", "/")
+        .replace("%2F", "/");
+    let (name, version) = match decoded.rsplit_once('@') {
+        Some((name, v)) if !name.is_empty() => {
+            ensure!(
+                regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")?.is_match(v),
+                "invalid_package"
+            );
+            (name, Some(v))
+        }
+        _ => (decoded.as_str(), None),
+    };
+    let token = match eco {
+        "cargo" => regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"),
+        "pypi" => regex::Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"),
+        _ => regex::Regex::new(r"^[A-Za-z0-9-][A-Za-z0-9._-]*$"),
+    }?;
+    ensure!(
+        name.len() <= 214 && !decoded.contains(".."),
+        "invalid_package"
+    );
+    if let Some(scoped) = name.strip_prefix('@') {
+        let (scope, package) = scoped.split_once('/').ok_or_else(invalid)?;
+        ensure!(
+            eco == "npm" && token.is_match(scope) && token.is_match(package),
+            "invalid_package"
+        );
+    } else {
+        ensure!(token.is_match(name), "invalid_package");
+    }
+    if eco == "npm" {
+        let mut url = url::Url::parse("https://registry.npmjs.org/")?;
+        url.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .push(name)
+            .push(version.unwrap_or("latest"));
+        return Ok(url.into());
+    }
+    let mut url = url::Url::parse("https://api.deps.dev/v3alpha/purl/")?;
+    url.path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .push(&format!("pkg:{eco}/{decoded}"));
+    Ok(url.into())
+}
 fn gear_zero(q: &str) -> Result<Option<String>> {
     if q.starts_with("https://") || q.starts_with("http://") {
         return Ok(Some(q.into()));
@@ -647,13 +721,7 @@ fn gear_zero(q: &str) -> Result<Option<String>> {
         return Ok(Some(format!("https://cveawg.mitre.org/api/cve/{q}")));
     }
     if let Some(spec) = q.strip_prefix("pkg:") {
-        ensure!(
-            spec.contains('/') && !spec.contains(".."),
-            "invalid_package"
-        );
-        let mut url = url::Url::parse("https://api.deps.dev/v3alpha/purl/")?;
-        url.path_segments_mut().unwrap().pop_if_empty().push(q);
-        return Ok(Some(url.into()));
+        return Ok(Some(package_url(spec)?));
     }
     if regex::Regex::new(r"^[A-Z][A-Z0-9]+-\d+$")?.is_match(q) {
         let base = std::env::var("WRR_TICKET_BASE_URL")
@@ -687,6 +755,9 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
     let direct = if args.sources.is_empty() && args.group.is_empty() {
         gear_zero(q)?
     } else {
+        if q.starts_with("pkg:") {
+            gear_zero(q)?;
+        }
         None
     };
     if let Some(url) = direct {

@@ -19,6 +19,7 @@ pub mod delivery;
 #[cfg(windows)]
 mod windows_acl;
 pub mod brief;
+mod public_egress;
 pub mod ranking;
 pub mod sources;
 pub mod status;
