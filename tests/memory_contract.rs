@@ -523,15 +523,18 @@ fn delegated_gateway_stays_vault_only() {
             .contains("delegation_denied"));
     }
     l.grant.task_id = uuid::Uuid::new_v4().to_string();
-    ok(l.cmd(&[
+    let result = ok(l.cmd(&[
         "query",
         "sample",
         "--sources",
         "obsidian_qmd",
         "--remote-mode",
         "local-only",
+        "--json",
     ])
     .env("WRR_CAPABILITY_TICKET", l.ticket()));
+    assert_eq!(result["evidence"][0]["source"], "obsidian_qmd");
+    assert_eq!(result["max_hops"], 1);
     assert!(l.calls.lock().unwrap().is_empty());
 }
 #[test]
