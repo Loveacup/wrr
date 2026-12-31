@@ -158,16 +158,37 @@ impl SourceAdapter for SagAdapter {
     }
 }
 
-pub(crate) fn memory_bearer(
+pub(crate) async fn memory_bearer(
     builder: reqwest::RequestBuilder,
-    slot: &str,
-) -> Result<reqwest::RequestBuilder> {
-    let token =
-        std::env::var(format!("WRR_MEMORY_{slot}")).map_err(|_| anyhow!("missing_role_slot"))?;
-    if token.is_empty() || token.bytes().any(|b| !b.is_ascii_graphic()) {
+    memory: &crate::policy::Memory,
+) -> Result<(reqwest::RequestBuilder, String)> {
+    let slot = &memory.slot;
+    if memory.role.read_only() && !matches!(slot.as_str(), "READ" | "READER") {
+        return Err(anyhow!("role_denied"));
+    }
+    let explicit = || std::env::var_os(format!("WRR_MEMORY_{slot}"));
+    let token = if let Some(store) = &memory.read_store {
+        if !memory.role.read_only() || slot != "READ" {
+            return Err(anyhow!("role_denied"));
+        }
+        if let Some(value) =
+            explicit().filter(|_| store.allow_environment && crate::seat::ceiling().is_none())
+        {
+            value
+                .into_string()
+                .map_err(|_| anyhow!("missing_role_slot"))?
+        } else {
+            crate::secrets::SecretStore::memory_read(store).await?
+        }
+    } else {
+        explicit()
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| anyhow!("missing_role_slot"))?
+    };
+    if token.is_empty() || token.len() > 8192 || token.bytes().any(|b| !b.is_ascii_graphic()) {
         return Err(anyhow!("missing_role_slot"));
     }
-    Ok(builder.bearer_auth(token))
+    Ok((builder.bearer_auth(&token), token))
 }
 #[derive(Default)]
 pub struct HindsightAdapter {

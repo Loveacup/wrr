@@ -400,6 +400,9 @@ fn main() -> Result<()> {
     if let Commands::Skill { command } = &cli.command {
         return run_skill(command);
     }
+    if wrr::seat::initialize()? && (cli.profile.is_some() || !matches!(&cli.command, Commands::Ask(_) | Commands::Inspect(_) | Commands::Open{..} | Commands::Query{..} | Commands::Remember(_))) {
+        return Err(anyhow!("seat_denied"));
+    }
     check_direct_query(&cli).ok_or_else(|| anyhow!("direct_access_denied"))?;
     // Set before the async runtime starts so no other thread observes the environment change.
     if let Some(p) = &cli.profile {
@@ -487,7 +490,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Gc{..} => "gc", Commands::Feedback{..} => "feedback",
         Commands::Setup{..} => "setup", Commands::Skill{command} => return run_skill(command),
     };
-    let grant = AuthorizationContext::local("cli",action)?;
+    let grant = AuthorizationContext::local(wrr::seat::caller(),action)?;
     grant.check_legacy(action)?;
     if action!="serve" {wrr::access::install(grant,action)?;}
     match cli.command {
@@ -578,7 +581,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 groups: group,
                 allow_paid_providers,
                 max_cost_usd,
-                caller_id: Some("cli".to_string()),
+                caller_id: Some(wrr::seat::caller().to_string()),
                 ..Default::default()
             }
             .with_depth(deep, max_hops);
@@ -679,7 +682,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 allowed_groups: None,
                 tenant_taint: Vec::new(),
                 max_cost_usd,
-                caller_id: Some("cli".to_string()),
+                caller_id: Some(wrr::seat::caller().to_string()),
                 cost_budget: None,
             };
             let res = engine.sources().open_locator_with_options(&locator, open_opts).await;

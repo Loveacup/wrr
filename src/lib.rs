@@ -17,6 +17,7 @@ pub mod setup;
 pub mod skill;
 pub mod vfs;
 pub mod access;
+pub mod seat;
 mod policy;
 pub mod memory;
 pub mod delivery;

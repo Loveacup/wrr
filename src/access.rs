@@ -374,7 +374,7 @@ pub fn install(auth: AuthorizationContext, action: &str) -> Result<()> {
     let started = std::time::Instant::now();
     auth.check(action)?;
     let store = DiskStore::local(&auth)?;
-    let legacy_policy = matches!(action, "query" | "open") && crate::policy::load()?.is_some();
+    let legacy_policy = crate::seat::ceiling().is_some() || (matches!(action, "query" | "open") && crate::policy::load()?.is_some());
     if auth.parent_delegation.starts_with("delegator/") {
         drop(store.output_guard(&auth, action)?);
         consume(&auth.task_id)?;
@@ -432,7 +432,7 @@ pub fn remote(action: &str) -> Result<()> {
         );
         drop(output()?);
     } else {
-        let a = AuthorizationContext::local("cli", action)?;
+        let a = AuthorizationContext::local(crate::seat::caller(), action)?;
         ensure!(a.egress_policy.contains("hub"), "remote_denied");
     }
     Ok(())

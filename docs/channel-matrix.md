@@ -89,6 +89,16 @@ The bundled approval list contains only the sample definitions. To approve a new
 
 Schedule `wrr ask control --sources public:hn --weekly-probe` once a week per source. This substitutes the approved positive control and never grants paid authority. A second independent weekly empty control isolates the source as `empty_shell`. The next due control alone may probe it and a nonempty result restores service. Transport errors and challenges do not prove an empty shell. All attempts share the task budget. Caps round down and cost ceilings round up to microdollars. Only unsent reservations may be released.
 
+### Shared-home CLI receivers
+
+An operator can install a protected `wrr-seats.json` beside the trusted executable. It contains a loopback `broker`, an Ed25519 `verification_key` byte array and a `seats` map. Each entry supplies absolute `home`, `profile`, and `policy` paths and complete `parent` and `ceiling` limits. Use a separate receiver and policy per seat. Keep the registry and its directory, executable, broker, profiles and policies under host control. A compromised account with write access to these files is outside this boundary.
+
+The CLI sends one line of compact JSON, `["wrr-seat-v1",pid,nonce]`. The host must verify the live OS peer, process instance and launch assignment independently of the supplied PID and command line. It returns `receiver` and `signature` and closes the connection. Sign compact JSON `[request,receiver]`. An explicit signed null means a confirmed ordinary invocation. Unknown assignments must fail. Without a registry the ordinary CLI is unchanged. Once a registry exists, a failed lookup, invalid signature or missing policy denies access. Deployment requires this external broker and OS integration.
+
+For a receiver such as `seat-one`, calculate the existing subject digest over compact JSON containing the receiver, profile path, sorted roots and resolved tenant labels in that order. The parent and receiver limits further restrict host, delegated ticket, policy, profile and requested action. Managed commands ignore inherited configuration, reject profile switches and local grant files, and allow only read access with zero paid budget and no public egress. A required signed delegation must still be presented.
+
+For read-only memory use `slot` equal to `READ` and a dedicated `read_store` with absolute `program`, `bundle`, `identity_file`, the executable `sha256` and a `field` such as `read_one`. Provision a single-field encrypted SOPS bundle with a server-enforced read-only credential. No plaintext is cached. Only ordinary policies may explicitly set `allow_environment` to true for a process override. A managed receiver always uses the approved bundle. Missing or invalid material closes that route. Never include the bundle or its contents in a shared project.
+
 ## 3. Decision Backends & Model Scouts
 
 | Backend / Scout ID | Role | Notes |

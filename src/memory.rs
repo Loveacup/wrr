@@ -90,7 +90,7 @@ async fn send(p: &Policy, path: &str, body: Option<Value>) -> Result<Value> {
         Some(v) => client.post(url).json(&v),
         None => client.get(url),
     };
-    let builder = crate::sources::optional_local::memory_bearer(builder, &m.slot)?;
+    let (builder, token) = crate::sources::optional_local::memory_bearer(builder, m).await?;
     drop(access::output()?);
     let mut resp = builder
         .send()
@@ -110,7 +110,18 @@ async fn send(p: &Policy, path: &str, body: Option<Value>) -> Result<Value> {
         bytes.extend_from_slice(&chunk);
     }
     drop(access::output()?);
-    serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid_memory_response"))
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid_memory_response"))?;
+    fn echoes(v: &Value, t: &str) -> bool {
+        match v {
+            Value::Object(obj) => obj.iter().any(|(k, v)| k.contains(t) || echoes(v, t)),
+            Value::Array(rows) => rows.iter().any(|r| echoes(r, t)),
+            Value::String(s) => s.contains(t),
+            _ => false,
+        }
+    }
+    ensure!(!echoes(&value, &token), "invalid_memory_response");
+    Ok(value)
 }
 pub async fn open(locator: &str) -> Result<()> {
     let p = authorize(false)?;

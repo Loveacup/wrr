@@ -64,7 +64,7 @@ impl Role {
             Self::PersonalRw | Self::EnterpriseCurated | Self::ScopedCurated
         )
     }
-    fn read_only(self) -> bool {
+    pub(crate) fn read_only(self) -> bool {
         matches!(self, Self::PersonalRo | Self::EnterpriseRo)
     }
 }
@@ -76,8 +76,24 @@ pub(crate) struct Memory {
     pub slot: String,
     pub entity: String,
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_store: Option<ReadStore>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadStore {
+    pub program: PathBuf,
+    pub sha256: String,
+    pub bundle: PathBuf,
+    pub identity_file: PathBuf,
+    pub field: String,
+    #[serde(default)]
+    pub allow_environment: bool,
 }
 pub(crate) fn load() -> Result<Option<Policy>> {
+    if let Some(p) = crate::seat::policy()? {
+        return Ok(Some(p));
+    }
     let file = crate::access::authority()?.join("policy.json");
     ensure!(!file.is_symlink(), "invalid_policy");
     if !file.try_exists()? {
@@ -114,8 +130,21 @@ impl Policy {
         } else {
             None
         };
+        if let Some(parent) = crate::seat::parent() {
+            // Use a distinct host layer so a parent tag constraint cannot
+            // overwrite an already narrowed signed delegation.
+            parent.narrow(&mut layers[4]);
+        }
+        let receiver = crate::seat::ceiling();
+        if let Some(limit) = receiver {
+            limit.narrow(&mut layers[0]);
+            layers[0].max_cost_micro_usd = 0;
+            layers[0].egress_policy.clear();
+        }
         let enabled = self.memory.as_ref().is_some_and(|m| {
-            m.role != Role::Admin
+            crate::seat::parent().is_none_or(|r| r.read_bank.as_ref() == Some(&m.bank))
+                && receiver.is_none_or(|r| r.read_bank.as_ref() == Some(&m.bank))
+                && m.role != Role::Admin
                 && self.limits.read_bank.as_ref() == Some(&m.bank)
                 && parent
                     .is_none_or(|c| m.role.read_only() && c.read_bank.as_ref() == Some(&m.bank))

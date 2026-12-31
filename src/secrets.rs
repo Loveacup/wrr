@@ -141,6 +141,80 @@ fn strict_managed_field_value(
 }
 
 impl SecretStore {
+    /// A pinned read-only bundle has no fallback to the general secret cache,
+    /// a process-selected executable, a dotenv file or a password manager.
+    pub(crate) async fn memory_read(store: &crate::policy::ReadStore) -> Result<String> {
+        use anyhow::ensure;
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+        let missing = || anyhow!("missing_role_slot");
+        let field = store.field.strip_prefix("read_").ok_or_else(missing)?;
+        ensure!(
+            !field.is_empty()
+                && field.len() <= 64
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+                && !["admin", "write", "owner", "root", "rw"]
+                    .iter()
+                    .any(|s| field.contains(s)),
+            "role_denied"
+        );
+        for path in [&store.program, &store.identity_file, &store.bundle] {
+            ensure!(
+                path.is_absolute() && !path.is_symlink() && path.is_file(),
+                "missing_role_slot"
+            );
+        }
+        ensure!(
+            crate::channels::sha256_hex(&std::fs::read(&store.program).map_err(|_| missing())?)
+                == store.sha256,
+            "missing_role_slot"
+        );
+        #[cfg(windows)]
+        ensure!(
+            store
+                .program
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe")),
+            "missing_role_slot"
+        );
+        let mut child = Command::new(&store.program)
+            .env_clear()
+            .current_dir(store.program.parent().ok_or_else(missing)?)
+            .env("SOPS_AGE_KEY_FILE", &store.identity_file)
+            .args(["--decrypt", "--output-type", "json"])
+            .arg(&store.bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| missing())?;
+        let read = async {
+            let mut bytes = Vec::new();
+            child
+                .stdout
+                .take()
+                .ok_or_else(missing)?
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| missing())?;
+            ensure!(
+                bytes.len() <= 65536 && child.wait().await.map_err(|_| missing())?.success(),
+                "missing_role_slot"
+            );
+            let mut map: HashMap<String, String> =
+                serde_json::from_slice(&bytes).map_err(|_| missing())?;
+            ensure!(map.len() == 1, "missing_role_slot");
+            map.remove(&store.field).ok_or_else(missing)
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(950), read)
+            .await
+            .map_err(|_| missing())?
+    }
+
     pub(crate) fn offline() -> Self {
         Self { inner: Arc::new(SecretStoreInner {
             offline: true, sops_loaded: RwLock::new(false), ..Default::default()
