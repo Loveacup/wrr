@@ -1,9 +1,7 @@
 use super::SourceAdapter;
-use crate::profile::{resolved_hindsight_bank, resolved_hindsight_url, DEFAULT_PUBLIC_HINDSIGHT_URL};
+use crate::profile::{resolved_hindsight_url, DEFAULT_PUBLIC_HINDSIGHT_URL};
 use crate::secrets::SecretStore;
-use crate::types::{
-    canonicalize_obsidian_source_family, EvidenceItem, EvidenceTier, ReadDepth,
-};
+use crate::types::{canonicalize_obsidian_source_family, EvidenceItem, EvidenceTier, ReadDepth};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -160,23 +158,26 @@ impl SourceAdapter for SagAdapter {
     }
 }
 
-/// Pluggable read-only Hindsight (`127.0.0.1:18888`) slot.
-/// Disabled by default (`WRR_ENABLE_HINDSIGHT=1` opt-in per ADR-R06).
-pub struct HindsightAdapter {
-    client: reqwest::Client,
+pub(crate) fn memory_bearer(
+    builder: reqwest::RequestBuilder,
+    slot: &str,
+) -> Result<reqwest::RequestBuilder> {
+    let token =
+        std::env::var(format!("WRR_MEMORY_{slot}")).map_err(|_| anyhow!("missing_role_slot"))?;
+    if token.is_empty() || token.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(anyhow!("missing_role_slot"));
+    }
+    Ok(builder.bearer_auth(token))
 }
-
+#[derive(Default)]
+pub struct HindsightAdapter {
+    pub(crate) tags: Vec<String>,
+    pub(crate) synthesize: bool,
+}
 impl HindsightAdapter {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(8))
-            .user_agent("wrr-next/0.2")
-            .build()
-            .unwrap_or_default();
-        Self { client }
+        Self::default()
     }
-
     pub fn is_enabled() -> bool {
         matches!(
             std::env::var("WRR_ENABLE_HINDSIGHT").as_deref(),
@@ -209,23 +210,10 @@ impl SourceAdapter for HindsightAdapter {
                 "optional_unconfigured: Hindsight slot disabled by default (set WRR_ENABLE_HINDSIGHT=1 to opt in)"
             ));
         }
-        let base = Self::base_url();
-        let bank = resolved_hindsight_bank();
-        let ep = format!(
-            "{}/v1/default/banks/{}/memories/recall",
-            base.trim_end_matches('/'),
-            bank
-        );
-        let resp = self
-            .client
-            .post(&ep)
-            .json(&json!({ "query": query, "budget": "low", "max_tokens": 1200 }))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("Hindsight HTTP {}", resp.status().as_u16()));
+        let (bank, mut body) = crate::memory::recall(query, &self.tags, self.synthesize).await?;
+        if self.synthesize {
+            body = json!({"results":[{"text":body["text"],"id":"reflection"}]});
         }
-        let body: Value = resp.json().await?;
         let results = body
             .get("results")
             .or_else(|| body.get("memories"))
@@ -252,7 +240,11 @@ impl SourceAdapter for HindsightAdapter {
             let mut item = EvidenceItem::new(
                 "hindsight",
                 &locator,
-                format!("Hindsight [{}]: {}", bank, text.chars().take(64).collect::<String>()),
+                format!(
+                    "Hindsight [{}]: {}",
+                    bank,
+                    text.chars().take(64).collect::<String>()
+                ),
                 text.chars().take(480).collect::<String>(),
                 EvidenceTier::Primary,
                 ReadDepth::PartialWindow,

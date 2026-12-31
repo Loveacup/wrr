@@ -394,6 +394,7 @@ impl ObsidianQmdAdapter {
         if let Some(r)=crate::access::current(){
             drop(crate::access::output()?);
             if crate::access::restricted(){
+                anyhow::ensure!(r.auth.allowed_tags.is_empty() && r.auth.excluded_zones.iter().all(|z|z=="50-Self"),"unsupported_vault_scope");
                 anyhow::ensure!(r.auth.allowed_roots.iter().any(|root|root.canonicalize().is_ok_and(|dir|resolved.starts_with(dir))) && resolved.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("md")),"outside_vault");
             }
         }
@@ -658,6 +659,7 @@ impl SourceAdapter for ObsidianQmdAdapter {
 
         if crate::access::restricted(){
             let r=crate::access::current().ok_or_else(||anyhow!("missing_grant"))?;
+            anyhow::ensure!(r.auth.allowed_tags.is_empty() && r.auth.excluded_zones.iter().all(|z|z=="50-Self"),"unsupported_vault_scope");
             anyhow::ensure!(!r.auth.allowed_roots.is_empty() && self.vault_roots.iter().all(|root|r.auth.allowed_roots.contains(root)) && self.collections.iter().all(|col|r.auth.allowed_collections.contains(col)),"outside_vault");
         }
         let collections = self.choose_collections(query);

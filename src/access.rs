@@ -58,7 +58,7 @@ struct Ticket {
     bridge: Option<SocketAddr>,
     signature: Vec<u8>,
 }
-fn authority() -> Result<PathBuf> {
+pub(crate) fn authority() -> Result<PathBuf> {
     Ok(crate::profile::user_home_dir()
         .ok_or_else(|| anyhow!("home_missing"))?
         .join(".local/state/wrr/authority"))
@@ -79,7 +79,7 @@ fn signer(create: bool) -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_pkcs8(&fs::read(path).map_err(|_| anyhow!("issuer_unavailable"))?)
         .map_err(|_| anyhow!("issuer_unavailable"))
 }
-fn verify(key: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+pub(crate) fn verify(key: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(msg, sig)
         .map_err(|_| anyhow!("invalid_signature"))
@@ -102,6 +102,9 @@ fn read_ticket(bytes: &[u8]) -> Result<Ticket> {
     Ok(ticket)
 }
 fn challenge(addr: SocketAddr) -> Result<()> {
+    challenge_key(addr, signer(false)?.public_key().as_ref())
+}
+fn challenge_key(addr: SocketAddr, key: &[u8]) -> Result<()> {
     ensure!(addr.ip().is_loopback(), "bridge_must_be_local");
     let limit = Duration::from_millis(30);
     let mut socket = TcpStream::connect_timeout(&addr, limit)?;
@@ -112,20 +115,62 @@ fn challenge(addr: SocketAddr) -> Result<()> {
     let mut sig = [0; 64];
     socket.read_exact(&mut sig)?;
     verify(
-        signer(false)?.public_key().as_ref(),
+        key,
         &[b"wrr-bridge-v1".as_slice(), nonce.as_bytes()].concat(),
         &sig,
     )
 }
 pub(crate) fn live(a: &AuthorizationContext) -> Result<()> {
+    if a.parent_delegation.starts_with("delegator/") || a.bank_role != "none" {
+        let p = crate::policy::load()?.ok_or_else(|| anyhow!("missing_policy"))?;
+        ensure!(
+            a.bank_role == "none" || a.bank_role == p.scope()?,
+            "policy_changed"
+        );
+        if let Some(addr) = p.bridge {
+            challenge_key(addr, &p.ticket_key)
+                .map_err(|_| anyhow!("managed_bridge_unavailable"))?;
+        }
+    }
     if let Some(raw) = a.parent_delegation.strip_prefix("bridge/") {
         challenge(raw.parse()?).map_err(|_| anyhow!("managed_bridge_unavailable"))?;
     }
     Ok(())
 }
 pub(crate) fn delegation(header: Option<&str>) -> Result<Option<AuthorizationContext>> {
+    let policy = crate::policy::load()?;
+    if let Some(raw) = std::env::var_os("WRR_CAPABILITY_TICKET") {
+        ensure!(
+            header.is_none() && grant_file().is_none(),
+            "ambiguous_grant"
+        );
+        let p = policy.ok_or_else(|| anyhow!("missing_policy"))?;
+        let raw = raw.to_str().ok_or_else(|| anyhow!("invalid_grant"))?;
+        ensure!(raw.len() <= 32768, "grant_too_large");
+        let t: Ticket = serde_json::from_str(raw).map_err(|_| anyhow!("invalid_grant"))?;
+        verify(
+            &p.ticket_key,
+            &ticket_message(&t.grant, t.bridge)?,
+            &t.signature,
+        )?;
+        ensure!(
+            t.bridge == p.bridge
+                && t.grant.parent_delegation.starts_with("delegator/")
+                && t.grant.expires_at.saturating_sub(t.grant.issued_at) <= 3600000,
+            "invalid_grant"
+        );
+        if let Some(addr) = std::env::var_os("WRR_MANAGED_BRIDGE") {
+            ensure!(
+                t.bridge
+                    .is_some_and(|b| addr == std::ffi::OsStr::new(&b.to_string())),
+                "managed_bridge_unavailable"
+            );
+        }
+        live(&t.grant)?;
+        return Ok(Some(t.grant));
+    }
     ensure!(
-        std::env::var_os("WRR_CAPABILITY_TICKET").is_none(),
+        !policy.is_some_and(|p| p.require_ticket || p.bridge.is_some()),
         "managed_bridge_unavailable"
     );
     let path = grant_file();
@@ -178,6 +223,11 @@ pub fn attach(req: reqwest::RequestBuilder, hub: &str) -> Result<reqwest::Reques
     )?;
     value.set_sensitive(true);
     Ok(req.header("X-WRR-Delegation", value))
+}
+pub(crate) fn consume(id: &str) -> Result<()> {
+    let dir = authority()?.join("consumed");
+    private_dir(&dir)?;
+    export(&dir.join(digest(id.as_bytes())), b"used").map_err(|_| anyhow!("already_consumed"))
 }
 fn export(path: &Path, data: &[u8]) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
@@ -278,6 +328,7 @@ pub struct Request {
     pub store: DiskStore,
     action: String,
     started: std::time::Instant,
+    legacy_policy: bool,
 }
 tokio::task_local! { static REQUEST:RefCell<Option<Request>>; }
 pub async fn scoped<F: std::future::Future>(f: F) -> F::Output {
@@ -287,12 +338,18 @@ pub fn install(auth: AuthorizationContext, action: &str) -> Result<()> {
     let started = std::time::Instant::now();
     auth.check(action)?;
     let store = DiskStore::local(&auth)?;
+    let legacy_policy = matches!(action, "query" | "open") && crate::policy::load()?.is_some();
+    if auth.parent_delegation.starts_with("delegator/") {
+        drop(store.output_guard(&auth, action)?);
+        consume(&auth.task_id)?;
+    }
     REQUEST.with(|slot| {
         *slot.borrow_mut() = Some(Request {
             auth,
             store,
             action: action.into(),
             started,
+            legacy_policy,
         })
     });
     Ok(())
@@ -319,7 +376,7 @@ pub fn output() -> Result<Option<fs::File>> {
         .transpose()
 }
 pub fn restricted() -> bool {
-    current().is_some_and(|r| r.auth.parent_delegation != "local")
+    current().is_some_and(|r| r.legacy_policy || r.auth.parent_delegation != "local")
 }
 pub fn remote(action: &str) -> Result<()> {
     if let Some(r) = current() {

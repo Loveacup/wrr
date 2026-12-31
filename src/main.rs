@@ -41,6 +41,8 @@ enum Commands {
     Access {#[command(subcommand)] command:wrr::access::Operator},
     /// Return a bounded brief with evidence pointers
     Ask(wrr::brief::Ask),
+    /// Submit a claim or review pending curation.
+    Remember(wrr::memory::Remember),
     /// Read one or more evidence pointers
     Inspect(wrr::brief::Inspect),
     /// Read-only financial data through hithink-finance
@@ -478,7 +480,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     if let Commands::Access{command}=cli.command{return wrr::access::operate(command);}
     let action = match &cli.command {
         Commands::Access{..}=>unreachable!(),
-        Commands::Ask(_) => "ask", Commands::Inspect(_) => "inspect",
+        Commands::Remember(_) => "remember", Commands::Ask(_) => "ask", Commands::Inspect(_) => "inspect",
         Commands::Query{..} => "query", Commands::Open{..} => "open",
         Commands::Status{..} => "status", Commands::Doctor{..} => "doctor",
         Commands::Hithink(_) => "hithink", Commands::Serve{..} => "serve",
@@ -490,6 +492,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     if action!="serve" {wrr::access::install(grant,action)?;}
     match cli.command {
         Commands::Access{..}=>unreachable!(),
+        Commands::Remember(args) => wrr::memory::remember(args).await?,
         Commands::Ask(args) => {
             if let Err(error) = wrr::brief::ask(args).await {
                 if error.is::<CaptchaRequiredError>() {
@@ -633,6 +636,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 Some(v) => Some(wrr::usage_ledger::validate_explicit_max_cost_usd(v)?),
                 None => None,
             };
+            if locator.starts_with("hindsight://") {return wrr::memory::open(&locator).await;}
             let line_range = match lines {
                 Some(ref s) => Some(parse_line_range(s)?),
                 None => None,

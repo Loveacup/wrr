@@ -55,6 +55,7 @@ pub fn validate(args: &[String]) -> Result<()> {
     Ok(())
 }
 pub fn enabled() -> Result<()> {
+    crate::policy::finance()?;
     ensure!(
         !profile::is_source_disabled_in(&profile::resolved_disabled_sources(), "hithink"),
         "hithink disabled"

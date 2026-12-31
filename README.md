@@ -73,6 +73,32 @@ For offline documentation use `wrr skill show --list` and `wrr skill show cli-an
 | `wrr gc` | Preview local housekeeping with `--dry-run --days 14 --json`. After approval, use `--apply` instead of `--dry-run`. |
 | `wrr hithink` | Use `wrr hithink --remote-mode local-only --json capabilities` to inspect a configured local provider. Missing configuration can produce a nonzero exit without a JSON payload. |
 
+### Authorized memory and independent review
+
+Default general questions compare the web, the assigned vault and optional Hindsight in parallel. The shared deadline is 2200 ms. Memory and the fast web source get 1500 ms each. Explicit source lists stay explicit. Use the assigned bank and preserve page IDs.
+
+```sh
+wrr ask 'sample' --sources hindsight --tags entity:demo --tags-match any_strict
+wrr ask 'sample' --sources hindsight --synthesize
+wrr open 'hindsight://sample/pages'
+wrr open 'hindsight://sample/pages/n-1'
+wrr open 'hindsight://sample/pages?q=sample'
+wrr open 'hindsight://sample/mental-models'
+wrr open 'hindsight://sample/mental-models/m-1'
+wrr remember 'claim' --kind meeting_minutes --tags minutes --source-ref 'ev://scope/key' --document-id record --wait
+wrr remember --pending
+wrr remember --approve <claim-hash> --wait
+wrr remember --reject <claim-hash>
+```
+
+`curated_fact`, `meeting_minutes` and `diary` require current local evidence pointers. Repeat `--source-ref` for multiple sources. `preference` and `decision` require fresh human intent even without references. The host adds the trusted `entity` tag. A missing confirmation fails the write and queues the claim in the subject's `pending_curation` directory. External, mixed and injection-flagged evidence always requires separate review. Check the exact text, bank, tags, provenance, digest and expiry before signing. Approval and rejection each require an independent signature. Read-only roles cannot curate. `--wait` checks the matching operation and reads back the document and tags. Reusing the same document ID replaces changed content. An identical replay reuses the recorded operation.
+
+The host provisions `~/.local/state/wrr/authority/policy.json` outside the checkout. Use one protected home per receiver. Enable `WRR_ENABLE_HINDSIGHT=1` and pin the same named bank and numeric loopback endpoint in the profile and policy. Supply only the assigned `WRR_MEMORY_<slot>` through the trusted host. Never expose administrator credentials to this process. The policy selects `personal_ro`, `personal_rw`, `enterprise_ro`, `enterprise_curated` or `scoped_curated`. `admin` is reserved and denied. List every retired bank in `retired`. See `src/policy.rs` and the synthetic `tests/memory_contract.rs` for the exact schema and canonical signing examples.
+
+`WRR_CAPABILITY_TICKET` carries a single-use JSON envelope with a grant, optional bridge and Ed25519 signature over compact JSON `["wrr-grant-v1",grant,bridge]`. Bind `caller_id` to `receiver`, `parent_delegation` to `delegator/<parent-key>`, and the subject and generation to the assigned profile. Use a fresh task UUID. The memory scope in `bank_role` is the SHA-256 of the normalized policy serialized as a sorted JSON value, or `none` without bank access. Delegation requires a matching parent limit and a read-only slot. Managed installations must set `require_ticket` or pin `bridge`. An offline bridge denies access. Standalone installs retain public research without a ticket.
+
+Only the trusted interaction layer may provide `WRR_HUMAN_INTENT` with nonce, issued_at, expires_at and signature. Sign compact JSON `["wrr-intent-v1",action,claim_hash,policy_hash,nonce,issued_at,expires_at]` using an independent Ed25519 key. Actions are `remember`, `approve` and `reject`. Times are Unix milliseconds with at most 60 seconds of validity. The claim hash covers the full serialized claim including subject and generation. The CLI holds public keys only for these two interfaces. Never ask a model to sign or reuse confirmations.
+
 ### Budgets, output and recovery
 
 On `query` and `open`, `--max-cost-usd` is a per-request cap, measured internally in integer microdollars. The default is $0.05, or $0.25 with a deep query, and the hard maximum is $1.00. A cap grants no spending authority. Only use `query --allow-paid` (alias `--allow-paid-providers`) or `open --allow-paid-extract` with approval and a permitting profile. Monid also requires `--allow-paid-monid` and its own `--max-monid-usd` limit. Never escalate automatically after an unavailable source, quota or timeout.

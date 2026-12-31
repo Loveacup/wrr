@@ -175,6 +175,7 @@ impl Adapter {
         }
     }
     async fn get(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<Value> {
+        crate::policy::finance()?;
         let cfg = profile::load_profile();
         ensure!(
             !profile::is_source_disabled_in(&cfg.disabled_sources, "hithink"),

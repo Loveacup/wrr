@@ -59,7 +59,7 @@ Optional operator overlays may add extra groups (for example, a dedicated Reddit
 | `html_parser` | `open_extractor` | `free` | `local_extract` | Built-in Rust HTML parser fallback (`WRR_DISABLE_HTML_PARSER=1` disables). |
 | `obsidian_qmd` | `vault` | `self_hosted` | `obsidian_qmd` | Read-only QMD + direct `.md` line-window readback; isolated profiles confine reads to `obsidian_vault_roots` and ignore `WRR_OBSIDIAN_VAULT`. |
 | `linear` | `vault` | `free` | `linear` | GraphQL / `linear` CLI / `orca linear` read-only lookup (`linear:<ISSUE_KEY>`). |
-| `hindsight` | `vault` | `self_hosted` | `hindsight` | Optional opt-in read-only slot (`WRR_ENABLE_HINDSIGHT=1`). |
+| `hindsight` | `vault` | `self_hosted` | `hindsight` | Opt in with `WRR_ENABLE_HINDSIGHT=1` and host policy. Search and open are read-only. Only `remember` can submit an independently confirmed write. |
 
 ---
 

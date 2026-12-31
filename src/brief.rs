@@ -27,6 +27,10 @@ pub struct Ask {
     pub exclude: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     pub tags: Vec<String>,
+    #[arg(long,value_parser=["any_strict"])]
+    pub tags_match: Option<String>,
+    #[arg(long)]
+    pub synthesize: bool,
     #[arg(long)]
     pub no_brain: bool,
     #[arg(long)]
@@ -273,7 +277,11 @@ async fn fetch(url: &str) -> Result<Document> {
 fn from_item(i: EvidenceItem) -> Document {
     let text = i.excerpt.unwrap_or(i.snippet);
     let mut taint = Taint {
-        level: if i.source == "obsidian_qmd" { 2 } else { 1 },
+        level: if matches!(i.source.as_str(), "obsidian_qmd" | "hindsight") {
+            2
+        } else {
+            1
+        },
         injection: i.injection_flagged,
         ..Default::default()
     };
@@ -347,16 +355,29 @@ fn selectors(args: &Ask) -> Result<Vec<String>> {
         }
     } else if !explicit {
         ids = vec!["brave".into(), "obsidian_qmd".into()];
+        if !cfg.is_provider_disabled("hindsight")
+            && !profile::is_source_disabled_in(
+                &profile::load_profile().disabled_sources,
+                "hindsight",
+            )
+        {
+            ids.push("hindsight".into());
+        }
     }
     let mut seen = std::collections::BTreeSet::new();
     ids.retain(|id| seen.insert(id.clone()));
     let keep = |id: &String| {
         !args.exclude.contains(id)
-            && args.tags.iter().all(|t| {
-                matches!(t.as_str(), "notes" | "local") && id == "obsidian_qmd"
-                    || t == "search"
-                    || t == "web" && id != "obsidian_qmd"
-            })
+            && (id == "hindsight"
+                && !args
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "web" | "notes"))
+                || args.tags.iter().all(|t| {
+                    matches!(t.as_str(), "notes" | "local") && id == "obsidian_qmd"
+                        || t == "search"
+                        || t == "web" && id != "obsidian_qmd" && id != "hindsight"
+                }))
     };
     if explicit {
         ensure!(ids.iter().all(keep), "conflicting_selectors");
@@ -364,6 +385,10 @@ fn selectors(args: &Ask) -> Result<Vec<String>> {
         ids.retain(keep);
     }
     ensure!(!ids.is_empty(), "empty_selection");
+    ensure!(
+        (!args.synthesize && args.tags_match.is_none()) || ids.iter().any(|s| s == "hindsight"),
+        "hindsight_required"
+    );
     for id in &ids {
         ensure!(
             cfg.provider_billing(id) != BillingMode::Paid
@@ -429,6 +454,97 @@ mod deadlines {
             "https://cveawg.mitre.org/api/cve/CVE-2026-1234"
         );
         assert!(gear_zero("pkg:../sample").is_err());
+    }
+    #[tokio::test]
+    async fn isolated_three_way_default() {
+        use crate::types::{EvidenceTier, ReadDepth};
+        struct Static(&'static str, &'static str);
+        #[async_trait::async_trait]
+        impl crate::sources::SourceAdapter for Static {
+            fn id(&self) -> &str {
+                self.0
+            }
+            fn display_name(&self) -> &str {
+                self.0
+            }
+            fn dialect_hint(&self) -> &str {
+                ""
+            }
+            async fn search(&self, _: &str, _: usize) -> Result<Vec<EvidenceItem>> {
+                Ok(vec![EvidenceItem::new(
+                    self.0,
+                    self.0,
+                    "sample",
+                    self.1,
+                    EvidenceTier::Primary,
+                    ReadDepth::FullText,
+                )])
+            }
+        }
+        if std::env::var_os("WRR_TRIPLE_CHILD").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let file = dir.join("profile.json");
+            std::fs::write(
+                &file,
+                json!({"obsidian_vault_roots":[dir],"disable_remote_fallback":true}).to_string(),
+            )
+            .unwrap();
+            let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            trap.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", trap.local_addr().unwrap());
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "brief::deadlines::isolated_three_way_default",
+                    "--nocapture",
+                ])
+                .env("HOME", dir)
+                .env("USERPROFILE", dir)
+                .env("WRR_PROFILE_PATH", file)
+                .env("WRR_TRIPLE_CHILD", "1")
+                .env("WRR_RERANK_URL", &url)
+                .env("WRR_LOCAL_BASE_URL", &url)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let text = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                text.contains("web/vault possible conflict")
+                    && text.contains("web/memory no conflict detected")
+                    && text.contains("vault/memory")
+                    && text.contains("3 sources"),
+                "{text}"
+            );
+            assert!(trap.accept().is_err());
+            return;
+        }
+        crate::access::scoped(async {
+            let a = AuthorizationContext::local("cli", "ask").unwrap();
+            assert!(!a.egress_policy.contains("hub"));
+            crate::access::install(a, "ask").unwrap();
+            let args = Ask {
+                question: "sample".into(),
+                brief: Mode::Quick,
+                sources: vec![],
+                group: vec![],
+                tags: vec![],
+                tags_match: None,
+                synthesize: false,
+                exclude: vec![],
+                no_brain: false,
+                raw: false,
+            };
+            ask_with(args, || {
+                SourceRegistry::new_local_only(SecretStore::new(), Default::default())
+                    .with_adapter(std::sync::Arc::new(Static("brave", "sample 10 kg")))
+                    .with_adapter(std::sync::Arc::new(Static("obsidian_qmd", "sample 20 kg")))
+                    .with_adapter(std::sync::Arc::new(Static("hindsight", "sample 10 kg")))
+            })
+            .await
+            .unwrap();
+        })
+        .await;
     }
     #[tokio::test]
     async fn isolated_pair_with_stalled_source() {
@@ -509,6 +625,8 @@ mod deadlines {
                     .to_vec(),
                 group: vec![],
                 tags: vec![],
+                tags_match: None,
+                synthesize: false,
                 exclude: vec![],
                 no_brain: false,
                 raw: false,
@@ -555,7 +673,7 @@ mod deadlines {
             let handle = tokio::spawn(async move {
                 let (mut conn, _) = server.accept().await.unwrap();
                 let mut buf = [0; 4096];
-                conn.read(&mut buf).await.unwrap();
+                assert!(conn.read(&mut buf).await.unwrap() > 0);
                 if body.is_empty() {
                     std::future::pending::<()>().await;
                 }
@@ -752,7 +870,12 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
     let mut metadata = BTreeMap::new();
     let mut blobs = Vec::new();
     let mut gaps = Vec::new();
-    let direct = if args.sources.is_empty() && args.group.is_empty() {
+    let direct = if args.sources.is_empty()
+        && args.group.is_empty()
+        && !args.synthesize
+        && args.tags_match.is_none()
+        && args.tags.is_empty()
+    {
         gear_zero(q)?
     } else {
         if q.starts_with("pkg:") {
@@ -796,6 +919,7 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
             let available = matches!(
                 id.as_str(),
                 "brave"
+                    | "hindsight"
                     | "linkup"
                     | "obsidian_qmd"
                     | "openalex"
@@ -806,7 +930,8 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                     | "github"
             );
             if !available
-                || (!local && !a.egress_policy.contains("public"))
+                || (!local && id != "hindsight" && !a.egress_policy.contains("public"))
+                || (id != "hindsight" && !a.allowed_tags.is_empty())
                 || (local
                     && (a.allowed_roots.is_empty()
                         || a.excluded_zones.iter().any(|z| z != "50-Self")
@@ -828,6 +953,15 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                 metadata.insert(id, json!({"status":"disabled","latency_ms":0}));
                 continue;
             };
+            let adapter: std::sync::Arc<dyn crate::sources::SourceAdapter> =
+                if id == "hindsight" && (args.synthesize || !args.tags.is_empty()) {
+                    std::sync::Arc::new(crate::sources::optional_local::HindsightAdapter {
+                        tags: args.tags.clone(),
+                        synthesize: args.synthesize,
+                    })
+                } else {
+                    adapter
+                };
             jobs.push(async move {
                 let start = Instant::now();
                 let result = tokio::time::timeout_at(
@@ -859,6 +993,19 @@ async fn ask_with(args: Ask, registry: impl FnOnce() -> SourceRegistry) -> Resul
                     }
                 }
                 Ok(Err(e)) => {
+                    if id == "hindsight"
+                        && !matches!(
+                            e.to_string().as_str(),
+                            "memory_offline"
+                                | "memory_http_500"
+                                | "memory_http_503"
+                                | "memory_http_502"
+                                | "memory_http_504"
+                        )
+                        && (!args.sources.is_empty() || args.synthesize || a.bank_role != "none")
+                    {
+                        return Err(e);
+                    }
                     let e = web_extract::normalize_captcha_error(e);
                     if e.is::<web_extract::CaptchaRequiredError>() {
                         return Err(e);
@@ -926,7 +1073,23 @@ pub fn render(mode: Mode, blobs: &[Blob], gaps: &[String]) -> Result<String> {
     let mut out = String::new();
     let local = blobs.iter().find(|b| b.doc.taint.level == 2);
     let web = blobs.iter().find(|b| b.doc.taint.level != 2);
-    let compare = if let (Some(l), Some(w)) = (local, web) {
+    let memory = blobs
+        .iter()
+        .find(|b| b.doc.taint.origins.contains("hindsight"));
+    let vault = blobs
+        .iter()
+        .find(|b| b.doc.taint.origins.contains("obsidian_qmd"));
+    let compare = if let (Some(m), Some(v), Some(w)) = (memory, vault, web) {
+        format!(
+            "web {} vault {} memory {} web/vault {} web/memory {} vault/memory {}",
+            w.pointer()?,
+            v.pointer()?,
+            m.pointer()?,
+            crate::ranking::judge3(&w.doc, &v.doc),
+            crate::ranking::judge3(&w.doc, &m.doc),
+            crate::ranking::judge3(&v.doc, &m.doc)
+        )
+    } else if let (Some(l), Some(w)) = (local, web) {
         format!(
             "{} {} {}",
             crate::ranking::judge3(&l.doc, &w.doc),
@@ -936,7 +1099,7 @@ pub fn render(mode: Mode, blobs: &[Blob], gaps: &[String]) -> Result<String> {
     } else {
         "insufficient paired evidence".to_string()
     };
-    let footer=format!("trace_footer: {} sources · {compare}\nopen_gaps: {} · hindsight pending\nwrr inspect <ev://…> | wrr ask … --raw\n",blobs.len(),if gaps.is_empty(){"none".into()}else{gaps.join(", ")});
+    let footer=format!("trace_footer: {} sources · {compare}\nopen_gaps: {}\nwrr inspect <ev://…> | wrr ask … --raw\n",blobs.len(),if gaps.is_empty(){"none".into()}else{gaps.join(", ")});
     ensure!(footer.len() < cap, "too_many_gaps");
     for b in blobs {
         let d = &b.doc;

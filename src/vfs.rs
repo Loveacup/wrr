@@ -86,6 +86,7 @@ impl AuthorizationContext {
             self.allowed_actions.iter().all(|s| matches!(
                 s.as_str(),
                 "ask"
+                    | "remember"
                     | "inspect"
                     | "query"
                     | "open"
@@ -114,7 +115,9 @@ impl AuthorizationContext {
                 && !self.caller_id.is_empty()
                 && !self.task_id.is_empty()
                 && !self.parent_delegation.is_empty()
-                && self.bank_role == "none"
+                && (self.bank_role == "none"
+                    || (self.bank_role.len() == 64
+                        && self.bank_role.bytes().all(|c| c.is_ascii_hexdigit())))
                 && self.allowed_actions.contains(action)
                 && self.issued_at <= now()
                 && now() < self.expires_at,
@@ -145,7 +148,7 @@ impl AuthorizationContext {
         let generation = DiskStore::local_generation(&subject_id)?;
         let actions: Set<_> = [
             "ask", "inspect", "query", "open", "serve", "status", "feedback", "doctor", "setup",
-            "gc", "hithink",
+            "gc", "hithink", "remember",
         ]
         .map(String::from)
         .into();
@@ -198,6 +201,7 @@ impl AuthorizationContext {
             profile_limit,
             host.clone(),
         ];
+        let layers_delegated = delegated.is_some();
         if let Some(grant) = delegated {
             ensure!(grant.grant_generation == generation, "revoked");
             ensure!(
@@ -210,6 +214,9 @@ impl AuthorizationContext {
                 layer.task_id = grant.task_id.clone();
             }
             layers[1] = grant;
+        }
+        if let Some(p) = crate::policy::load()? {
+            p.apply(&mut layers, layers_delegated)?;
         }
         layers[5].allowed_actions = [action.to_owned()].into();
         if matches!(action, "ask" | "inspect") {
@@ -229,7 +236,7 @@ impl AuthorizationContext {
         Ok(())
     }
     fn scope(&self) -> Result<String> {
-        Ok(digest(&serde_json::to_vec(&(
+        let legacy = serde_json::to_vec(&(
             &self.subject_id,
             &self.caller_id,
             &self.parent_delegation,
@@ -240,7 +247,13 @@ impl AuthorizationContext {
             &self.allowed_tags,
             &self.egress_policy,
             self.grant_generation,
-        ))?))
+        ))?;
+        if self.bank_role == "none" {
+            return Ok(digest(&legacy));
+        }
+        Ok(digest(
+            &[legacy.as_slice(), self.bank_role.as_bytes()].concat(),
+        ))
     }
 }
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
@@ -488,6 +501,13 @@ impl DiskStore {
         }
         let f: RevocationFence = serde_json::from_slice(&fs::read(p)?)?;
         Ok(f.generation)
+    }
+    pub(crate) fn provenance(&self, a: &AuthorizationContext, p: &str) -> Result<Blob> {
+        self.data_operation(a, "remember", || {
+            let blob = self.find(a, p, now())?;
+            blob.span(p)?;
+            Ok(blob)
+        })
     }
     pub fn session_dir(&self, a: &AuthorizationContext) -> Result<PathBuf> {
         let dir = self
