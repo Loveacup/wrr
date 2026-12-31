@@ -419,6 +419,121 @@ fn policy_and_receiver_never_expand() {
     denied(&mut l.cmd(&open));
     assert!(l.calls.lock().unwrap().is_empty());
 }
+const NORMALIZE: &[&str] = &[
+    "open",
+    "https://1.1.1.1/sample",
+    "--l0-only",
+    "--json",
+    "--remote-mode",
+    "local-only",
+];
+const MIXED_QUERY: &[&str] = &[
+    "query",
+    "sample",
+    "--sources",
+    "obsidian_qmd,linear",
+    "--judge",
+    "heuristic",
+    "--json",
+    "--remote-mode",
+    "local-only",
+];
+fn gateway_lab() -> Lab {
+    let mut l = Lab::new("personal_ro");
+    let limits = &mut l.policy["limits"];
+    limits["actions"] = json!(["ask", "open", "query", "remember"]);
+    limits["egress"] = json!(["public"]);
+    l.policy["parents"]["reader"] = l.policy["limits"].clone();
+    l.grant.allowed_actions.insert("query".into());
+    l.grant.bank_role = digest(&serde_json::to_vec(&l.policy).unwrap());
+    l.save();
+    l
+}
+#[test]
+fn local_policy_preserves_free_gateway_routes() {
+    let l = gateway_lab();
+    assert_eq!(ok(&mut l.cmd(NORMALIZE))["source"], "l0_normalize");
+    let q = ok(&mut l.cmd(MIXED_QUERY));
+    assert_eq!(q["judgment"]["backend_used"], "heuristic");
+    assert_eq!(q["max_hops"], 1);
+    assert!(q["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["source"] == "obsidian_qmd"));
+    assert!(l.calls.lock().unwrap().is_empty());
+}
+#[test]
+fn local_policy_enforces_gateway_limits() {
+    let mut l = gateway_lab();
+    // Let the opt-in pass the profile gate so the zero grant is decisive.
+    let path = l.root.path().join("profile.json");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    profile["allow_paid_providers"] = json!(true);
+    fs::write(path, profile.to_string()).unwrap();
+    for (args, flag) in [
+        (NORMALIZE, "--allow-paid-extract"),
+        (MIXED_QUERY, "--allow-paid"),
+    ] {
+        assert!(denied(l.cmd(args).arg(flag)).contains("paid_denied"));
+        assert!(denied(l.cmd(args).arg("--allow-paid-monid")).contains("paid_denied"));
+    }
+    l.policy["limits"]["egress"] = json!([]);
+    l.save();
+    for args in [NORMALIZE, MIXED_QUERY] {
+        assert!(denied(&mut l.cmd(args)).contains("route_denied"));
+    }
+    let vault = [
+        "query",
+        "sample",
+        "--sources",
+        "obsidian_qmd",
+        "--json",
+        "--remote-mode",
+        "local-only",
+    ];
+    assert_eq!(
+        ok(&mut l.cmd(&vault))["evidence"][0]["source"],
+        "obsidian_qmd"
+    );
+    let note = ["open", "sample.md", "--json", "--remote-mode", "local-only"];
+    assert_eq!(ok(&mut l.cmd(&note))["source"], "obsidian_qmd");
+    for (key, value) in [
+        ("tags", json!(["limited"])),
+        ("excluded_zones", json!(["private"])),
+        ("roots", json!([])),
+    ] {
+        let previous = l.policy["limits"][key].clone();
+        l.policy["limits"][key] = value;
+        l.policy["limits"]["egress"] = json!(["public"]);
+        l.save();
+        for args in [note.as_slice(), MIXED_QUERY] {
+            assert!(denied(&mut l.cmd(args)).contains("route_denied"));
+        }
+        l.policy["limits"][key] = previous;
+    }
+    assert!(l.calls.lock().unwrap().is_empty());
+}
+#[test]
+fn delegated_gateway_stays_vault_only() {
+    let mut l = gateway_lab();
+    for args in [NORMALIZE, MIXED_QUERY] {
+        l.grant.task_id = uuid::Uuid::new_v4().to_string();
+        assert!(denied(l.cmd(args).env("WRR_CAPABILITY_TICKET", l.ticket()))
+            .contains("delegation_denied"));
+    }
+    l.grant.task_id = uuid::Uuid::new_v4().to_string();
+    ok(l.cmd(&[
+        "query",
+        "sample",
+        "--sources",
+        "obsidian_qmd",
+        "--remote-mode",
+        "local-only",
+    ])
+    .env("WRR_CAPABILITY_TICKET", l.ticket()));
+    assert!(l.calls.lock().unwrap().is_empty());
+}
 #[test]
 fn disconnected_memory_is_bounded() {
     let l = Lab::new("personal_ro");

@@ -1507,9 +1507,16 @@ impl SourceRegistry {
         let loc = locator.trim();
         // Route classification is intentionally before any l0 redirect or DNS work.
         let id = classify_open_route_id(loc, opts.l0_only)?;
-        if crate::access::restricted(){
-            anyhow::ensure!(id=="obsidian_qmd" && !opts.allow_paid_extract && !opts.allow_paid_monid && !opts.l0_only,"delegation_denied");
-            opts.caller_allow_paid=Some(false);
+        if let Some(r) = crate::access::current().filter(|r| r.scoped_legacy()) {
+            if r.delegated() {
+                anyhow::ensure!(id == "obsidian_qmd" && !opts.allow_paid_extract
+                    && !opts.allow_paid_monid && !opts.l0_only, "delegation_denied");
+            }
+            anyhow::ensure!(r.permits_route(&id), "route_denied");
+            if r.auth.max_cost_micro_usd == 0 {
+                anyhow::ensure!(!opts.allow_paid_extract && !opts.allow_paid_monid, "paid_denied");
+                opts.caller_allow_paid = Some(false);
+            }
         }
         if !opts.l0_only && self.is_disabled("tikhub-douyin") && opts.allow_paid_extract &&
             url::Url::parse(loc).ok().is_some_and(|u| u.host_str().is_some_and(|h| h=="douyin.com" || h.ends_with(".douyin.com"))) {

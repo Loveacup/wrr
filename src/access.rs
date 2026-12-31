@@ -330,6 +330,41 @@ pub struct Request {
     started: std::time::Instant,
     legacy_policy: bool,
 }
+impl Request {
+    pub(crate) fn delegated(&self) -> bool {
+        self.auth.parent_delegation != "local"
+    }
+
+    // Legacy transports cannot carry a narrower scope to a hub or judge.
+    // Keep those sinks restricted even for authorized local routes.
+    pub(crate) fn scoped_legacy(&self) -> bool {
+        self.legacy_policy || self.delegated()
+    }
+
+    pub(crate) fn permits_public(&self) -> bool {
+        !self.delegated()
+            && self.auth.allowed_tags.is_empty()
+            && self.auth.egress_policy.contains("public")
+    }
+
+    pub(crate) fn permits_route(&self, id: &str) -> bool {
+        if !self.scoped_legacy() {
+            return true;
+        }
+        if !self.auth.allowed_tags.is_empty() {
+            return false;
+        }
+        match id {
+            "obsidian_qmd" => {
+                !self.auth.allowed_roots.is_empty()
+                    && self.auth.excluded_zones.iter().all(|z| z == "50-Self")
+            }
+            "hindsight" => !self.delegated() && self.auth.bank_role != "none",
+            "sag" => false, // No scoped graph memory grant.
+            _ => self.permits_public(),
+        }
+    }
+}
 tokio::task_local! { static REQUEST:RefCell<Option<Request>>; }
 pub async fn scoped<F: std::future::Future>(f: F) -> F::Output {
     REQUEST.scope(RefCell::new(None), f).await
@@ -376,7 +411,7 @@ pub fn output() -> Result<Option<fs::File>> {
         .transpose()
 }
 pub fn restricted() -> bool {
-    current().is_some_and(|r| r.legacy_policy || r.auth.parent_delegation != "local")
+    current().is_some_and(|r| r.scoped_legacy())
 }
 pub fn remote(action: &str) -> Result<()> {
     if let Some(r) = current() {

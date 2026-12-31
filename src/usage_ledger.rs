@@ -692,8 +692,14 @@ impl CostPermit {
 
 impl CostBudget {
     pub fn new(cap_usd: f64, deep: bool, ledger: UsageLedger) -> Result<Self> {
-        let validated = validate_explicit_max_cost_usd(cap_usd)?;
-        let cap_micros = cap_usd_to_micros_checked(validated)?;
+        let mut validated = validate_explicit_max_cost_usd(cap_usd)?;
+        let mut cap_micros = cap_usd_to_micros_checked(validated)?;
+        // The caller's positive CLI cap cannot override a smaller (even zero)
+        // effective grant. Nested auto-opens share this same reservation pool.
+        if let Some(r) = crate::access::current().filter(|r| r.scoped_legacy()) {
+            cap_micros = cap_micros.min(r.auth.max_cost_micro_usd);
+            validated = validated.min(r.auth.max_cost_micro_usd as f64 / 1_000_000.0);
+        }
         Ok(Self {
             inner: Arc::new(BudgetInner {
                 cap_micros,

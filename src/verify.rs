@@ -1391,11 +1391,26 @@ impl ResearchEngine {
         mut emitter: Option<&mut (dyn FnMut(Value) + Send)>,
     ) -> Result<QueryResponse> {
         let mut opts = opts;
-        if let Some(r)=crate::access::current(){
-            r.auth.check("query")?;drop(crate::access::output()?);
-            if crate::access::restricted(){
-                anyhow::ensure!(opts.explicit_sources.as_ref().is_some_and(|ids|ids.len()==1 && ids[0]=="obsidian_qmd") && opts.groups.is_empty() && !opts.deep && !opts.allow_paid_monid && !r.auth.allowed_roots.is_empty(),"delegation_denied");
-                opts.judge_mode=JudgeMode::Heuristic;opts.allow_paid_providers=false;opts.max_cost_usd=None;opts.max_hops=1;
+        let request = crate::access::current();
+        let scoped = request.as_ref().filter(|r| r.scoped_legacy());
+        if let Some(r) = &request {
+            r.auth.check("query")?;
+            drop(crate::access::output()?);
+            if r.delegated() {
+                anyhow::ensure!(
+                    opts.explicit_sources.as_ref().is_some_and(|ids| ids == &["obsidian_qmd"])
+                        && opts.groups.is_empty() && !opts.deep && !opts.allow_paid_monid
+                        && !r.auth.allowed_roots.is_empty(),
+                    "delegation_denied"
+                );
+                opts.allow_paid_providers = false;
+                opts.max_cost_usd = None;
+                opts.max_hops = 1;
+            }
+            if r.scoped_legacy() {
+                opts.judge_mode = JudgeMode::Heuristic;
+                anyhow::ensure!(r.auth.max_cost_micro_usd > 0
+                    || (!opts.allow_paid_providers && !opts.allow_paid_monid), "paid_denied");
             }
         }else{crate::vfs::AuthorizationContext::local(opts.caller_id.as_deref().unwrap_or("cli"),"query")?.check_legacy("query")?;}
         opts.exclude_sources = crate::profile::normalize_source_ids(opts.exclude_sources);
@@ -1450,6 +1465,11 @@ impl ResearchEngine {
             && source_allowed_by_groups("obsidian_qmd", opts.allowed_groups.as_deref(), channels_cfg)
         {
             opts.explicit_sources = Some(vec!["obsidian_qmd".into()]);
+        }
+
+        if let Some(r) = scoped {
+            // Automatic discovery may itself consult external catalogs.
+            anyhow::ensure!(r.permits_public() || opts.explicit_sources.is_some(), "route_denied");
         }
 
         // Split explicit sources & --group flags into semantic groups vs direct single sources.
@@ -1655,12 +1675,17 @@ impl ResearchEngine {
             opts.explicit_sources = Some(expanded);
         }
 
+        if let (Some(r), Some(ids)) = (scoped, &opts.explicit_sources) {
+            anyhow::ensure!(ids.iter().all(|id| r.permits_route(id)), "route_denied");
+        }
+
         // Materialize enabled `preset: "remote-wrr"` cascade adapters referenced by explicit/group sources.
         // Server mode (`hub.local_only() == true`) MUST NEVER instantiate or forward to another hub.
         if let Some(ref explicit) = opts.explicit_sources {
             for pid in explicit {
                 if let Some(pcfg) = channels_cfg.provider(pid) {
                     if pcfg.preset.as_deref() == Some("remote-wrr") {
+                        anyhow::ensure!(scoped.is_none(), "remote_denied");
                         if pcfg.disabled
                             || self.sources.is_disabled(&pcfg.id)
                             || crate::profile::is_source_disabled_in(&opts.exclude_sources, &pcfg.id)
@@ -1718,6 +1743,9 @@ impl ResearchEngine {
             }
         }
         let eligible = |id: &str| {
+            if scoped.is_some_and(|r| !r.permits_route(id)) {
+                return false;
+            }
             if !source_allowed_by_groups(id, opts.allowed_groups.as_deref(), channels_cfg) {
                 return false;
             }
